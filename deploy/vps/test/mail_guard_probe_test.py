@@ -710,6 +710,36 @@ class AliasShapeTest(unittest.TestCase):
             self.assertEqual(sets(world), [])
 
 
+class FallbackKeptTest(unittest.TestCase):
+    """Review round 2: the failed-login cap must not throw away a value already found."""
+
+    def test_three_values_all_refused_at_login_keep_the_first(self):
+        world = World(accepted=("Inherit", "Custom", "Merge", "Replace"),
+                      blocks={"Custom": {"smtpLogin"}, "Merge": {"smtpLogin"},
+                              "Replace": {"smtpLogin"}})
+        code, report, _ = run_probe(world)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["pauseValue"], CUSTOM)
+        self.assertEqual(report["blockedAt"], {"stage": "login", "code": 535})
+        self.assertLessEqual(world.login_failures, probe.MAX_AUTH_FAILURES)
+        self.assertIsNone(report["stopped"])
+        self.assertTrue(report["cap"]["stored"])  # the cap test still ran
+        self.assertTrue(report["cap"]["enforced"])
+        self.assertEqual(list(world.accounts), ["x1"])
+
+    def test_limit_hit_after_a_fallback_still_reports_it(self):
+        world = World(accepted=("Inherit", "Custom", "Merge"),
+                      blocks={"Custom": {"smtpLogin"}, "Merge": {"emailSend", "authenticate"}})
+        code, report, _ = run_probe(world)
+        self.assertEqual(world.login_failures, 3)
+        self.assertIn("failed logins", report["stopped"])
+        self.assertEqual(report["pauseValue"], CUSTOM)
+        self.assertEqual(report["blockedAt"], {"stage": "login", "code": 535})
+        self.assertEqual(report["cap"]["messages"], [])  # no more logins after the limit
+        self.assertEqual(code, 0)
+        self.assertEqual(list(world.accounts), ["x1"])
+
+
 class ConfigTest(unittest.TestCase):
     def test_credentials_come_from_the_platform_container(self):
         world = World()

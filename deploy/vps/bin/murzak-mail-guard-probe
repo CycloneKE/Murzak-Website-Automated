@@ -18,11 +18,12 @@
 #     ssh -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78 'sudo -n true; echo $?'
 #   Copy, run, keep the report, show the exit code, remove the copy:
 #     scp -i $HOME\.ssh\murzak_vps <path to this file> ubuntu@187.124.217.78:/tmp/murzak-mail-guard-probe
-#     ssh -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78 'sudo -n python3 /tmp/murzak-mail-guard-probe' | Set-Content -Encoding utf8 guard-probe-report.json
+#     ssh -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78 'sudo -n python3 /tmp/murzak-mail-guard-probe' | Set-Content -Encoding ascii guard-probe-report.json
 #     $LASTEXITCODE
 #     ssh -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78 'rm -f /tmp/murzak-mail-guard-probe'
-#   Single quotes keep PowerShell from expanding $?. The report is ASCII JSON,
-#   so PowerShell's re-encoding cannot change it. Progress (stderr) shows on screen.
+#   Single quotes keep PowerShell from expanding $?. The report is ASCII JSON
+#   (non-ASCII is escaped), so -Encoding ascii loses nothing and writes no BOM.
+#   Progress (stderr) shows on screen.
 #   If sudo asks for a password (the check prints 1), do not use `ssh -t` with the
 #   pipe above (a terminal would mix the prompt into the report). Instead sign in
 #   with `ssh -t -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78`, run
@@ -70,6 +71,7 @@
 #   at sign-in. cap.stored is true only if it reads back as {"perHour": 3}.
 #
 # Exit codes: 0 a pause value was found, nothing left behind
+#             0 also when the run stopped early but had found one (see "stopped")
 #             1 no pause value found (or stopped early), nothing left behind
 #             2 not configured or refused to run; nothing was created
 #             3 an account may need a look by hand: see "leftBehind" (wins over 0/1)
@@ -822,6 +824,30 @@ class Probe:
             self.note("cap test inconclusive: outcomes %s" % ", ".join(outcomes))
         self.note("cap: stored=%s enforced=%s" % (cap["stored"], cap["enforced"]))
 
+    def find_pause_value(self, fallback):
+        """Try candidates until one is refused after sign-in. Values refused only at
+        sign-in are appended to `fallback`. Once one exists, no candidate is tried
+        that could reach MAX_AUTH_FAILURES, so the cap test can still run."""
+        tested = []  # read-backs of values that stuck: an equal value is not retried
+        for value in self.candidates():
+            if fallback and self.mail.auth_failures >= MAX_AUTH_FAILURES - 1:
+                self.note("stopped trying candidates: one more failed login would reach "
+                          "the limit of %d" % MAX_AUTH_FAILURES)
+                return
+            if any(same_permissions(value, done) for done in tested):
+                self.note("skipped %s: the same as a value already tested" % json.dumps(value)[:120])
+                continue
+            works = self.try_candidate(value)
+            if self.report["candidates"][-1]["stuck"]:
+                tested.append(self.report["candidates"][-1]["readBack"])
+            if not works:
+                continue
+            row = self.report["candidates"][-1]
+            if row["send"]["stage"] in SUBMIT_STAGES:
+                self.choose(row)
+                return
+            fallback.append(row)
+
     def choose(self, row):
         self.report["pauseValue"] = row["value"]
         self.report["blockedAt"] = {"stage": row["send"]["stage"], "code": row["send"]["code"]}
@@ -847,29 +873,20 @@ class Probe:
                 self.note("sending did not work before any change; nothing else was tried")
                 return
             self.add_alias()
-            fallback = None  # a value that works but is refused only at sign-in
-            tested = []  # read-backs of values that stuck: an equal value is not retried
-            for value in self.candidates():
-                if any(same_permissions(value, done) for done in tested):
-                    self.note("skipped %s: the same as a value already tested" % json.dumps(value)[:120])
-                    continue
-                works = self.try_candidate(value)
-                if self.report["candidates"][-1]["stuck"]:
-                    tested.append(self.report["candidates"][-1]["readBack"])
-                if not works:
-                    continue
-                row = self.report["candidates"][-1]
-                if row["send"]["stage"] in SUBMIT_STAGES:
-                    self.choose(row)
-                    break
-                fallback = fallback or row
-            if self.report["pauseValue"] is None and fallback is not None:
+            fallback = []  # values that work but are refused only at sign-in
+            try:
+                self.find_pause_value(fallback)
+            except AuthFailureLimit as e:
+                # Keep what was found; no more logins, so no cap test.
+                stopped = str(e)
+            if self.report["pauseValue"] is None and fallback:
                 self.note("only a refusal at sign-in was found: a paused mailbox could "
                           "not sign in to SMTP at all")
-                self.choose(fallback)
+                self.choose(fallback[0])
             if self.report["pauseValue"] is None:
                 self.note("no candidate turned off sending only")
-            self.cap()
+            if not stopped:
+                self.cap()
         except KeyboardInterrupt:
             stopped = "interrupted"
         except Exception as e:
