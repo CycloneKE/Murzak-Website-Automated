@@ -1,6 +1,6 @@
 # Business email sends for the customer's ERP and POS
 
-Approved direction: 2026-11-25. Status: design, not built.
+Approved: 2026-11-25. Status: design approved, not built.
 
 ## Why
 
@@ -189,3 +189,18 @@ The owner picked A.
 - An optional one-line note in the portal (ERP/POS service page): "Sends email as
   accounts@yourdomain".
 - Logging/alerting shape, consistent with the 0b/0c sweeps.
+
+## Amendments made while planning (2026-11-25)
+
+These replace the matching lines above.
+
+- The Email Account cannot have a fixed name: Frappe shows the account name as the sender, and
+  the sender must be the business name. Murzak-managed accounts are recognised by the state file
+  and the shared sender address.
+- Sites are found by the `murzak_web_account` stamp in each site's `site_config.json` (as
+  `murzak-shop-lifecycle` does) instead of a Provisioning Job query.
+- Stalwart's published docs describe app passwords as server-generated and do not say an admin
+  can create one for another account. The first build step is a live check; if it fails, work
+  stops and returns to the owner.
+- The `accounts@` alias is kept on fallback. The optional portal line is out of scope.
+
