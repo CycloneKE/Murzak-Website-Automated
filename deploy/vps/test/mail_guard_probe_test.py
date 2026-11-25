@@ -37,7 +37,8 @@ class World:
     blocks: @type -> set of permissions it really turns off ("emailSend", "authenticate").
     """
 
-    def __init__(self, accepted=("Inherit", "Custom"), blocks=None, rate_limit="honoured"):
+    def __init__(self, accepted=("Inherit", "Custom"), blocks=None, rate_limit="honoured",
+                 alias_mode="map"):
         self.accounts = {"x1": {"id": "x1", "name": "customer", "domainId": "c",
                                 "emailAddress": "customer@client.invalid", "aliases": {},
                                 "roles": {"@type": "User"}, "permissions": {"@type": "Inherit"}}}
@@ -46,7 +47,13 @@ class World:
         self.mailboxes = {}
         self.accepted = set(accepted)
         self.blocks = blocks if blocks is not None else {"Custom": {"emailSend"}}
-        self.rate_limit = rate_limit  # "honoured" | "ignored" | "refused"
+        # "honoured" | "ignored" | "refused" | "dropped" (accepted, not kept)
+        # | "delayed" (over the limit: accepted, delivered DELAY seconds later) | "held"
+        self.rate_limit = rate_limit
+        self.alias_mode = alias_mode  # "map": accepts an aliases map | "reject"
+        self.create_id_override = {}  # account name -> id the create answers with
+        self.clock = Clock()
+        self.login_failures = 0
         self.sent_count = {}
         self.calls = []
         self.fail = {}  # method -> http status
@@ -84,6 +91,9 @@ class World:
     def account_set(self, args):
         result = {}
         for key, obj in args.get("create", {}).items():
+            if obj["name"] in self.create_id_override:
+                result.setdefault("created", {})[key] = {"id": self.create_id_override[obj["name"]]}
+                continue
             self.next_id += 1
             ident = "p%d" % self.next_id
             secret = obj["credentials"]["0"]["secret"]
@@ -104,10 +114,18 @@ class World:
                            + (" " + API_KEY if self.echo_key_in_errors else "")}
             elif "outboundRateLimit" in patch and self.rate_limit == "refused":
                 refused = {"type": "invalidProperties", "properties": ["outboundRateLimit"]}
+            elif "aliases" in patch and (self.alias_mode == "reject"
+                                         or not isinstance(patch["aliases"], dict)):
+                refused = {"type": "invalidProperties", "properties": ["aliases"]}
+            elif any(k not in ("permissions", "outboundRateLimit", "aliases") for k in patch):
+                refused = {"type": "invalidProperties", "properties": sorted(patch)}
             if refused:
                 result.setdefault("notUpdated", {})[ident] = refused
             else:
-                self.accounts[ident].update(copy.deepcopy(patch))
+                patch = copy.deepcopy(patch)
+                if self.rate_limit == "dropped":
+                    patch.pop("outboundRateLimit", None)
+                self.accounts[ident].update(patch)
                 result.setdefault("updated", {})[ident] = None
         for ident in args.get("destroy", []):
             if self.refuse_destroy or ident not in self.accounts:
@@ -128,8 +146,10 @@ class World:
         return permission in self.blocks.get(account["permissions"]["@type"], set())
 
     def check_login(self, user, secret):
-        return (self.passwords.get(user) == secret and self.account_for(user) is not None
-                and not self.blocked(user, "authenticate"))
+        ok = (self.passwords.get(user) == secret and self.account_for(user) is not None
+              and not self.blocked(user, "authenticate"))
+        self.login_failures += not ok
+        return ok
 
     def deliver(self, sender, recipient, message, authenticated):
         if authenticated:
@@ -137,11 +157,23 @@ class World:
                 raise smtplib.SMTPSenderRefused(550, b"5.7.1 sending is disabled", sender)
             limit = self.account_for(sender).get("outboundRateLimit")
             self.sent_count[sender] = self.sent_count.get(sender, 0) + 1
-            if (limit and self.rate_limit == "honoured"
-                    and self.sent_count[sender] > limit["perHour"]):
+            over = bool(limit) and self.sent_count[sender] > limit["perHour"]
+            if over and self.rate_limit == "honoured":
                 raise smtplib.SMTPDataError(452, b"4.4.5 rate limit exceeded")
+            if over and self.rate_limit == "held":
+                return
+            if over and self.rate_limit == "delayed":
+                return self.store(recipient, message, self.clock() + self.DELAY)
+        self.store(recipient, message, self.clock())
+
+    DELAY = 90  # longer than ARRIVAL_WAIT, shorter than the held re-check
+
+    def store(self, recipient, message, visible_at):
         token = re.search(r"Subject: murzak-mail-guard-probe (\w+)", message).group(1)
-        self.mailboxes.setdefault(recipient, []).append(token)
+        self.mailboxes.setdefault(recipient, []).append((token, visible_at))
+
+    def visible(self, address):
+        return [token for token, at in self.mailboxes.get(address, []) if at <= self.clock()]
 
     def smtp(self, host, port, timeout, context=None):
         return FakeSmtp(self, port)
@@ -164,7 +196,10 @@ class FakeSmtp:
         return 220, b"ready"
 
     def login(self, user, secret):
-        if not self.world.check_login(user, secret):
+        valid = self.world.check_login(user, secret)  # counts a failure itself
+        if valid and self.world.blocked(user, "smtpLogin"):
+            self.world.login_failures += 1
+        if not valid or self.world.blocked(user, "smtpLogin"):
             # A server that echoes what it got must not leak it into the report.
             raise smtplib.SMTPAuthenticationError(
                 535, ("5.7.8 bad credentials for %s %s %s" % (user, secret, base64.b64encode(
@@ -201,7 +236,7 @@ class FakeImap:
 
     def search(self, charset, criteria):
         token = re.search(r'"(\w+)"', criteria).group(1)
-        found = token in self.world.mailboxes.get(self.user, [])
+        found = token in self.world.visible(self.user)
         return "OK", [b"1" if found else b""]
 
     def logout(self):
@@ -238,7 +273,7 @@ def container_runner(env_lines=None):
 
 
 def run_probe(world, argv=(), run=None, sleep=None):
-    out, err, clock = io.StringIO(), io.StringIO(), Clock()
+    out, err, clock = io.StringIO(), io.StringIO(), world.clock
     code = probe.main(list(argv), http=world.http, smtp_factory=world.smtp,
                       imap_factory=world.imap, run=run or container_runner(),
                       stdout=out, stderr=err, sleep=sleep or clock.sleep, clock=clock)
@@ -524,6 +559,155 @@ class CapTest(unittest.TestCase):
         code, report, _ = run_probe(World(rate_limit="refused"))
         self.assertFalse(report["cap"]["stored"])
         self.assertIn("invalidProperties", report["cap"]["setError"])
+
+
+class OwnershipTest(unittest.TestCase):
+    """Review round 1, item 1: never delete an account that is not the probe's."""
+
+    def test_created_id_with_another_address_is_not_destroyed(self):
+        world = World()
+        world.create_id_override = {probe.PROBE: "x1"}  # the server answers with someone else's id
+        code, report, output = run_probe(world)
+        self.assertIn("x1", world.accounts)
+        self.assertEqual(code, 3)
+        left = [item for item in report["leftBehind"] if item["id"] == "x1"]
+        self.assertEqual(len(left), 1)
+        self.assertIn("check by hand", left[0]["reason"])
+        self.assertNotIn("customer@client.invalid", output)  # the other account is not named
+        destroyed = [i for args in sets(world) for i in args.get("destroy", [])]
+        self.assertNotIn("x1", destroyed)
+
+    def test_destroy_reads_the_address_first(self):
+        world = World()
+        vault = probe.Vault()
+        config = probe.make_config({"STALWART_URL": "https://stalwart.invalid",
+                                    "STALWART_API_KEY": API_KEY})
+        mail = probe.Mail("mail.invalid", world.smtp, world.imap, vault, world.clock, world.clock.sleep)
+        run = probe.Probe(probe.Api(config, world.http, vault), mail, vault,
+                          probe.Interrupts(lambda text: None), lambda text: None)
+        run.ids = {probe.PROBE: "x1", probe.PROBE2: "gone"}
+        run.cleanup()
+        self.assertIn("x1", world.accounts)
+        self.assertEqual([item["id"] for item in run.report["leftBehind"]], ["x1"])
+        destroyed = [i for args in sets(world) for i in args.get("destroy", [])]
+        self.assertEqual(destroyed, [])  # "gone" was already absent: nothing to delete
+
+
+class AuthFailureCapTest(unittest.TestCase):
+    """Item 3: at most three failed logins in one run."""
+
+    def test_stops_after_three_failed_logins_and_cleans_up(self):
+        both = {"emailSend", "authenticate"}
+        world = World(accepted=("Inherit", "Custom", "Merge", "Replace"),
+                      blocks={"Custom": both, "Merge": both, "Replace": both})
+        code, report, _ = run_probe(world)
+        self.assertEqual(world.login_failures, 3)
+        self.assertIn("failed logins", report["stopped"])
+        self.assertEqual(list(world.accounts), ["x1"])
+        self.assertEqual(code, 1)
+        self.assertEqual(report["authFailures"], 3)
+
+
+class BlockedAtTest(unittest.TestCase):
+    """Item 4: report where sending was refused; prefer a refusal after sign-in."""
+
+    def test_prefers_a_refusal_at_mail_from_over_one_at_login(self):
+        world = World(accepted=("Inherit", "Custom", "Merge"),
+                      blocks={"Custom": {"smtpLogin"}, "Merge": {"emailSend"}})
+        code, report, _ = run_probe(world)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["pauseValue"]["@type"], "Merge")
+        self.assertEqual(report["blockedAt"], {"stage": "mail_from", "code": 550})
+
+    def test_a_login_refusal_is_used_when_nothing_better_works(self):
+        world = World(accepted=("Inherit", "Custom"), blocks={"Custom": {"smtpLogin"}})
+        code, report, _ = run_probe(world)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["pauseValue"], CUSTOM)
+        self.assertEqual(report["blockedAt"], {"stage": "login", "code": 535})
+
+    def test_no_pause_value_means_no_blocked_at(self):
+        code, report, _ = run_probe(World(accepted=("Inherit",)))
+        self.assertIsNone(report["pauseValue"])
+        self.assertIsNone(report["blockedAt"])
+
+
+class CapResultTest(unittest.TestCase):
+    """Item 5: stored means read back as {perHour: 3}; held mail is re-checked."""
+
+    def test_a_dropped_cap_is_not_stored_and_not_judged(self):
+        world = World(rate_limit="dropped")
+        code, report, _ = run_probe(world)
+        cap = report["cap"]
+        self.assertFalse(cap["stored"])
+        self.assertIsNone(cap["enforced"])
+        self.assertEqual(cap["messages"], [])
+        self.assertTrue(any("not stored" in note for note in report["notes"]))
+
+    def test_a_different_read_back_is_not_stored(self):
+        world = World()
+        original = world.account_get
+
+        def account_get(args):
+            result = original(args)
+            for item in result["list"]:
+                if "outboundRateLimit" in item:
+                    item["outboundRateLimit"] = {"perHour": 30}
+            return result
+
+        world.account_get = account_get
+        code, report, _ = run_probe(world)
+        self.assertFalse(report["cap"]["stored"])
+        self.assertIsNone(report["cap"]["enforced"])
+
+    def test_late_delivery_is_not_enforcement(self):
+        code, report, _ = run_probe(World(rate_limit="delayed"))
+        cap = report["cap"]
+        self.assertEqual(cap["fourth"], "delivered")
+        self.assertFalse(cap["enforced"])
+
+    def test_mail_still_held_after_the_recheck_counts_as_enforced(self):
+        code, report, _ = run_probe(World(rate_limit="held"))
+        cap = report["cap"]
+        self.assertEqual(cap["fourth"], "held")
+        self.assertTrue(cap["enforced"])
+        self.assertGreaterEqual(cap["recheckSeconds"], 120)
+
+
+class AliasShapeTest(unittest.TestCase):
+    """Item 6: learn the live aliases shape (ruling R14)."""
+
+    def test_alias_is_added_to_guardprobe_and_its_shape_reported(self):
+        world = World()
+        code, report, _ = run_probe(world)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["aliasShape"],
+                         {"0": {"name": probe.ALIAS, "domainId": "c"}})
+        alias_patches = [(ident, patch) for args in sets(world)
+                         for ident, patch in args.get("update", {}).items() if "aliases" in patch]
+        self.assertEqual({ident for ident, _ in alias_patches}, {"p1"})  # guardprobe only
+
+    def test_rejected_alias_shapes_are_reported_and_the_run_goes_on(self):
+        world = World(alias_mode="reject")
+        code, report, _ = run_probe(world)
+        self.assertEqual(code, 0)
+        self.assertIsNone(report["aliasShape"])
+        self.assertTrue(all(a["error"] for a in report["aliasAttempts"]))
+        self.assertGreaterEqual(len(report["aliasAttempts"]), 2)
+        self.assertTrue(any("alias" in note for note in report["notes"]))
+
+    def test_refuses_when_the_alias_address_exists_anywhere(self):
+        for where in ("address", "alias"):
+            world = World()
+            if where == "address":
+                world.accounts["y1"] = {"id": "y1", "name": probe.ALIAS, "domainId": "c",
+                                        "emailAddress": "%s@%s" % (probe.ALIAS, DOMAIN),
+                                        "aliases": {}}
+            else:
+                world.accounts["x1"]["aliases"] = {"0": {"name": probe.ALIAS, "domainId": "c"}}
+            code, report, _ = run_probe(world)
+            self.assertEqual(code, 2, where)
+            self.assertEqual(sets(world), [])
 
 
 class ConfigTest(unittest.TestCase):
