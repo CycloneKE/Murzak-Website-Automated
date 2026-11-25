@@ -10,8 +10,9 @@ two never meet. The POS sends from a shared Murzak no-reply address, and an ERP-
 cannot send email at all. The first visible piece of "these work together" is that the
 customer's own email address is what their ERP and POS send from, with no setup by the customer.
 
-Success: a customer who owns both products sees invoices, receipts, password resets and
-notifications from their ERP/POS arrive from `accounts@theirdomain`, and replies to those
+Success: a customer who owns both products sees every email their ERP/POS site sends (ERPNext
+invoices and notifications; the POS's password-reset codes, staff sign-in emails and low-stock
+alerts) arrive from `accounts@theirdomain`, and replies to those
 emails land in the owner's normal inbox, without anyone at Murzak or the customer touching a
 setting.
 
@@ -97,7 +98,7 @@ The owner picked A.
 
 ## Decided
 
-- Sender address: `accounts@<mail domain>`, display name = the customer's company/shop name.
+- Sender address: `accounts@<mail domain>`, display name = `mailSetup.businessName`.
 - It is an **extra address on the owner's mailbox** (the first mailbox in `mailSetup.mailboxes`),
   so replies arrive in the owner's inbox and no plan slot is used.
 - Authentication: a **separate credential for the ERP** on the owner's mailbox (a Stalwart app
@@ -114,8 +115,16 @@ The owner picked A.
    modes like its siblings. Runner gets step **0d** calling `murzak-mail-link sweep`, non-fatal.
 2. **Find pairs.** Over the Frappe API: all active bench sites with their `web_account`; all
    Sales Orders with a `mailSetup` for those accounts. Desired sender per site:
-   - account has exactly one order with `mailSetup.state == "live"` → `accounts@<that domain>`;
+   - the account has a mail order **in good standing** (`mailSetup.state == "live"`, order
+     `status != Cancelled`, Web Account not Suspended/Cancelled, email service row not
+     Suspended) → `accounts@<that domain>`;
    - otherwise → Murzak no-reply.
+   Fallback therefore happens when renewal suspension does (after the grace window), not before.
+   **Only Murzak-managed Email Accounts are touched.** The sweep owns one Email Account per
+   site, identified by a fixed name (e.g. "Murzak mail") and recorded in the state file. If the
+   site's default outgoing account is one the customer made themselves (their own Gmail,
+   Office 365...), the sweep leaves the site alone and logs it, for both `accounts@` and the
+   no-reply fallback.
 3. **Ensure the Stalwart side** (only when desired is the customer domain), using a Stalwart
    management key in a new root-only file `/etc/murzak/stalwart-admin.env`:
    - `accounts@<domain>` is an address of the owner's mailbox. If the customer already has a
@@ -161,6 +170,12 @@ The owner picked A.
   stop the customer later creating a real `accounts` mailbox that collides with the address.
 - Account with two or more live mail orders: pick the oldest live one and log it. My call.
 - Owner mailbox = first entry in `mailSetup.mailboxes`. My call.
+- "In good standing" uses the same suspension signals and grace window as
+  `murzak-shop-lifecycle`. My call.
+- A customer's own default outgoing Email Account always wins; the sweep never replaces it.
+  My call.
+- Business Email customers on the legacy Hostinger lane (no `mailSetup`) are out of scope and
+  keep the no-reply sender. My call.
 - An optional one-line note in the portal (ERP/POS service page): "Sends email as
   accounts@yourdomain".
 - Logging/alerting shape, consistent with the 0b/0c sweeps.
