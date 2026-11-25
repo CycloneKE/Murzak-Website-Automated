@@ -21,13 +21,21 @@
 #   STALWART_AUTH=bearer                    # bearer (default) or basic
 #   STALWART_API_USER=...                   # basic only
 #   MAIL_HOST=stalwart.example              # submission host; certificate must match
-#   MAIL_SMTP_PORT=587                      # default 587, STARTTLS
+#   MAIL_SMTP_PORT=465                      # default 465; tried first
+#
+# SMTP
+#   Port 465 uses implicit TLS, any other port STARTTLS; certificates are always
+#   verified. If connecting fails (not a refused login or sender), the other of
+#   465 and 587 is tried. Once a login has worked, only that port is used, and the
+#   report's "smtp" field names it.
 #
 # SAFETY
 #   - Nothing is created if mailprobe.invalid already exists, or if the domain
 #     list cannot be read to find out.
 #   - Only objects whose ids this run created are changed or deleted. Cleanup
 #     also runs after failures, Ctrl-C, SIGTERM and a dropped SSH session.
+#   - If the server made an app password on the admin's own account instead, it is
+#     deleted there only after reading it back with the probe's description.
 #   - No server-wide setting is changed. The domain is made with manual DNS, DKIM
 #     and certificate management, so no real DNS is touched.
 #   - Mail goes from and to mailprobe.invalid only.
@@ -40,7 +48,8 @@
 #
 # OUTPUT
 #   {"steps": [{"name", "ok", "request", "response", "note", "attempts"}],
-#    "gate": "pass"|"fail", "leftBehind": [{"kind", "id", "name", "reason"}]}
+#    "gate": "pass"|"fail", "smtp": {"port", "security"}|null,
+#    "leftBehind": [{"kind", "id", "name", "reason"}]}
 #   The gate passes only if alias, credential, submit and revoke are ok.
 #
 # Exit codes: 0 gate passed, nothing left behind
@@ -243,7 +252,7 @@ def load_config(path: str) -> Config:
     if not url.lower().startswith(("http://", "https://")):
         raise ConfigError("STALWART_URL must start with http:// or https://")
     try:
-        port = int(env.get("MAIL_SMTP_PORT") or 587)
+        port = int(env.get("MAIL_SMTP_PORT") or 465)
     except ValueError:
         raise ConfigError("MAIL_SMTP_PORT must be a number") from None
     return Config(url, env["STALWART_API_KEY"], auth, env.get("STALWART_API_USER", ""),
@@ -370,35 +379,85 @@ def may_exist(reply: Reply, error: str | None) -> bool:
     return reply.uncertain or error in ("created without an id", "not reported as created")
 
 
+def open_smtp(host, port, timeout, context=None):
+    """The default connector. With a context, TLS from the first byte; without one
+    the connection starts plain and the caller must STARTTLS."""
+    if context is not None:
+        return smtplib.SMTP_SSL(host, port, timeout=timeout, context=context)
+    return smtplib.SMTP(host, port, timeout=timeout)
+
+
+def security_for(port: int) -> str:
+    return "ssl" if port == 465 else "starttls"
+
+
 class Mail:
     def __init__(self, config: Config, factory, vault: Vault):
-        self.host, self.port = config.mail_host, config.smtp_port
+        self.host = config.mail_host
+        ports = [config.smtp_port] + [p for p in (465, 587) if p != config.smtp_port]
+        self.routes = [(p, security_for(p)) for p in ports]
+        self.worked = None  # the (port, security) a login worked on; then the only one used
+        self.last = self.routes[0]  # route of the latest session
+        self.connection_failures: dict[tuple, str] = {}
         self.factory = factory
         self.vault = vault
 
-    def _session(self, secret, action=None):
-        """(state, detail): "ok", "auth_failed" (535 only) or "error"."""
-        smtp = None
+    def worked_report(self) -> dict | None:
+        return {"port": self.worked[0], "security": self.worked[1]} if self.worked else None
+
+    def failure_report(self) -> list[dict]:
+        return [{"port": port, "security": security, "error": error}
+                for (port, security), error in self.connection_failures.items()]
+
+    def _connect(self, port, security):
+        context = ssl.create_default_context()  # verifies certificate and host name
+        implicit = security == "ssl"
+        smtp = self.factory(self.host, port, timeout=SMTP_TIMEOUT,
+                            context=context if implicit else None)
         try:
-            smtp = self.factory(self.host, self.port, timeout=SMTP_TIMEOUT)
             smtp.ehlo()
-            smtp.starttls(context=ssl.create_default_context())
-            smtp.ehlo()
-            smtp.login(OWNER, secret)
-            if action:
-                action(smtp)
-            return "ok", ""
-        except smtplib.SMTPAuthenticationError as e:
-            return "auth_failed" if e.smtp_code == 535 else "error", self._describe(e)
-        except Exception as e:
-            return "error", self._describe(e)
-        finally:
-            if smtp is not None:
-                try:
-                    smtp.quit()
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        smtp.close()
+            if not implicit:
+                smtp.starttls(context=context)
+                smtp.ehlo()
+        except BaseException:
+            self._close(smtp)
+            raise
+        return smtp
+
+    @staticmethod
+    def _close(smtp):
+        try:
+            smtp.quit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                smtp.close()
+
+    def _session(self, secret, action=None):
+        """(state, detail): "ok", "auth_failed" (535 only) or "error". Another port
+        is tried only if connecting fails, and never once a login has worked."""
+        unreachable = []
+        for route in [self.worked] if self.worked else self.routes:
+            self.last = route
+            try:
+                smtp = self._connect(*route)
+            except Exception as e:
+                problem = self._describe(e)
+                self.connection_failures.setdefault(route, problem)
+                unreachable.append(f"port {route[0]} {route[1]}: {problem}")
+                continue
+            try:
+                smtp.login(OWNER, secret)
+                self.worked = route
+                if action:
+                    action(smtp)
+                return "ok", ""
+            except smtplib.SMTPAuthenticationError as e:
+                return "auth_failed" if e.smtp_code == 535 else "error", self._describe(e)
+            except Exception as e:
+                return "error", self._describe(e)
+            finally:
+                self._close(smtp)
+        return "error", "; ".join(unreachable)
 
     def _describe(self, e: Exception) -> str:
         code = getattr(e, "smtp_code", None)
@@ -558,6 +617,9 @@ class Probe:
         self.credential: Credential | None = None
         self.mailbox_secret = ""
         self.alias_added = False
+        self.alias_removers: list[str] = []  # candidates that removed an alias
+        self.alias_reseeded = False
+        self.alias_stuck = ""
         self.password_was_reset = False
         self.unanswered: list[dict] = []  # creates that may have happened
         self.left_behind: list[dict] = []
@@ -733,37 +795,85 @@ class Probe:
         self.record("account", False, f"could not create the mailbox: {error}", attempts=tried)
 
     def add_alias(self, name, tried) -> Reply | None:
-        """Try each shape until `name` is on the account and nothing was removed."""
+        """Try each shape until `name` is on the account beside every alias that was
+        there before the first try. Returns the reply of the shape that did it."""
+        start = self.account_field("aliases")  # once: what every candidate must keep
+        if start is None:
+            reply, _ = self.read_own("x:Account/get", self.account_id)
+            tried.append(attempt(f"{name}: read before", reply, "cannot read the account's aliases"))
+            return None
+        wanted = {k: e for k, e in start if e.get("name") != name}
+        survivors = [e.get("name") for e in wanted.values()]
+        previous = ""
         for form in ("patch", "map"):
             for field in ("enabled", "enable"):
                 label = f"{name} {form}/{field}"
-                before = self.account_field("aliases")
-                if before is None:
+                now = self.account_field("aliases")
+                if now is not None and (self.lost_aliases(now, survivors)
+                                        or name in {e.get("name") for _, e in now}):
+                    if not self.restore_aliases(wanted, name, tried):
+                        self.alias_stuck = ("could not put the earlier aliases back after "
+                                            f"{previous}; stopped before {label}")
+                        return None
+                    self.alias_reseeded = True
+                    now = self.account_field("aliases")
+                if now is None:
                     reply, _ = self.read_own("x:Account/get", self.account_id)
                     tried.append(attempt(label, reply, "cannot read the account's aliases"))
                     return None
-                others = {k: e for k, e in before if e.get("name") != name}
-                key = next((k for k, e in before if e.get("name") == name), None)
-                key = key or free_key({k for k, _ in before})
+                key = free_key({k for k, _ in now})
                 entry = {"name": name, "domainId": self.domain_id, field: True}
                 patch = ({f"aliases/{key}": entry} if form == "patch"
-                         else {"aliases": {**others, key: entry}})
+                         else {"aliases": {**dict(now), key: entry}})
                 with self.interrupts.held():
                     reply = self.api.call("x:Account/set", {"update": {self.account_id: patch}})
                 error = set_error(reply, "updated", self.account_id)
-                if not error:
-                    after = self.account_field("aliases")
-                    names = {e.get("name") for _, e in after or []}
+                after = self.account_field("aliases")
+                lost = [] if after is None else self.lost_aliases(after, survivors)
+                if lost:
+                    self.alias_removers.append(label)
+                    error = (f"removed an existing alias ({', '.join(lost)}); "
+                             f"the server answered: {error or 'accepted'}")
+                elif not error:
                     if after is None:
                         error = "accepted, but the account could not be read back"
                     elif not self.has_alias(after, name):
                         error = "accepted, but the alias is missing or disabled"
-                    elif not {e.get("name") for e in others.values()} <= names:
-                        error = "accepted, but it removed an existing alias"
                 tried.append(attempt(label, reply, error))
                 if not error:
                     return reply
+                previous = label
         return None
+
+    def lost_aliases(self, aliases, names) -> list[str]:
+        return [n for n in names if not self.has_alias(aliases, n)]
+
+    def restore_aliases(self, wanted: dict, rejected: str, tried) -> bool:
+        """Put the mailbox back to `wanted` (index -> entry) without `rejected`."""
+        names = [e.get("name") for e in wanted.values()]
+
+        def state():
+            now = self.account_field("aliases")
+            good = (now is not None and not self.lost_aliases(now, names)
+                    and rejected not in {e.get("name") for _, e in now})
+            return good, now
+
+        shapes = (
+            ("re-seed: alias map", lambda now: {"aliases": wanted}),
+            ("re-seed: aliases/<n>", lambda now: {f"aliases/{k}": e for k, e in wanted.items()}),
+            ("re-seed: remove the rejected alias",
+             lambda now: {f"aliases/{k}": None for k, e in now if e.get("name") == rejected}),
+        )
+        for label, shape in shapes:
+            good, now = state()
+            if good or now is None:
+                return good
+            patch = shape(now)
+            if patch:
+                with self.interrupts.held():
+                    reply = self.api.call("x:Account/set", {"update": {self.account_id: patch}})
+                tried.append(attempt(label, reply, set_error(reply, "updated", self.account_id)))
+        return state()[0]
 
     def has_alias(self, aliases, name) -> bool:
         return any(e.get("name") == name and e.get("domainId", self.domain_id) == self.domain_id
@@ -775,12 +885,26 @@ class Probe:
         tried = self.tried
         seeded = self.add_alias(SEED_ALIAS_NAME, tried) is not None
         reply = self.add_alias(ALIAS_NAME, tried)
+        ok = seeded and reply is not None
+        notes = []
         if reply is None:
-            return self.record("alias", False, f"no candidate added {ALIAS}", attempts=tried)
-        self.alias_added = True
-        note = (f"added {ALIAS}; the earlier alias '{SEED_ALIAS_NAME}' was kept" if seeded else
-                f"added {ALIAS}; keeping an existing alias was NOT exercised (the first alias failed)")
-        self.record("alias", True, note, reply=reply, attempts=tried)
+            notes.append(f"no candidate added {ALIAS} while keeping the earlier aliases")
+        elif seeded:
+            notes.append(f"added {ALIAS}; the earlier alias '{SEED_ALIAS_NAME}' was kept")
+        if not seeded:
+            notes.append(f"the first alias '{SEED_ALIAS_NAME}' could not be added, so keeping "
+                         "existing aliases could not be tested")
+        if self.alias_removers:
+            notes.append(f"{', '.join(self.alias_removers)} removed an existing alias")
+        if self.alias_reseeded:
+            notes.append("re-seeded the earlier aliases before trying further")
+        if self.alias_stuck:
+            notes.append(self.alias_stuck)
+        self.alias_added = ok
+        self.record("alias", ok, "; ".join(notes), reply=reply if ok else None, attempts=tried)
+        if not ok:
+            # No request here worked, and the last one tried may have removed an alias.
+            self.steps["alias"].update(request=None, response=None)
 
     def step_account_get(self):
         if not self.account_id:
@@ -908,19 +1032,36 @@ class Probe:
 
     def delete_methods(self, credential):
         """(label, function) in the order to try. A function returns None if it cannot apply."""
+        not_found = []  # set when the destroy under our mailbox answered notFound
+
         def as_object():
             if not credential.ident:
                 return None
             args = {"accountId": self.account_id, "destroy": [credential.ident]}
             reply = self.api.call("x:AppPassword/set", args)
-            return reply, set_error(reply, "destroyed", credential.ident)
+            error = set_error(reply, "destroyed", credential.ident)
+            if error == "notFound":
+                not_found.append(True)
+            return reply, error
 
         def as_caller():
-            # One never seen working may have been made on the caller's account.
-            if not credential.ident or credential.verified:
+            # Without accountId this is the admin's own account, where the same id may be
+            # a real password (the backend's key). Only for one never seen working that
+            # our mailbox does not have, and only once a read shows it is the probe's.
+            ident = credential.ident
+            if not not_found or not ident or credential.verified:
                 return None
-            reply = self.api.call("x:AppPassword/set", {"destroy": [credential.ident]})
-            return reply, set_error(reply, "destroyed", credential.ident)
+
+            def ours(item):
+                return item.get("id") == ident and item.get("description") == DESCRIPTION
+
+            read = self.api.call("x:AppPassword/get", {"ids": [ident]}, match=ours)
+            found = read.result.get("list") if read.result else None
+            if not any(isinstance(i, dict) and ours(i) for i in found or []):
+                return read, ("left alone: the caller's account does not show it as the "
+                              "probe's app password")
+            reply = self.api.call("x:AppPassword/set", {"destroy": [ident]})
+            return reply, set_error(reply, "destroyed", ident)
 
         def from_account():
             keys = [k for k, e in self.account_field("credentials") or []
@@ -1023,10 +1164,12 @@ class Probe:
         if not self.alias_added:
             return self.skip("submit", "the alias was not added")
         state, detail = self.mail.send(self.credential.secret)
-        envelope = {"host": self.mail.host, "port": self.mail.port, "security": "starttls",
+        port, security = self.mail.last
+        envelope = {"host": self.mail.host, "port": port, "security": security,
                     "authUser": OWNER, "mailFrom": ALIAS, "headerFrom": ALIAS, "rcptTo": OWNER}
         self.record("submit", state == "sent", detail, request=envelope,
-                    response={"result": state, "detail": detail})
+                    response={"result": state, "detail": detail,
+                              "connectionFailures": self.mail.failure_report()})
 
     def step_password_reset(self):
         if not self.account_id:
@@ -1206,9 +1349,9 @@ def main(argv=None, *, http=None, smtp_factory=None, stdout=None, stderr=None, s
             stderr.write(f"murzak-mail-probe: {redact(str(text), vault.values)}\n")
             stderr.flush()
 
-    def emit(steps, left_behind):
+    def emit(steps, left_behind, route=None):
         results = {s["name"]: s["ok"] for s in steps}
-        report = {"steps": steps, "gate": gate(results), "leftBehind": left_behind}
+        report = {"steps": steps, "gate": gate(results), "smtp": route, "leftBehind": left_behind}
         stdout.write(json.dumps(redact(report, vault.values), indent=2) + "\n")
         stdout.flush()
         log(f"gate: {report['gate']}")
@@ -1228,7 +1371,7 @@ def main(argv=None, *, http=None, smtp_factory=None, stdout=None, stderr=None, s
     vault.add(config.api_key, user=config.api_user or None)
     interrupts = Interrupts(log)
     probe_run = Probe(Api(config, http or urllib_http, vault),
-                      Mail(config, smtp_factory or smtplib.SMTP, vault),
+                      Mail(config, smtp_factory or open_smtp, vault),
                       vault, interrupts, log, sleep)
     previous = {}
     for name in ("SIGINT", "SIGTERM", "SIGHUP"):
@@ -1246,7 +1389,7 @@ def main(argv=None, *, http=None, smtp_factory=None, stdout=None, stderr=None, s
         steps = [probe_run.steps.get(name) or
                  {"name": name, "ok": False, "request": None, "response": None,
                   "note": "not run: the probe crashed"} for name in STEPS]
-        verdict = emit(steps, probe_run.left_behind)
+        verdict = emit(steps, probe_run.left_behind, probe_run.mail.worked_report())
     finally:
         for number, handler in previous.items():
             with contextlib.suppress(ValueError, OSError, TypeError):

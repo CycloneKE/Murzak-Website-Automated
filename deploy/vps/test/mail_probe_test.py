@@ -12,10 +12,12 @@ import json
 import os
 import pathlib
 import smtplib
+import ssl
 import sys
 import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 
 BIN = pathlib.Path(__file__).resolve().parent.parent / "bin"
 
@@ -70,6 +72,15 @@ class FakeStalwart:
         self.destroy_by_owner = opts.get("destroy_by_owner", False)
         # a map-form patch answers with the whole map, mailbox password first
         self.echo_password = opts.get("echo_password", False)
+        # aliases/<n> replaces the whole alias map
+        self.patch_replaces_map = opts.get("patch_replaces_map", False)
+        self.refuse_reseed = opts.get("refuse_reseed", False)  # a lost alias cannot come back
+        self.refuse_alias_names = set(opts.get("refuse_alias_names", ()))
+        self.lost_alias = False
+        self.alias_updates = []  # (alias names before, patch)
+        self.listening = set(opts.get("listening", (465, 587)))
+        self.reject_sender = opts.get("reject_sender", False)
+        self.connections = []  # (port, security) for every SMTP connection tried
 
     def next_id(self, prefix):
         self.seq += 1
@@ -170,19 +181,33 @@ class FakeStalwart:
     def patch_account(self, ident, patch):
         account = self.accounts[ident]
         server_set = {}
+        if any(path.startswith("aliases") for path in patch):
+            self.alias_updates.append(({a["name"] for a in account["aliases"].values()}, copy.deepcopy(patch)))
         for path, value in patch.items():
             head, _, index = path.partition("/")
             if head == "aliases":
+                if index and value is None:
+                    account["aliases"].pop(index, None)
+                    continue
                 form = "patch" if index else "map"
                 entries = [value] if index else list(value.values())
                 for entry in entries:
                     fields = {f for f in ("enabled", "enable") if f in entry}
                     if not any((form, f) in self.alias_accepts for f in fields):
                         return "invalidProperties", None
-                if index:
-                    account["aliases"][index] = value
-                else:
+                    if entry["name"] in self.refuse_alias_names:
+                        return "forbidden", None
+                    if self.refuse_reseed and self.lost_alias and entry["name"] == "keep":
+                        return "forbidden", None
+                before = {a["name"] for a in account["aliases"].values()}
+                if not index:
                     account["aliases"] = value
+                elif self.patch_replaces_map:
+                    account["aliases"] = {index: value}
+                else:
+                    account["aliases"][index] = value
+                if before - {a["name"] for a in account["aliases"].values()} - {"accounts"}:
+                    self.lost_alias = True
             elif head == "credentials":
                 if not index:
                     for entry in value.values():
@@ -257,23 +282,38 @@ class FakeStalwart:
                 return account, own
         return None, []
 
-    def smtp(self, host, port, timeout=None):
+    def smtp(self, host, port, timeout=None, context=None):
+        """A context means implicit TLS; without one the probe must STARTTLS."""
+        implicit = context is not None
+        self.connections.append((port, "ssl" if implicit else "starttls"))
         if "smtp" in self.hooks:
             self.hooks["smtp"]()
-        return FakeSMTP(self)
+        if port not in self.listening:
+            raise ConnectionRefusedError(f"nothing listens on {port}")
+        if implicit != (port == 465):
+            raise smtplib.SMTPServerDisconnected("wrong security for this port")
+        if implicit:
+            assert_verifying(context)
+        return FakeSMTP(self, implicit)
+
+
+def assert_verifying(context):
+    assert context is not None and context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname, \
+        "TLS must verify the certificate"
 
 
 class FakeSMTP:
-    def __init__(self, server):
+    def __init__(self, server, implicit):
         self.server = server
-        self.tls = False
+        self.implicit = self.tls = implicit
         self.account = None
 
     def ehlo(self):
         return 250, b"ok"
 
     def starttls(self, context=None):
-        assert context is not None, "STARTTLS must verify the certificate"
+        assert not self.implicit, "STARTTLS on an implicit TLS connection"
+        assert_verifying(context)
         self.tls = True
 
     def login(self, user, password):
@@ -289,7 +329,7 @@ class FakeSMTP:
     def sendmail(self, sender, recipients, message):
         local = sender.split("@")[0]
         names = [self.account["name"]] + [a["name"] for a in self.account["aliases"].values()]
-        if local not in names:
+        if self.server.reject_sender or local not in names:
             raise smtplib.SMTPSenderRefused(501, b"5.5.4 not your address", sender)
         self.sent = (sender, recipients, message)
         self.server.sent = self.sent
@@ -335,14 +375,15 @@ class RunCase(unittest.TestCase):
         self.addCleanup(lambda: os.environ.pop("MURZAK_STALWART_ENV", None) if old is None
                         else os.environ.__setitem__("MURZAK_STALWART_ENV", old))
 
-    def write_conf(self, auth="bearer"):
+    def write_conf(self, auth="bearer", port=None):
         self.conf.write_text(
             "# test config\n"
             "STALWART_URL=https://stalwart.test\n"
             f"STALWART_API_KEY='{API_KEY}'\n"
             f"STALWART_AUTH={auth}\n"
             f"STALWART_API_USER={API_USER}\n"
-            "MAIL_HOST=stalwart.test\n",
+            "MAIL_HOST=stalwart.test\n"
+            + (f"MAIL_SMTP_PORT={port}\n" if port else ""),
             encoding="utf-8",
         )
         os.chmod(self.conf, 0o600)
@@ -600,6 +641,216 @@ class RevokeTest(RunCase):
         self.run_probe(FakeStalwart())
         checks = self.steps["password_reset"]["checks"]
         self.assertEqual(checks, {"aliasSurvived": True, "appPasswordListed": True, "appPasswordAuth": "ok"})
+
+
+ALL_ALIAS_SHAPES = {("patch", "enabled"), ("patch", "enable"), ("map", "enabled"), ("map", "enable")}
+
+
+class AliasPreservationTest(RunCase):
+    def assert_every_try_started_with_the_seed(self, fake):
+        tries = [before for before, patch in fake.alias_updates
+                 if '"name": "accounts"' in json.dumps(patch)]
+        self.assertTrue(tries)
+        for before in tries:
+            self.assertEqual(before, {"keep"})
+
+    def errors(self):
+        return {a["candidate"]: a["error"] for a in self.steps["alias"]["attempts"]}
+
+    def test_a_destructive_patch_form_is_never_recorded_as_working(self):
+        fake = FakeStalwart(alias_accepts=ALL_ALIAS_SHAPES, patch_replaces_map=True)
+        code, report = self.run_probe(fake)
+        self.assertEqual((code, report["gate"]), (0, "pass"), self.out)
+        patch = next(iter(self.steps["alias"]["request"]["methodCalls"][0][1]["update"].values()))
+        self.assertEqual(sorted(a["name"] for a in patch["aliases"].values()), ["accounts", "keep"])
+        for name in ("accounts patch/enabled", "accounts patch/enable"):
+            self.assertIn("removed an existing alias", self.errors()[name])
+        self.assertIsNone(self.errors()["accounts map/enabled"])
+        note = self.steps["alias"]["note"]
+        self.assertIn("accounts patch/enabled, accounts patch/enable removed an existing alias", note)
+        self.assertIn("re-seeded", note)
+        self.assertTrue(any(c.startswith("re-seed") for c in self.errors()))
+        self.assert_every_try_started_with_the_seed(fake)
+        self.assert_clean(fake)
+
+    def test_only_destructive_shapes_fails_the_step_and_records_no_working_request(self):
+        fake = FakeStalwart(alias_accepts={("patch", "enabled"), ("patch", "enable")}, patch_replaces_map=True)
+        code, report = self.run_probe(fake)
+        self.assertEqual((code, report["gate"]), (1, "fail"))
+        self.assertFalse(self.steps["alias"]["ok"])
+        self.assertIsNone(self.steps["alias"]["request"])
+        self.assertIsNone(self.steps["alias"]["response"])
+        self.assertIn("removed an existing alias", self.steps["alias"]["note"])
+        self.assert_every_try_started_with_the_seed(fake)
+        self.assert_clean(fake)
+
+    def test_stops_when_the_seeded_alias_cannot_be_put_back(self):
+        fake = FakeStalwart(alias_accepts=ALL_ALIAS_SHAPES, patch_replaces_map=True, refuse_reseed=True)
+        code, report = self.run_probe(fake)
+        self.assertEqual((code, report["gate"]), (1, "fail"))
+        self.assertIn("could not put the earlier aliases back", self.steps["alias"]["note"])
+        tried = list(self.errors())
+        self.assertIn("accounts patch/enabled", tried)
+        self.assertNotIn("accounts patch/enable", tried)
+        self.assertTrue(any(c.startswith("re-seed") for c in tried))
+        self.assertIsNone(self.steps["alias"]["request"])
+        self.assert_clean(fake)
+
+    def test_without_a_seeded_alias_preservation_is_unproven_and_fails(self):
+        fake = FakeStalwart(refuse_alias_names={"keep"})
+        code, report = self.run_probe(fake)
+        self.assertEqual((code, report["gate"]), (1, "fail"))
+        self.assertFalse(self.steps["alias"]["ok"])
+        self.assertIn("could not be tested", self.steps["alias"]["note"])
+        self.assertIsNone(self.errors()["accounts patch/enabled"])  # still tried and kept
+        self.assert_clean(fake)
+
+
+class ScopedIds(FakeStalwart):
+    """App password ids are per account: the admin owns a password with the same id."""
+
+    def __init__(self, destroy_error="notFound", admin_has_it=True, **opts):
+        super().__init__(**opts)
+        self.destroy_error, self.admin_has_it = destroy_error, admin_has_it
+        self.admin, self.caller_calls = {}, []
+
+    def app_password(self, verb, args):
+        if "accountId" not in args:  # the caller's own account
+            self.caller_calls.append((verb, args))
+            if verb == "get":
+                return {"list": [dict(self.admin[i]) for i in args["ids"] if i in self.admin]}
+            for ident in args.get("destroy", []):
+                self.admin.pop(ident, None)
+            return {"destroyed": args.get("destroy", [])}
+        if "destroy" in args:
+            return {"notDestroyed": {i: {"type": self.destroy_error} for i in args["destroy"]}}
+        out = super().app_password(verb, args)
+        for made in out.get("created", {}).values():
+            if self.admin_has_it:
+                self.admin[made["id"]] = {"id": made["id"], "description": "backend API access",
+                                          "secret": "admin-backend-key-9f"}
+        return out
+
+    def secrets_for(self, address):
+        account, _ = super().secrets_for(address)
+        return account, []  # every login is refused, so nothing is ever seen working
+
+
+class AdminPasswordTest(RunCase):
+    def test_an_admin_password_with_the_same_id_is_never_deleted(self):
+        fake = ScopedIds()
+        code, report = self.run_probe(fake)
+        self.assertEqual(code, 3)
+        self.assertTrue(fake.caller_calls)
+        self.assertEqual({verb for verb, _ in fake.caller_calls}, {"get"})
+        self.assertEqual(len(fake.admin), 2)
+        self.assertIn("appPassword", [item["kind"] for item in report["leftBehind"]])
+        self.assertNotIn("backend API access", self.out + self.err)
+        self.assertNotIn("admin-backend-key-9f", self.out + self.err)
+
+    def test_nothing_is_destroyed_when_the_caller_account_does_not_show_it(self):
+        fake = ScopedIds(admin_has_it=False)
+        code, _ = self.run_probe(fake)
+        self.assertEqual(code, 3)
+        self.assertEqual({verb for verb, _ in fake.caller_calls}, {"get"})
+
+    def test_the_caller_account_is_untouched_unless_the_answer_was_notFound(self):
+        for refusal in ("forbidden", "invalidArguments"):
+            with self.subTest(refusal):
+                fake = ScopedIds(destroy_error=refusal)
+                code, _ = self.run_probe(fake)
+                self.assertEqual((code, fake.caller_calls), (3, []))
+                self.assertEqual(len(fake.admin), 2)
+
+
+class SmtpRouteTest(RunCase):
+    def ports(self, fake):
+        return [port for port, _ in fake.connections]
+
+    def test_465_with_implicit_tls_is_the_default(self):
+        fake = FakeStalwart()
+        _, report = self.run_probe(fake)
+        self.assertEqual(report["smtp"], {"port": 465, "security": "ssl"})
+        self.assertEqual(set(fake.connections), {(465, "ssl")})
+        self.assertEqual((self.steps["submit"]["request"]["port"], self.steps["submit"]["request"]["security"]),
+                         (465, "ssl"))
+
+    def test_falls_back_to_587_starttls_and_stays_there(self):
+        fake = FakeStalwart(listening={587})
+        code, report = self.run_probe(fake)
+        self.assertEqual((code, report["gate"]), (0, "pass"), self.out)
+        self.assertEqual(report["smtp"], {"port": 587, "security": "starttls"})
+        self.assertEqual(self.ports(fake)[0], 465)
+        self.assertEqual(set(self.ports(fake)[1:]), {587})  # 465 is not tried again
+        self.assertEqual(self.steps["submit"]["request"]["port"], 587)
+        failed = self.steps["submit"]["response"]["connectionFailures"]
+        self.assertEqual([(f["port"], f["security"]) for f in failed], [(465, "ssl")])
+        self.assertIn("ConnectionRefusedError", failed[0]["error"])
+
+    def test_a_configured_587_is_tried_first_then_465(self):
+        self.write_conf(port=587)
+        fake = FakeStalwart(listening={465})
+        _, report = self.run_probe(fake)
+        self.assertEqual(report["smtp"], {"port": 465, "security": "ssl"})
+        self.assertEqual(fake.connections[:2], [(587, "starttls"), (465, "ssl")])
+
+    def test_no_route_reports_null_and_both_errors(self):
+        fake = FakeStalwart(listening=set())
+        _, report = self.run_probe(fake)
+        self.assertIsNone(report["smtp"])
+        self.assertEqual(report["gate"], "fail")
+        for port in ("465", "587"):
+            self.assertIn(f"nothing listens on {port}", self.steps["submit"]["note"])
+        self.assert_clean(fake)
+
+    def test_a_certificate_error_moves_on_without_dropping_verification(self):
+        fake = FakeStalwart()
+        real = fake.smtp
+
+        def bad_certificate(host, port, timeout=None, context=None):
+            if port == 465:
+                assert_verifying(context)
+                raise ssl.SSLCertVerificationError("certificate verify failed")
+            return real(host, port, timeout=timeout, context=context)
+
+        fake.smtp = bad_certificate
+        _, report = self.run_probe(fake)
+        self.assertEqual(report["smtp"], {"port": 587, "security": "starttls"})
+
+    def test_a_refused_login_does_not_try_the_other_port(self):
+        fake = FakeStalwart(app_mode="wrong_account")
+        _, report = self.run_probe(fake)
+        self.assertEqual(set(self.ports(fake)), {465})
+        self.assertIsNone(report["smtp"])
+
+    def test_a_refused_sender_does_not_try_the_other_port(self):
+        fake = FakeStalwart(reject_sender=True)
+        _, report = self.run_probe(fake)
+        self.assertFalse(self.steps["submit"]["ok"])
+        self.assertEqual(set(self.ports(fake)), {465})
+        self.assertEqual(report["smtp"], {"port": 465, "security": "ssl"})  # the login worked
+
+    def test_revoke_proof_never_moves_to_another_port(self):
+        fake = FakeStalwart()
+
+        def close_465_after_delete():
+            if fake.after_delete:
+                fake.listening = {587}
+
+        fake.hooks["smtp"] = close_465_after_delete
+        _, report = self.run_probe(fake)
+        self.assertFalse(self.steps["revoke"]["ok"])
+        self.assertEqual(set(self.ports(fake)), {465})
+        self.assertEqual(report["smtp"], {"port": 465, "security": "ssl"})
+
+    def test_default_factory_picks_the_tls_style(self):
+        with mock.patch.object(probe.smtplib, "SMTP") as plain, \
+                mock.patch.object(probe.smtplib, "SMTP_SSL") as implicit:
+            context = ssl.create_default_context()
+            probe.open_smtp("h", 465, timeout=1, context=context)
+            probe.open_smtp("h", 587, timeout=1)
+        implicit.assert_called_once_with("h", 465, timeout=1, context=context)
+        plain.assert_called_once_with("h", 587, timeout=1)
 
 
 class SafetyTest(RunCase):
