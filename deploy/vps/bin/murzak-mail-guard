@@ -143,10 +143,16 @@ def parse_line(line):
 
 _GREYLIST_WORDS = ("greylist", "graylist")
 _POLICY_WORDS = ("blocked", "spam", "unauthenticated")
-# An email address, matched from the start of its token (which keeps the search linear).
+# Names a receiver quotes in its reply: URLs, email addresses, and dotted names with
+# any path after them. Each pattern starts only at the start of its token, which
+# keeps the search linear.
+_URL = re.compile(r'(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s<>()\[\]"]*')
 _ADDRESS = re.compile(r'(?<![^\s<>()\[\]",;:])[^\s<>()\[\]",;:@]*@[^\s<>()\[\]",;:]*')
-# An enhanced status code x.7.y that is not part of an IP address.
-_POLICY_STATUS = re.compile(r"(?<![0-9.])([45])\.7\.[0-9]{1,3}(?!\.?[0-9])")
+_DOTTED = re.compile(r'(?<![\w-])(?<![\w-]\.)([\w-]+(?:\.[\w-]+)+)(?:[/?#][^\s<>()\[\]"]*)?')
+# An enhanced status code class.subject.detail that is not part of an IP address.
+_STATUS = re.compile(r"(?<![0-9.])([45])\.([0-9]{1,3})\.[0-9]{1,3}(?!\.?[0-9])")
+_RECIPIENT_SUBJECTS = {"1", "2"}  # x.1.x bad address, x.2.x mailbox state
+_POLICY_SUBJECT = "7"  # x.7.x security or policy
 # Receivers whose 4.7.x deferrals are about our reputation (Google, Microsoft, Yahoo).
 _LARGE_PROVIDERS = (
     "google.com", "googlemail.com",
@@ -160,20 +166,36 @@ def _is_large_provider(hostname):
     return any(host == domain or host.endswith("." + domain) for domain in _LARGE_PROVIDERS)
 
 
+def _drop_hostname(match):
+    name = match[1]
+    last_label = name.rpartition(".")[2]
+    if _STATUS.match(name) or not any(char.isalpha() for char in last_label):
+        return match[0]  # a status code (perhaps run into a word), IP address or number
+    return " "
+
+
+def _strip_names(text):
+    """The reply without URLs, email addresses and hostnames: names are not reasons."""
+    text = _ADDRESS.sub(" ", _URL.sub(" ", text))
+    return _DOTTED.sub(_drop_hostname, text)
+
+
 def is_policy_block(code, details, hostname=""):
     """True when a failure looks like a spam or policy block rather than a bad address."""
     if code is None or code < 400:
         return False
-    text = details.lower()
+    text = _strip_names(details.lower())
     if any(word in text for word in _GREYLIST_WORDS):
         return False
-    wording = _ADDRESS.sub(" ", text)  # spam@x.invalid says nothing about us
-    if any(word in wording for word in _POLICY_WORDS):
+    statuses = _STATUS.findall(text)
+    subjects = {subject for _, subject in statuses}
+    # A policy word does not outweigh a status saying the address or mailbox is at fault.
+    if not subjects & _RECIPIENT_SUBJECTS and any(word in text for word in _POLICY_WORDS):
         return True
-    status_classes = _POLICY_STATUS.findall(text)
+    policy_classes = {cls for cls, subject in statuses if subject == _POLICY_SUBJECT}
     if code >= 500:
-        return "5" in status_classes
-    return "4" in status_classes and _is_large_provider(hostname)
+        return "5" in policy_classes
+    return "4" in policy_classes and _is_large_provider(hostname)
 
 
 # ---- Rolling counters ----

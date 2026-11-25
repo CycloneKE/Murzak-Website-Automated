@@ -281,6 +281,80 @@ class PolicyBlockTest(unittest.TestCase):
                      "5.7.1 <spam@x.invalid> not permitted"):
             self.assertTrue(guard.is_policy_block(550, text), text)
 
+    def assert_not_blocks(self, *texts, code=550):
+        for text in texts:
+            self.assertFalse(guard.is_policy_block(code, text, GMAIL), text)
+
+    def assert_blocks(self, *texts, code=550):
+        for text in texts:
+            self.assertTrue(guard.is_policy_block(code, text, GMAIL), text)
+
+    def test_bad_address_bounce_with_a_filter_url_does_not_count(self):
+        self.assert_not_blocks(
+            "550 5.1.1 user unknown; see https://antispam.example.invalid/help",
+            "5.2.2 mailbox full, blocked.example.invalid",
+        )
+
+    def test_words_inside_urls_and_hostnames_do_not_count(self):
+        self.assert_not_blocks(
+            "user unknown, see https://antispam.example.invalid/help",
+            "user unknown (http://192.0.2.1/spam/blocked)",
+            "no such user at mx.antispam.example.invalid.",
+            "no such user, see example.invalid/blocked-senders?why=spam",
+            "relayed by [unauthenticated.example.invalid] user unknown",
+            "listed on 78.217.124.187.spam.example.invalid user unknown",
+        )
+
+    def test_keyword_alone_does_not_override_an_address_or_mailbox_status(self):
+        self.assert_not_blocks(
+            "5.1.1 recipient blocked",
+            "550-5.1.1 no such user. Spam is not accepted.",
+            "5.2.1 mailbox disabled for spam",
+            "Code: 550, Enhanced code: 5.1.1, Message: unauthenticated user unknown",
+            "5.1.1.User unknown, not spam",
+        )
+        self.assert_not_blocks("4.2.2 over quota, spam folder full", code=452)
+
+    def test_a_policy_status_still_counts_beside_an_address_status(self):
+        self.assert_blocks("5.1.0 sender refused; 5.7.1 blocked")
+
+    def test_plain_policy_wording_counts(self):
+        self.assert_blocks(
+            "rejected as spam",
+            "This message is spam.",
+            "Sender blocked...try later",
+            "blocked, see https://help.example.invalid/why",
+            "rejected as spam by mx.example.invalid",
+            "blocked using zen.example.invalid",
+        )
+
+    def test_real_gmail_rejection_counts(self):
+        for event_id in ("delivery.message-rejected", "delivery.dsn-perm-fail"):
+            event = guard.parse_line(find_line(event_id, REJECTED_QID))
+            self.assertIn("has been blocked", event.details)
+            self.assertIn("unauthenticated", event.details)
+            self.assert_blocks(event.details)
+
+    def test_stripping_names_keeps_status_codes(self):
+        self.assert_blocks(
+            "5.7.26 not accepted",
+            "refused [5.7.26].",
+            "5.7.1.Message refused",
+            "refused 5.7.1, see https://help.example.invalid/why",
+            "5.7.1 refused by mx.example.invalid",
+        )
+
+    def test_a_status_code_inside_a_url_does_not_count(self):
+        self.assert_not_blocks("refused, see https://help.example.invalid/codes/5.7.1")
+
+    def test_greylist_veto_ignores_names(self):
+        self.assert_blocks(
+            "4.7.1 blocked, see https://greylist.example.invalid/help",
+            "4.7.1 <greylist@x.invalid> deferred",
+            code=421,
+        )
+        self.assert_blocks("spam refused by graylist.example.invalid")
+
     def test_ip_addresses_are_not_enhanced_codes(self):
         self.assertFalse(guard.is_policy_block(550, "no route to 10.5.7.2"))
         self.assertFalse(guard.is_policy_block(550, "host 5.7.12.9 refused"))
