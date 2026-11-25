@@ -203,4 +203,6 @@ These replace the matching lines above.
   can create one for another account. The first build step is a live check; if it fails, work
   stops and returns to the owner.
 - The `accounts@` alias is kept on fallback. The optional portal line is out of scope.
+- SMTP is not fixed at port 587: `docs/runbooks/email-hosting.md` records 587 timing out and 465
+  (implicit TLS) answering. The port is configurable, default 465.
 

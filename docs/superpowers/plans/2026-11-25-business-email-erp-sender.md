@@ -20,7 +20,7 @@
 - Nothing here may block or fail an ERP/POS build or the runner.
 - Only `*.erp.murzaktech.tech` sites carrying `murzak_web_account` in `site_config.json` are touched.
 - Sender address `accounts@<mail domain>`; display name `mailSetup.businessName`.
-- SMTP: `MAIL_HOST`, port `587`, STARTTLS.
+- SMTP: `MAIL_HOST`, port from `MAIL_SMTP_PORT` (default `465`, implicit TLS; any other port STARTTLS). Port 587 timed out on the live server (`docs/runbooks/email-hosting.md`).
 - Passwords travel on stdin, never in a command line or sudo environment, and are never logged.
 - Files under `deploy/vps/bin/` keep LF endings (already in `.gitattributes`).
 - Tests run with `python deploy/vps/test/<file>.py -v` on Windows, `python3` on the VPS. There is no CI for host scripts, `jq` and `python3` are absent on the dev box, and its WSL distro is broken, so new tests must be Python and must not need either. A test that shells out to bash takes `BASH_BIN` or `shutil.which("bash")` (a bare `"bash"` on Windows can resolve to the broken WSL one).
@@ -64,7 +64,7 @@
 - Create after the run: `deploy/vps/test/fixtures/stalwart/*.json`, `docs/superpowers/specs/2026-11-25-stalwart-probe-results.md`
 
 **Interfaces:**
-- Consumes: `/etc/murzak/stalwart-admin.env` (mode 600): `STALWART_URL`, `STALWART_API_KEY`, `STALWART_AUTH=bearer|basic`, `STALWART_API_USER` (basic only), `MAIL_HOST`, `MAIL_SMTP_PORT` (default 587). Env override `MURZAK_STALWART_ENV`.
+- Consumes: `/etc/murzak/stalwart-admin.env` (mode 600): `STALWART_URL`, `STALWART_API_KEY`, `STALWART_AUTH=bearer|basic`, `STALWART_API_USER` (basic only), `MAIL_HOST`, `MAIL_SMTP_PORT` (default 465). Env override `MURZAK_STALWART_ENV`.
 - Produces: a JSON report on stdout `{"steps": [{"name", "ok", "request", "response", "note"}], "gate": "pass"|"fail"}`; `redact(obj, secrets: list[str])`.
 
 Probe steps, each recorded with the exact request that worked:
@@ -73,7 +73,7 @@ Probe steps, each recorded with the exact request that worked:
 2. `account`: create mailbox `owner` with a generated password.
 3. `alias`: add `accounts` to it without removing existing aliases. Candidates in order: patch `aliases/<n>`; index map `aliases: {"0": {...}}`; field `enabled` then `enable`.
 4. `credential`: as the admin, create an app password on that account described `murzak-erp:probe`. Candidates: `x:AppPassword/set` with `accountId`; then an `AppPassword` entry in the account's `credentials` through `x:Account/set`. Record how the secret is obtained, how credentials are listed, and how one is deleted.
-5. `submit`: SMTP STARTTLS, AUTH as `owner@mailprobe.invalid` with that secret, `MAIL FROM` and header From `accounts@mailprobe.invalid`, to `owner@`.
+5. `submit`: SMTP over TLS, AUTH as `owner@mailprobe.invalid` with that secret, `MAIL FROM` and header From `accounts@mailprobe.invalid`, to `owner@`.
 6. `password_reset`: apply the same patch as `passwordPatch` in `backend/services/email/stalwartClient.js`, then record whether the app password and alias survived.
 7. `revoke`: delete the app password; the same SMTP AUTH must now fail.
 8. `cleanup`: delete account and domain; runs even when earlier steps failed.
@@ -123,7 +123,7 @@ loader.exec_module(probe)
 **Interfaces (produces):**
 - `murzak-shop-mail <site>...`: shared no-reply from `shop-mail.env`, as today. Exit codes unchanged.
 - `murzak-shop-mail --status <site>...`: one stdout line per site, `{"site": s, "default": null}`, `{"site": s, "default": {"name": n, "emailId": e}}` (the enabled default outgoing account) or `{"site": s, "error": "..."}`. Exit 0, or 1 if any site errored. Does not read `shop-mail.env`.
-- `murzak-shop-mail --sender <site>`: env `SENDER_NAME`, `SENDER_ADDRESS`, `SENDER_LOGIN`, `SENDER_SMTP_HOST`, `SENDER_SMTP_PORT` (default 587); password on the first stdin line. Does not read `shop-mail.env`. Exit 0 applied, 2 refused, 1 site or SMTP rejected. Stdout empty.
+- `murzak-shop-mail --sender <site>`: env `SENDER_NAME`, `SENDER_ADDRESS`, `SENDER_LOGIN`, `SENDER_SMTP_HOST`, `SENDER_SMTP_PORT` (default 465), `SENDER_SMTP_SECURITY` (`ssl` or `starttls`; default `ssl` for port 465, else `starttls`); password on the first stdin line. Does not read `shop-mail.env`. Exit 0 applied, 2 refused, 1 site or SMTP rejected. Stdout empty.
 - Both writing modes: optional `SENDER_RETIRE_ACCOUNT=<name>` sets `enable_outgoing=0, default_outgoing=0` on that account after the new one saves.
 - `--sender` refuses (exit 2) when an Email Account with the target name exists with a different `email_id`. The shared mode keeps updating its own account in place, so a changed `SHOP_MAIL_FROM` still rolls out.
 - Commands run directly, without sudo, when `id -un` equals `BENCH_USER` (as in `murzak-shop-lifecycle`'s `as_bench`).
@@ -308,6 +308,7 @@ def link_site(ctx, site: str, web_account: str, status: dict) -> str
 def sweep(ctx) -> int                      # 1 if any site "failed", else 0; one site's error never stops the others
 def main(argv: list[str]) -> int           # "sweep" | "site <name>"; 2 bad input
 ```
+- `Sites.apply_domain` sets `SENDER_SMTP_PORT` from `MAIL_SMTP_PORT` (default 465) and lets shop-mail derive the security.
 - CLI config (env overrides in brackets): `/etc/murzak/frappe-api.env` [`MURZAK_FRAPPE_ENV`]; `/etc/murzak/stalwart-admin.env` [`MURZAK_STALWART_ENV`], mode 400/600 else refuse; `/etc/murzak/shop-mail.env` [`MURZAK_SHOP_MAIL_ENV`], optional, supplies `shared_from` = `SHOP_MAIL_FROM`; state `/var/lib/murzak/mail-link.json` [`MURZAK_MAIL_LINK_STATE`]; `BENCH_DIR`, `BENCH_SITE_SUFFIX`, `MURZAK_SHOP_MAIL_BIN`.
 - Mail order query: `Checkout Order`, filters `web_account = X` and `config_json like %"mailSetup"%`, fields `name, web_account, status, creation, config_json`, `limit_page_length=0`. A response without a `data` list/object is a `ReadError`.
 
