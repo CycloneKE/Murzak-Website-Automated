@@ -3,8 +3,13 @@
 
 Reads Stalwart's log and keeps rolling per-sender delivery counters. Stdlib only.
 """
+import base64
+import copy
+import json
 import re
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -499,6 +504,185 @@ def decide(stats, created_at, cfg, now):
     if stats.recipients >= cfg.volume_per_hour:
         return Trigger("volume", "%d external recipients in 60 min" % stats.recipients)
     return None
+
+
+# ---- Stalwart API ----
+#
+# Management is JMAP at {STALWART_URL}/jmap; server objects have "x:" methods.
+# Live facts (Stalwart v0.16.27, read-only x:*/get on 2026-11-25): an account's
+# "permissions" is {"@type": "Inherit"} by default, and roles carry
+# "enabledPermissions" / "disabledPermissions" maps of permission -> true.
+# "aliases" was {} on every live account, so the entry shape is not yet seen;
+# {name, domainId} entries, or address strings, in a map or a list are accepted.
+
+JMAP_USING = ["urn:ietf:params:jmap:core"]
+HTTP_TIMEOUT = 20
+
+# UNVERIFIED: the brief's first candidate, not yet confirmed live. Run
+# murzak-mail-guard-probe (owner, on the VPS) and set this to its report's
+# "pauseValue" before the guard is deployed. It must turn off emailSend only:
+# the mailbox still signs in and receives.
+PAUSED_PERMISSIONS = {"@type": "Custom", "disabledPermissions": {"emailSend": True}}
+_SEND = "emailSend"
+
+
+class StalwartError(GuardError):
+    pass
+
+
+def paused_permissions(current):
+    """The permissions value that pauses a mailbox whose permissions are `current`.
+
+    Custom permissions of the paused value's kind are kept, with emailSend moved
+    to the disabled map; anything else (Inherit, unknown) gives PAUSED_PERMISSIONS.
+    """
+    if not (isinstance(current, dict) and current.get("@type") == PAUSED_PERMISSIONS["@type"]):
+        return copy.deepcopy(PAUSED_PERMISSIONS)
+    value = copy.deepcopy(current)
+    enabled = value.get("enabledPermissions")
+    if isinstance(enabled, dict):
+        enabled.pop(_SEND, None)
+    disabled = value.get("disabledPermissions")
+    value["disabledPermissions"] = dict(disabled) if isinstance(disabled, dict) else {}
+    value["disabledPermissions"][_SEND] = True
+    return value
+
+
+def _same_permissions(wanted, found):
+    """True when two permissions values mean the same: the server may add empty
+    maps or list permissions set to false."""
+    def normal(value):
+        if not isinstance(value, dict):
+            return value
+        out = {}
+        for key, item in value.items():
+            if isinstance(item, dict) and key != "@type":
+                item = {k for k, v in item.items() if v is True}
+                if not item:
+                    continue
+            out[key] = item
+        return out
+    return normal(wanted) == normal(found)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect would resend the Authorization header to another address.
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _urlopen(request, timeout=None):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    return opener.open(request, timeout=timeout)
+
+
+def _items(value):
+    """The entries of a map or a list."""
+    if isinstance(value, dict):
+        return list(value.values())
+    if isinstance(value, list):
+        return value
+    return []
+
+
+class StalwartApi:
+    """The few admin calls the guard needs. Errors never hold the API key."""
+
+    def __init__(self, cfg, opener=_urlopen):
+        self._url = cfg.stalwart_url.rstrip("/") + "/jmap"
+        self._opener = opener
+        key = cfg.stalwart_key
+        if cfg.stalwart_auth == "basic":
+            blob = base64.b64encode(("%s:%s" % (cfg.stalwart_user, key)).encode("utf-8"))
+            self._authorization = "Basic " + blob.decode("ascii")
+        else:
+            self._authorization = "Bearer " + key
+        self._secrets = [s for s in (key, self._authorization) if s]
+
+    def __repr__(self):
+        return "StalwartApi(%r)" % self._url
+
+    def _scrub(self, text):
+        text = str(text)
+        for secret in self._secrets:
+            text = text.replace(secret, "<redacted>")
+        return text
+
+    def call(self, method_calls):
+        """POST method calls; their responses. Raises StalwartError."""
+        body = json.dumps({"using": JMAP_USING, "methodCalls": method_calls}).encode("utf-8")
+        request = urllib.request.Request(self._url, data=body, method="POST", headers={
+            "Authorization": self._authorization,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        })
+        problem = None
+        try:
+            with self._opener(request, timeout=HTTP_TIMEOUT) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            problem = "HTTP %d" % error.code
+        except (OSError, ValueError) as error:  # URLError, timeouts, TLS
+            problem = self._scrub("%s: %s" % (type(error).__name__, error))
+        # Raised outside the handlers, so no chained traceback can show request data.
+        if problem:
+            raise StalwartError("Stalwart API: " + problem)
+        try:
+            responses = json.loads(raw.decode("utf-8"))["methodResponses"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            responses = None
+        if not isinstance(responses, list):
+            raise StalwartError("Stalwart API: malformed response")
+        return responses
+
+    def _method(self, name, args):
+        """One method call's result. A JMAP error raises with its type only."""
+        responses = self.call([[name, args, "c0"]])
+        first = responses[0] if responses else None
+        if not (isinstance(first, list) and len(first) >= 2 and isinstance(first[1], dict)):
+            raise StalwartError("Stalwart %s: malformed response" % name)
+        if first[0] == "error":
+            kind = first[1].get("type")
+            raise StalwartError("Stalwart %s: %s" % (
+                name, self._scrub(kind) if isinstance(kind, str) else "error"))
+        return first[1]
+
+    def _list(self, name, args):
+        found = self._method(name, args).get("list")
+        if not isinstance(found, list):
+            raise StalwartError("Stalwart %s: no list in the response" % name)
+        return [item for item in found if isinstance(item, dict)]
+
+    def find_account(self, address):
+        """The account whose address or an alias is `address` (any case), or None."""
+        want = address.strip().lower()
+        domains = {d.get("id"): str(d.get("name", "")).lower()
+                   for d in self._list("x:Domain/get", {"ids": None})}
+        for item in self._list("x:Account/get", {"ids": None}):
+            addresses = {str(item.get("emailAddress", "")).lower()}
+            for alias in _items(item.get("aliases")):
+                if isinstance(alias, str):
+                    addresses.add(alias.lower())
+                elif isinstance(alias, dict) and isinstance(alias.get("name"), str):
+                    name = alias["name"].lower()
+                    domain = domains.get(alias.get("domainId", item.get("domainId")))
+                    addresses.add(name if "@" in name else "%s@%s" % (name, domain))
+            if want in addresses:
+                return item
+        return None
+
+    def set_permissions(self, account_id, value):
+        """Set an account's permissions and read them back. Raises on a mismatch."""
+        result = self._method("x:Account/set", {"update": {account_id: {"permissions": value}}})
+        refused = (result.get("notUpdated") or {}).get(account_id)
+        if refused is not None or account_id not in (result.get("updated") or {}):
+            kind = refused.get("type") if isinstance(refused, dict) else None
+            raise StalwartError("Stalwart refused the permissions update: %s" % (
+                self._scrub(kind) if isinstance(kind, str) else "not reported as updated"))
+        found = self._list("x:Account/get", {"ids": [account_id]})
+        now = next((i.get("permissions") for i in found if i.get("id") == account_id), None)
+        if not _same_permissions(value, now):
+            raise StalwartError("Stalwart kept different permissions than were set")
 
 
 # ---- CLI ----

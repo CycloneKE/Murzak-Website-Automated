@@ -6,6 +6,7 @@ No network. Run with
 fixtures/mail_guard/stalwart.log holds lines captured from the live Stalwart
 v0.16.27 log, with every email address replaced by a *.invalid one.
 """
+import base64
 import contextlib
 import copy
 import importlib.machinery
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import traceback
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 
 BIN = pathlib.Path(__file__).resolve().parent.parent / "bin"
@@ -978,6 +980,231 @@ class DecideTest(unittest.TestCase):
         ]
         for seen, created_at, detail in cases:
             self.assertEqual(guard.decide(seen, created_at, cfg, NOW).detail, detail)
+
+
+# ---- Stalwart API ----
+
+API_KEY = "fake-api-key-5c1d"
+INHERIT = {"@type": "Inherit"}
+
+
+class FakeResponse:
+    def __init__(self, body, status=200):
+        self.status = status
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeStalwart:
+    """An opener that records requests and answers x:Account and x:Domain calls."""
+
+    def __init__(self, accounts=(), domains=None):
+        self.accounts = {a["id"]: copy.deepcopy(a) for a in accounts}
+        self.domains = domains or {"b": "platform.invalid", "c": "client.invalid"}
+        self.requests = []
+        self.ignore_updates = False  # accept a /set but keep the old value
+        self.fail_with = None  # (status, body) for every request
+
+    def __call__(self, request, timeout=None):
+        body = json.loads(request.data.decode("utf-8"))
+        self.requests.append({"url": request.full_url, "headers": dict(request.header_items()),
+                              "body": body, "timeout": timeout})
+        if self.fail_with:
+            status, text = self.fail_with
+            raise urllib.error.HTTPError(request.full_url, status, "error", {},
+                                         io.BytesIO(text.encode("utf-8")))
+        answers = [[name, self.answer(name, args), call_id]
+                   for name, args, call_id in body["methodCalls"]]
+        return FakeResponse(json.dumps({"methodResponses": answers}).encode("utf-8"))
+
+    def answer(self, name, args):
+        if name == "x:Domain/get":
+            return {"list": [{"id": i, "name": n} for i, n in self.domains.items()]}
+        if name == "x:Account/get":
+            ids = args.get("ids")
+            found = [copy.deepcopy(a) for i, a in self.accounts.items() if ids is None or i in ids]
+            return {"list": found, "notFound": []}
+        if name == "x:Account/set":
+            updated, not_updated = {}, {}
+            for ident, patch in args.get("update", {}).items():
+                if ident not in self.accounts:
+                    not_updated[ident] = {"type": "notFound"}
+                    continue
+                if not self.ignore_updates:
+                    self.accounts[ident].update(copy.deepcopy(patch))
+                updated[ident] = None
+            return {"updated": updated, "notUpdated": not_updated}
+        return {"type": "unknownMethod"}
+
+    def calls(self, name):
+        return [args for request in self.requests
+                for method, args, _ in request["body"]["methodCalls"] if method == name]
+
+
+def account(ident, address, aliases=None, **extra):
+    return dict({"id": ident, "name": address.partition("@")[0], "domainId": "c",
+                 "emailAddress": address, "aliases": aliases or {},
+                 "roles": {"@type": "User"}, "permissions": dict(INHERIT),
+                 "createdAt": "2026-11-01T10:00:00Z"}, **extra)
+
+
+class StalwartApiTest(unittest.TestCase):
+    def api(self, fake, **changes):
+        return guard.StalwartApi(make_config(**changes), opener=fake)
+
+    def test_call_posts_jmap_core_to_the_endpoint(self):
+        fake = FakeStalwart()
+        responses = self.api(fake).call([["x:Domain/get", {"ids": None}, "c0"]])
+        self.assertEqual(responses[0][0], "x:Domain/get")
+        request = fake.requests[0]
+        self.assertEqual(request["url"], "https://stalwart.invalid/jmap")
+        self.assertEqual(request["body"]["using"], ["urn:ietf:params:jmap:core"])
+        self.assertIsNotNone(request["timeout"])
+
+    def test_find_account_matches_alias_case_insensitive(self):
+        fake = FakeStalwart([
+            account("a1", "owner@client.invalid"),
+            account("a2", "Shop@Client.Invalid",
+                    aliases={"0": {"name": "Sales", "domainId": "c", "enabled": True},
+                             "1": {"name": "info", "domainId": "b"}}),
+        ])
+        api = self.api(fake)
+        self.assertEqual(api.find_account("SHOP@client.invalid")["id"], "a2")
+        self.assertEqual(api.find_account("sales@CLIENT.invalid")["id"], "a2")
+        self.assertEqual(api.find_account("info@platform.invalid")["id"], "a2")
+        self.assertEqual(api.find_account("owner@client.invalid")["id"], "a1")
+        self.assertIsNone(api.find_account("info@client.invalid"))  # alias is on the other domain
+        self.assertIsNone(api.find_account("nobody@client.invalid"))
+
+    def test_find_account_accepts_alias_list_and_address_strings(self):
+        fake = FakeStalwart([
+            account("a1", "one@client.invalid", aliases=[{"name": "two", "domainId": "c"}]),
+            account("a2", "three@client.invalid", aliases=["Four@Client.invalid"]),
+        ])
+        api = self.api(fake)
+        self.assertEqual(api.find_account("two@client.invalid")["id"], "a1")
+        self.assertEqual(api.find_account("four@client.invalid")["id"], "a2")
+
+    def test_set_permissions_reads_back_and_raises_on_mismatch(self):
+        fake = FakeStalwart([account("a1", "owner@client.invalid")])
+        api = self.api(fake)
+        paused = guard.paused_permissions(INHERIT)
+        api.set_permissions("a1", paused)
+        self.assertEqual(fake.calls("x:Account/set"),
+                         [{"update": {"a1": {"permissions": paused}}}])
+        self.assertEqual(fake.calls("x:Account/get")[-1]["ids"], ["a1"])  # read back
+        self.assertEqual(fake.accounts["a1"]["permissions"], paused)
+
+        fake.ignore_updates = True  # the server accepts the update but keeps the old value
+        with self.assertRaises(guard.StalwartError) as caught:
+            api.set_permissions("a1", INHERIT)
+        self.assertIsInstance(caught.exception, guard.GuardError)
+
+    def test_set_permissions_raises_when_the_update_is_refused(self):
+        api = self.api(FakeStalwart([account("a1", "owner@client.invalid")]))
+        with self.assertRaises(guard.StalwartError) as caught:
+            api.set_permissions("missing", guard.paused_permissions(INHERIT))
+        self.assertIn("notFound", str(caught.exception))
+
+    def test_read_back_ignores_empty_maps_the_server_adds(self):
+        fake = FakeStalwart([account("a1", "owner@client.invalid")])
+        original = fake.answer
+
+        def answer(name, args):
+            result = original(name, args)
+            if name == "x:Account/get":
+                for item in result["list"]:
+                    item["permissions"].setdefault("enabledPermissions", {})
+            return result
+
+        fake.answer = answer
+        value = {"@type": "Custom", "disabledPermissions": {"emailSend": True}}
+        self.api(fake).set_permissions("a1", value)  # does not raise
+
+    def test_api_key_never_in_error_message(self):
+        fake = FakeStalwart()
+        fake.fail_with = (500, '{"type":"serverFail","detail":"bad key %s"}' % API_KEY)
+        for auth, user in (("bearer", ""), ("basic", "admin")):
+            api = self.api(fake, stalwart_auth=auth, stalwart_user=user)
+            with self.assertRaises(guard.StalwartError) as caught:
+                api.find_account("owner@client.invalid")
+            error = caught.exception
+            text = str(error) + repr(error) + "".join(
+                traceback.format_exception(type(error), error, error.__traceback__))
+            self.assertNotIn(API_KEY, text)
+            self.assertIn("500", str(error))
+            self.assertIsNone(error.__cause__)
+            self.assertTrue(error.__context__ is None or error.__suppress_context__)
+
+    def test_transport_error_hides_the_key(self):
+        def opener(request, timeout=None):
+            raise OSError("reset while sending %s" % request.get_header("Authorization"))
+
+        api = guard.StalwartApi(make_config(), opener=opener)
+        with self.assertRaises(guard.StalwartError) as caught:
+            api.call([["x:Domain/get", {"ids": None}, "c0"]])
+        self.assertNotIn(API_KEY, str(caught.exception))
+
+    def test_method_error_raises_with_its_type_only(self):
+        def opener(request, timeout=None):
+            body = {"methodResponses": [
+                ["error", {"type": "forbidden", "description": "key " + API_KEY}, "c0"]]}
+            return FakeResponse(json.dumps(body).encode("utf-8"))
+
+        with self.assertRaises(guard.StalwartError) as caught:
+            guard.StalwartApi(make_config(), opener=opener).find_account("a@client.invalid")
+        self.assertIn("forbidden", str(caught.exception))
+        self.assertNotIn(API_KEY, str(caught.exception))
+
+    def test_malformed_response_raises(self):
+        api = guard.StalwartApi(make_config(),
+                                opener=lambda request, timeout=None: FakeResponse(b"<html>"))
+        with self.assertRaises(guard.StalwartError):
+            api.call([["x:Domain/get", {"ids": None}, "c0"]])
+
+    def test_bearer_and_basic_auth_headers(self):
+        fake = FakeStalwart()
+        self.api(fake).call([["x:Domain/get", {"ids": None}, "c0"]])
+        self.assertEqual(fake.requests[-1]["headers"]["Authorization"], "Bearer " + API_KEY)
+        self.api(fake, stalwart_auth="basic", stalwart_user="admin").call(
+            [["x:Domain/get", {"ids": None}, "c0"]])
+        expected = "Basic " + base64.b64encode(("admin:" + API_KEY).encode()).decode()
+        self.assertEqual(fake.requests[-1]["headers"]["Authorization"], expected)
+
+    def test_repr_hides_the_key(self):
+        api = self.api(FakeStalwart())
+        self.assertNotIn(API_KEY, repr(api) + str(api))
+
+
+class PausedPermissionsTest(unittest.TestCase):
+    def test_paused_value_disables_only_email_send(self):
+        value = guard.PAUSED_PERMISSIONS
+        self.assertEqual(value.get("disabledPermissions"), {"emailSend": True})
+        self.assertNotEqual(value["@type"], "Inherit")
+
+    def test_from_inherit_gives_a_copy_of_the_paused_value(self):
+        value = guard.paused_permissions({"@type": "Inherit"})
+        self.assertEqual(value, guard.PAUSED_PERMISSIONS)
+        value["disabledPermissions"]["other"] = True
+        self.assertNotIn("other", guard.PAUSED_PERMISSIONS["disabledPermissions"])
+
+    def test_keeps_existing_custom_permissions(self):
+        current = {"@type": guard.PAUSED_PERMISSIONS["@type"],
+                   "enabledPermissions": {"emailSend": True, "jmapEmailGet": True},
+                   "disabledPermissions": {"interactAi": True}}
+        value = guard.paused_permissions(current)
+        self.assertEqual(value["@type"], current["@type"])
+        self.assertEqual(value["enabledPermissions"], {"jmapEmailGet": True})
+        self.assertEqual(value["disabledPermissions"], {"interactAi": True, "emailSend": True})
+        self.assertIn("emailSend", current["enabledPermissions"])  # input untouched
 
 
 class MainTest(unittest.TestCase):
