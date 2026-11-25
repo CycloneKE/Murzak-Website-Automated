@@ -902,10 +902,11 @@ def pause(api, cfg, state, address, reason, now, mailer=send_mail, persist=None)
 
     False when it is already paused or cannot send anyway. A record whose change
     was never verified is applied again, keeping the permissions saved first. A
-    record whose account is gone, or whose address is now another account's, is
-    closed. Raises ProtectedAccount for a platform sender or admin account, and
-    GuardError when there is no such mailbox or the pause fails. A failed pause is
-    rolled back; if that cannot be confirmed, the record and an incident stay.
+    record is closed only once its account no longer exists; one whose account
+    exists but no longer holds the address is left alone (False). Raises
+    ProtectedAccount for a platform sender or admin account, and GuardError when
+    there is no such mailbox or the pause fails. A failed pause is rolled back; if
+    that cannot be confirmed, the record and an incident stay.
 
     persist() saves the state. It is called before the permissions change, so a
     crash cannot lose the previous ones, and again once the outcome is known.
@@ -919,12 +920,13 @@ def pause(api, cfg, state, address, reason, now, mailer=send_mail, persist=None)
     if account is not None and not account.get("id"):
         raise GuardError("cannot read the account of %s" % address)
     record = state["paused"].get(address)
-    if record is not None:
-        if account is None:  # the address is gone; is the account?
-            account = api.get_account(record["account_id"])
-        if account is None or account["id"] != record["account_id"]:
-            _drop_record(state, address, GUARD_ACTOR, now)
-            save()
+    if record is not None and (account is None or account["id"] != record["account_id"]):
+        # Stale only if its account is gone. While that exists, dropping the record
+        # would lose the permissions that bring it back.
+        if api.get_account(record["account_id"]) is not None:
+            return False
+        _drop_record(state, address, GUARD_ACTOR, now)
+        save()
     if account is None:
         raise GuardError("no mailbox found for %s" % address)
     account_id = account["id"]

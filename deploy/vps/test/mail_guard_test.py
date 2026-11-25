@@ -2029,21 +2029,57 @@ class StaleRecordTest(RecoveryTestCase):
         self.assertTrue(self.pause(now=LATER))
         self.assertEqual(self.state["paused"][self.ADDRESS]["previous"], INHERIT)
 
-    def test_address_that_moved_to_another_account_is_paused_there(self):
-        self.pause("sales@client.invalid")
+    def move_alias(self):
+        """sales@ leaves a1, which still exists, and becomes an alias of a2."""
         self.fake.accounts["a1"]["aliases"] = {}
         self.fake.accounts["a2"]["aliases"] = {"0": {"name": "sales", "domainId": "c"}}
-        self.assertTrue(self.pause("sales@client.invalid", now=LATER))
-        record = self.state["paused"]["sales@client.invalid"]
-        self.assertEqual((record["account_id"], record["previous"]), ("a2", CUSTOM))
-        self.assert_closed_by_guard(self.state["incidents"][0])
+
+    def assert_record_left_alone(self):
+        before = copy.deepcopy(self.state)
+        servers = copy.deepcopy(self.fake.accounts)
+        updates, mails = len(self.fake.calls("x:Account/set")), len(self.smtp.sent)
+        self.assertIs(self.pause("sales@client.invalid", reason="again", now=LATER,
+                                 persist=self.fail), False)
+        self.assertEqual(self.state, before)
+        self.assertEqual(self.fake.accounts, servers)
+        self.assertEqual(len(self.fake.calls("x:Account/set")), updates)
+        self.assertEqual(len(self.smtp.sent), mails)
+
+    def test_alias_moved_to_another_account_keeps_the_record(self):
+        self.pause("sales@client.invalid")
+        self.move_alias()
+        self.assert_record_left_alone()
+        # The saved permissions still bring the first account back.
+        guard.unpause(self.api, self.state, "sales@client.invalid", "owner", LATER)
+        self.assertEqual(self.permissions("a1"), INHERIT)
+        self.assertEqual(self.permissions("a2"), CUSTOM)
+
+    def test_unconfirmed_record_of_a_moved_alias_is_left_alone(self):
+        self.unconfirmed(address="sales@client.invalid")
+        self.move_alias()
+        self.assert_record_left_alone()
 
     def test_record_stands_while_its_account_exists(self):
         self.pause("sales@client.invalid")
+        self.fake.accounts["a1"]["aliases"] = {}  # the address is nobody's now
+        self.assert_record_left_alone()
+
+    def test_unconfirmed_record_of_a_removed_alias_is_left_alone(self):
+        self.unconfirmed(address="sales@client.invalid")
         self.fake.accounts["a1"]["aliases"] = {}
+        self.assert_record_left_alone()
+
+    def test_record_is_kept_when_its_account_cannot_be_looked_up(self):
+        self.pause()
+        self.recreate()
+        real = self.fake.answer
+        self.fake.answer = lambda name, args: (
+            {} if args.get("ids") == ["a1"] else real(name, args))
         before = copy.deepcopy(self.state)
-        self.assertIs(self.pause("sales@client.invalid", now=LATER), False)
+        with self.assertRaises(guard.StalwartError):
+            self.pause(now=LATER, persist=self.fail)
         self.assertEqual(self.state, before)
+        self.assertEqual(self.fake.accounts["a9"]["permissions"], INHERIT)
 
     def test_an_account_read_without_an_id_does_not_make_the_record_stale(self):
         self.pause()
