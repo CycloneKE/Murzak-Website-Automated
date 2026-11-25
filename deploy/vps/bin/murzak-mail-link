@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+#
+# murzak-mail-link
+#
+# Makes a customer's ERP/POS site send mail as accounts@<their own domain> when
+# their account also has live Business Email, and fall back to the shared
+# Murzak no-reply sender when it no longer does.
+#
+# NOT RUNNABLE YET: this file holds only the decision rules. The mail server
+# adapter, the state file and the sweep are still to be added, and until then
+# running it does nothing and exits 2.
+#
+# Design: docs/superpowers/specs/2026-11-25-business-email-erp-sender-design.md
+#
+# THE RULES
+#   - A mail order is in good standing only while its setup is "live", the order
+#     is not Cancelled or Deleted, the account is not Suspended or Cancelled and
+#     the plan's own service row is not Suspended (the lapse signals
+#     murzak-shop-lifecycle follows). Nothing moves a setup out of "live".
+#   - A site's default outgoing account is changed only when there is none, it
+#     is the shared sender, or the state record shows this script wrote it. A
+#     customer's own sender is never replaced.
+#
+# Standard library only.
+
+from __future__ import annotations
+
+import json
+import sys
+import unicodedata
+from dataclasses import dataclass
+
+SENDER_LOCAL_PART = "accounts"
+SENDER_NAME_MAX = 100
+
+
+@dataclass(frozen=True)
+class MailOrder:
+    name: str
+    status: str
+    created: str
+    state: str
+    plan_id: str
+    domain: str
+    business_name: str
+    owner_local_part: str
+    stalwart_domain_id: str | None
+
+
+def _text(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _parse_order(row: dict) -> MailOrder | None:
+    try:
+        config = json.loads(row.get("config_json"))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    setup = config.get("mailSetup") if isinstance(config, dict) else None
+    if not isinstance(setup, dict):
+        return None
+    mailboxes = setup.get("mailboxes")
+    # The first mailbox is the owner's.
+    owner = mailboxes[0] if isinstance(mailboxes, list) and mailboxes else None
+    local_part = _text(owner.get("localPart")) if isinstance(owner, dict) else ""
+    domain = _text(setup.get("domain"))
+    if not domain or not local_part:
+        return None
+    return MailOrder(
+        name=_text(row.get("name")),
+        status=_text(row.get("status")),
+        created=_text(row.get("creation")),
+        state=_text(setup.get("state")),
+        plan_id=_text(setup.get("planId")),
+        domain=domain,
+        business_name=_text(setup.get("businessName")),
+        owner_local_part=local_part,
+        stalwart_domain_id=_text(setup.get("stalwartDomainId")) or None,
+    )
+
+
+def parse_orders(rows: list[dict]) -> list[MailOrder]:
+    """Checkout Order rows that carry a usable mail setup; the rest are skipped."""
+    return [order for order in map(_parse_order, rows) if order is not None]
+
+
+def good_orders(account: dict, orders: list[MailOrder]) -> list[MailOrder]:
+    """The account's mail orders that are live and not lapsed, oldest first."""
+    if _text(account.get("account_status")).lower() in ("suspended", "cancelled"):
+        return []
+    suspended = {
+        service.get("service_id")
+        for service in account.get("selected_services") or []
+        if service.get("status") == "Suspended"
+    }
+    good = [
+        order for order in orders
+        if order.state == "live"
+        and order.status not in ("Cancelled", "Deleted")
+        and order.plan_id not in suspended
+    ]
+    return sorted(good, key=lambda order: (order.created, order.name))
+
+
+def sender_name(business_name: str, domain: str) -> str:
+    """The display name to send as: the business name made safe, else the domain."""
+    kept = "".join(
+        " " if unicodedata.category(char) == "Cc" else char
+        for char in business_name
+        if char not in '<>"\\'
+    )
+    # Stripped again after the cut: Frappe strips document names, so a trailing
+    # space would never match the account it saved.
+    return " ".join(kept.split())[:SENDER_NAME_MAX].rstrip() or domain
+
+
+def _wrote(record: dict | None, current: dict | None) -> bool:
+    """Whether the state record proves `current` is the account this script saved."""
+    if not record or not current:
+        return False
+    if "accountName" not in record or "emailId" not in record:
+        return False
+    return current["name"] == record["accountName"] and current["emailId"] == record["emailId"]
+
+
+def plan_site(current: dict | None, record: dict | None, desired: MailOrder | None,
+              shared_from: str | None, credential_ok: bool) -> str:
+    """What to do with one site.
+
+    current        the site's default outgoing account, {"name", "emailId"}, or None
+    record         what the state file says was last written there, or None
+    desired        the mail order the site should send as, or None
+    shared_from    the shared sender's address, or None when it is not configured
+    credential_ok  whether the recorded mail credential still exists
+
+    Returns "skip_customer", "noop", "apply_domain", "apply_shared" or "leave".
+    """
+    on_shared = bool(shared_from) and current is not None and current["emailId"] == shared_from
+    written = _wrote(record, current)
+    if current is not None and not on_shared and not written:
+        return "skip_customer"
+    if desired is not None:
+        address = f"{SENDER_LOCAL_PART}@{desired.domain}"
+        if written and current["emailId"] == address and credential_ok:
+            return "noop"
+        return "apply_domain"
+    if not shared_from:
+        return "leave"
+    return "noop" if on_shared else "apply_shared"
+
+
+def main(argv: list[str]) -> int:
+    print("murzak-mail-link is not runnable yet: only its decision rules exist", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
