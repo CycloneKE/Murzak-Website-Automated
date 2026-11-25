@@ -692,6 +692,22 @@ class StalwartApi:
                 return item
         return None
 
+    def get_account(self, account_id):
+        """The account with this id, or None when the server says there is none.
+
+        An answer that says neither raises: a failed lookup is not a missing account.
+        """
+        result = self._method("x:Account/get", {"ids": [account_id]})
+        found = result.get("list")
+        if isinstance(found, list):
+            for item in found:
+                if isinstance(item, dict) and item.get("id") == account_id:
+                    return item
+            if account_id in (result.get("notFound") or []):
+                return None
+        raise StalwartError(
+            "Stalwart x:Account/get: account neither returned nor reported missing")
+
     def account_addresses(self, account):
         """Every address of an account find_account returned."""
         return _addresses(account, self._domain_names())
@@ -717,7 +733,8 @@ def _new_state():
     return {
         "cursor": None,  # timestamp of the newest log line read
         "counters": {},
-        "paused": {},  # address -> {"previous", "reason", "at", "account_id"}
+        # address -> {"previous", "reason", "at", "account_id", "confirmed"}
+        "paused": {},
         "incidents": [],
         "runs": 0,
         "alerts": {},
@@ -804,6 +821,7 @@ def send_mail(cfg, to, subject, body, smtp_factory=smtplib.SMTP_SSL):
 
 # ---- Pause and unpause ----
 
+GUARD_ACTOR = "mail-guard"  # closed_by of an incident the guard closes itself
 PAUSE_NOTICE_SUBJECT = "Sending from your mailbox has been paused"
 # No thresholds or counts: they would tell an abuser how to stay under them.
 PAUSE_NOTICE_BODY = """\
@@ -836,90 +854,150 @@ def _send_pause_notice(cfg, address, mailer):
         print("pause notice to %s was not sent: %s" % (address, why), file=sys.stderr)
 
 
+def _open_incidents(state, address):
+    return [incident for incident in state["incidents"]
+            if incident["type"] == "pause" and incident["address"] == address
+            and incident["closed"] is None]
+
+
+def _ensure_incident(state, address, reason, now):
+    """Open a pause incident for the address unless one is open already."""
+    if not _open_incidents(state, address):
+        state["incidents"].append({
+            "id": uuid.uuid4().hex,
+            "type": "pause",
+            "address": address,
+            "reason": reason,
+            "opened": now.isoformat(),
+            "alerted": None,
+            "closed": None,
+        })
+
+
+def _drop_record(state, address, closed_by, now):
+    """Forget a pause and close its incident."""
+    del state["paused"][address]
+    for incident in _open_incidents(state, address):
+        incident["closed"] = now.isoformat()
+        incident["closed_by"] = closed_by
+
+
+def _confirm_previous(api, account_id, previous):
+    """True only once the account is seen to hold `previous`, restoring it if needed."""
+    try:
+        account = api.get_account(account_id)
+        if account is not None and _same_permissions(previous, account.get("permissions")):
+            return True
+    except Exception:
+        pass  # unreadable: restoring reads the account back too
+    try:
+        api.set_permissions(account_id, previous)
+    except Exception:
+        return False
+    return True
+
+
 def pause(api, cfg, state, address, reason, now, mailer=send_mail, persist=None):
     """Stop one mailbox sending. True when this call paused it.
 
-    False, with nothing recorded, when it is already paused or cannot send anyway.
-    Raises ProtectedAccount for a platform sender or admin account, and GuardError
-    when there is no such mailbox or the pause fails.
+    False when it is already paused or cannot send anyway. A record whose change
+    was never verified is applied again, keeping the permissions saved first. A
+    record whose account is gone, or whose address is now another account's, is
+    closed. Raises ProtectedAccount for a platform sender or admin account, and
+    GuardError when there is no such mailbox or the pause fails. A failed pause is
+    rolled back; if that cannot be confirmed, the record and an incident stay.
 
     persist() saves the state. It is called before the permissions change, so a
-    crash cannot lose the previous ones, and again once the incident is recorded.
+    crash cannot lose the previous ones, and again once the outcome is known.
     """
     address = address.strip().lower()
     if is_exempt(address, cfg):
         raise ProtectedAccount("%s is a platform sender and is never paused" % address)
-    if address in state["paused"]:
-        return False
+    save = persist or (lambda: None)
+
     account = api.find_account(address)
+    if account is not None and not account.get("id"):
+        raise GuardError("cannot read the account of %s" % address)
+    record = state["paused"].get(address)
+    if record is not None:
+        if account is None:  # the address is gone; is the account?
+            account = api.get_account(record["account_id"])
+        if account is None or account["id"] != record["account_id"]:
+            _drop_record(state, address, GUARD_ACTOR, now)
+            save()
     if account is None:
         raise GuardError("no mailbox found for %s" % address)
+    account_id = account["id"]
+
+    # One record per account, whichever of its addresses it was made under: a second
+    # would save the paused value as "previous".
+    key = next((other for other, held in state["paused"].items()
+                if held["account_id"] == account_id), None)
+    record = None if key is None else state["paused"][key]
+    if record is not None and record["confirmed"]:
+        return False  # even if a person has switched sending back on
+
     if (account.get("roles") or {}).get("@type") == "Admin":
         raise ProtectedAccount("%s is an admin account and is never paused" % address)
     if any(is_exempt(other, cfg) for other in api.account_addresses(account)):
         raise ProtectedAccount(
             "%s belongs to a platform sender and is never paused" % address)
-    account_id = account.get("id")
-    # One record per account: a second would save the paused value as "previous".
-    if any(record.get("account_id") == account_id for record in state["paused"].values()):
-        return False
-    previous = account.get("permissions")
-    if not (account_id and isinstance(previous, dict) and "@type" in previous):
-        raise GuardError("cannot read the permissions of %s" % address)
-    if _sending_disabled(previous):
-        return False
 
-    save = persist or (lambda: None)
-    state["paused"][address] = {
-        "previous": copy.deepcopy(previous),
-        "reason": reason,
-        "at": now.isoformat(),
-        "account_id": account_id,
-    }
+    new = record is None
+    if new:
+        previous = account.get("permissions")
+        if not (isinstance(previous, dict) and "@type" in previous):
+            raise GuardError("cannot read the permissions of %s" % address)
+        if _sending_disabled(previous):
+            return False
+        key = address
+        record = state["paused"][key] = {
+            "previous": copy.deepcopy(previous),
+            "reason": reason,
+            "at": now.isoformat(),
+            "account_id": account_id,
+            "confirmed": False,
+        }
     try:
         save()
-    except Exception:
-        del state["paused"][address]  # nothing was changed
+    except BaseException:
+        if new:
+            del state["paused"][key]  # nothing was changed
         raise
+    previous = record["previous"]
     try:
         api.set_permissions(account_id, paused_permissions(previous))
-    except Exception:
-        del state["paused"][address]
+    except BaseException:
+        # The server may have applied it all the same.
+        if _confirm_previous(api, account_id, previous):
+            _drop_record(state, key, GUARD_ACTOR, now)
+        else:
+            _ensure_incident(state, key, record["reason"], now)
         save()
         raise
-    state["incidents"].append({
-        "id": uuid.uuid4().hex,
-        "type": "pause",
-        "address": address,
-        "reason": reason,
-        "opened": now.isoformat(),
-        "alerted": None,
-        "closed": None,
-    })
+    record["confirmed"] = True
+    _ensure_incident(state, key, record["reason"], now)
     try:
         save()
     finally:  # the mailbox is paused now, so it is told even if saving fails
-        _send_pause_notice(cfg, address, mailer)
+        _send_pause_notice(cfg, key, mailer)
     return True
 
 
 def unpause(api, state, address, actor, now):
     """Restore the permissions saved by pause and close the incident.
 
-    Raises GuardError if the address is not paused. When restoring fails, the
-    record and the incident stay as they were.
+    An account that no longer exists has nothing to restore: its record is cleared.
+    Raises GuardError if the address is not paused. When the account cannot be
+    looked up or restored, the record and the incident stay as they were.
     """
     address = address.strip().lower()
     record = state["paused"].get(address)
     if record is None:
         raise GuardError("%s is not paused" % address)
-    api.set_permissions(record["account_id"], record["previous"])
-    del state["paused"][address]
-    for incident in state["incidents"]:
-        if (incident["type"] == "pause" and incident["address"] == address
-                and incident["closed"] is None):
-            incident["closed"] = now.isoformat()
-            incident["closed_by"] = actor
+    if api.get_account(record["account_id"]) is not None:
+        api.set_permissions(record["account_id"], record["previous"])
+    _drop_record(state, address, actor, now)
 
 
 # ---- CLI ----

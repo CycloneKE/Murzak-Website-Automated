@@ -1038,7 +1038,8 @@ class FakeStalwart:
         if name == "x:Account/get":
             ids = args.get("ids")
             found = [copy.deepcopy(a) for i, a in self.accounts.items() if ids is None or i in ids]
-            return {"list": found, "notFound": []}
+            return {"list": found,
+                    "notFound": [i for i in ids or [] if i not in self.accounts]}
         if name == "x:Account/set":
             updated, not_updated = {}, {}
             for ident, patch in args.get("update", {}).items():
@@ -1114,6 +1115,18 @@ class StalwartApiTest(unittest.TestCase):
         with self.assertRaises(guard.StalwartError) as caught:
             api.set_permissions("a1", INHERIT)
         self.assertIsInstance(caught.exception, guard.GuardError)
+
+    def test_get_account_by_id_or_none_when_reported_missing(self):
+        api = self.api(FakeStalwart([account("a1", "owner@client.invalid")]))
+        self.assertEqual(api.get_account("a1")["emailAddress"], "owner@client.invalid")
+        self.assertIsNone(api.get_account("gone"))
+
+    def test_get_account_raises_when_the_answer_does_not_say(self):
+        fake = FakeStalwart()
+        for answer in ({}, {"list": []}, {"list": [], "notFound": ["other"]}):
+            fake.answer = lambda name, args, answer=answer: answer
+            with self.assertRaises(guard.StalwartError):
+                self.api(fake).get_account("a1")
 
     def test_set_permissions_raises_when_the_update_is_refused(self):
         api = self.api(FakeStalwart([account("a1", "owner@client.invalid")]))
@@ -1301,7 +1314,7 @@ class StateTest(unittest.TestCase):
                      blocklists={"zen.spamhaus.org": "clear"})
         state["paused"]["b@client.invalid"] = {
             "previous": CUSTOM, "reason": "café", "at": NOW.isoformat(),
-            "account_id": "a1"}
+            "account_id": "a1", "confirmed": False}
         guard.save_atomic(self.path, state)
         loaded = guard.load_state(self.path)
         self.assertEqual(loaded, state)
@@ -1461,7 +1474,7 @@ class PauseTest(PauseTestCase):
         self.assertIs(self.pause("Shop@Client.INVALID "), True)
         self.assertEqual(self.state["paused"], {self.ADDRESS: {
             "previous": INHERIT, "reason": "250 external recipients in 60 min",
-            "at": NOW.isoformat(), "account_id": "a1"}})
+            "at": NOW.isoformat(), "account_id": "a1", "confirmed": True}})
         self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
         [incident] = self.state["incidents"]
         self.assertTrue(incident["id"])
@@ -1499,10 +1512,9 @@ class PauseTest(PauseTestCase):
 
     def test_already_paused_sender_is_not_paused_again(self):
         self.assertTrue(self.pause())
-        before, requests = copy.deepcopy(self.state), len(self.fake.requests)
+        before = copy.deepcopy(self.state)
         self.assertIs(self.pause("SHOP@client.invalid", reason="again", now=LATER), False)
         self.assertEqual(self.state, before)
-        self.assertEqual(len(self.fake.requests), requests)  # known from the record alone
         self.assertEqual(len(self.fake.calls("x:Account/set")), 1)
         self.assertEqual(len(self.smtp.sent), 1)
 
@@ -1548,10 +1560,12 @@ class PauseTest(PauseTestCase):
         self.assertTrue(self.pause(persist=persist))
         state, server = saved[0]
         self.assertEqual(state["paused"][self.ADDRESS]["previous"], INHERIT)
+        self.assertIs(state["paused"][self.ADDRESS]["confirmed"], False)
         self.assertEqual(server, INHERIT)  # not changed yet
         state, server = saved[-1]  # and the incident is saved once the pause holds
         self.assertEqual(state, self.state)
         self.assertEqual(len(state["incidents"]), 1)
+        self.assertIs(state["paused"][self.ADDRESS]["confirmed"], True)
         self.assertEqual(server, guard.paused_permissions(INHERIT))
 
     def test_nothing_changes_when_the_state_cannot_be_saved(self):
@@ -1719,6 +1733,379 @@ class UnpauseTest(PauseTestCase):
         self.assertEqual(second["closed_by"], "second")
         self.assertIsNone(other["closed"])
         self.assertNotIn("closed_by", other)
+
+
+class RecoveryTestCase(PauseTestCase):
+    def break_calls(self, broken):
+        """A call for which broken(name, args) is true gets no usable answer.
+
+        The server still acts on it: an update is applied before its answer is lost.
+        """
+        real = self.fake.answer
+
+        def answer(name, args):
+            result = real(name, args)
+            return {} if broken(name, args) else result
+
+        self.fake.answer = answer
+        return lambda: setattr(self.fake, "answer", real)  # mends the server
+
+    def lose_the_read_back(self):
+        """The first x:Account/get after an update fails; later ones work."""
+        seen = []
+
+        def broken(name, args):
+            if name == "x:Account/set":
+                seen.append("set")
+            elif name == "x:Account/get" and seen == ["set"]:
+                seen.append("lost")
+                return True
+            return False
+
+        return self.break_calls(broken)
+
+    def lose_everything_after_the_update(self):
+        updated = []
+
+        def broken(name, args):
+            if name == "x:Account/set":
+                updated.append(name)
+            return bool(updated)
+
+        return self.break_calls(broken)
+
+    def unconfirmed(self, previous=INHERIT, address=PauseTestCase.ADDRESS, ident="a1"):
+        """The record a pause leaves when it is cut off before the change is verified."""
+        self.state["paused"][address] = {
+            "previous": copy.deepcopy(previous), "reason": "first reason",
+            "at": NOW.isoformat(), "account_id": ident, "confirmed": False}
+
+    def recreate(self, ident="a9"):
+        del self.fake.accounts["a1"]
+        self.fake.accounts[ident] = account(ident, self.ADDRESS)
+
+    def open_incidents(self):
+        return [i for i in self.state["incidents"] if i["closed"] is None]
+
+
+class FailedPauseTest(RecoveryTestCase):
+    def assert_rolled_back(self, saved):
+        self.assertEqual(self.permissions(), INHERIT)
+        self.assertEqual(self.state, empty_state())
+        self.assertEqual(saved[-1], empty_state())
+        self.assertEqual(self.smtp.sent, [])
+
+    def fail_a_pause(self):
+        saved = []
+        with self.assertRaises(guard.StalwartError) as caught:
+            self.pause(persist=lambda: saved.append(copy.deepcopy(self.state)))
+        return saved, caught.exception
+
+    def test_failed_read_back_restores_previous_and_removes_the_record(self):
+        self.lose_the_read_back()
+        saved, error = self.fail_a_pause()
+        self.assertIn("no list", str(error))  # the first failure is the one raised
+        self.assert_rolled_back(saved)
+        self.assertEqual(len(self.fake.calls("x:Account/set")), 2)  # pause, restore
+
+    def test_lost_update_answer_restores_previous(self):
+        lost = []
+
+        def broken(name, args):
+            if name == "x:Account/set" and not lost:
+                lost.append(name)
+                return True
+            return False
+
+        self.break_calls(broken)
+        saved, error = self.fail_a_pause()
+        self.assertIn("not reported as updated", str(error))
+        self.assert_rolled_back(saved)
+
+    def test_mismatching_read_back_restores_previous(self):
+        real = self.fake.answer
+
+        def answer(name, args):
+            result = real(name, args)
+            if name == "x:Account/set" and self.permissions() != INHERIT:
+                self.permissions()["serverAddition"] = "x"
+            return result
+
+        self.fake.answer = answer
+        saved, error = self.fail_a_pause()
+        self.assertIn("different permissions", str(error))
+        self.assert_rolled_back(saved)
+
+    def test_an_unchanged_account_needs_no_restore(self):
+        self.fake.ignore_updates = True
+        saved, _ = self.fail_a_pause()
+        self.assert_rolled_back(saved)
+        self.assertEqual(len(self.fake.calls("x:Account/set")), 1)
+
+    def assert_kept(self, saved):
+        self.assertEqual(self.state["paused"], {self.ADDRESS: {
+            "previous": INHERIT, "reason": "250 external recipients in 60 min",
+            "at": NOW.isoformat(), "account_id": "a1", "confirmed": False}})
+        [incident] = self.state["incidents"]
+        self.assertEqual(incident, {
+            "id": incident["id"], "type": "pause", "address": self.ADDRESS,
+            "reason": "250 external recipients in 60 min", "opened": NOW.isoformat(),
+            "alerted": None, "closed": None})
+        self.assertEqual(saved[-1], self.state)
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_record_is_kept_when_the_account_cannot_be_confirmed(self):
+        self.lose_everything_after_the_update()
+        saved, _ = self.fail_a_pause()
+        self.assert_kept(saved)
+
+    def test_record_is_kept_when_previous_cannot_be_restored(self):
+        updates = []
+        self.lose_the_read_back()
+        real = self.fake.answer
+
+        def answer(name, args):
+            if name == "x:Account/set":
+                updates.append(name)
+                self.fake.ignore_updates = len(updates) > 1  # the restore does nothing
+            return real(name, args)
+
+        self.fake.answer = answer
+        saved, _ = self.fail_a_pause()
+        self.assert_kept(saved)
+        self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
+
+    def test_an_interrupted_update_is_rolled_back_too(self):
+        real = self.api.set_permissions
+        calls = []
+
+        def interrupted(account_id, value):
+            real(account_id, value)
+            calls.append(value)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+
+        saved = []
+        with unittest.mock.patch.object(self.api, "set_permissions", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.pause(persist=lambda: saved.append(copy.deepcopy(self.state)))
+        self.assert_rolled_back(saved)
+
+
+class UnconfirmedRecordTest(RecoveryTestCase):
+    def assert_confirmed(self, previous):
+        record = self.state["paused"][self.ADDRESS]
+        self.assertEqual(record, {
+            "previous": previous, "reason": "first reason", "at": NOW.isoformat(),
+            "account_id": "a1", "confirmed": True})
+        self.assertEqual(self.permissions(), guard.paused_permissions(previous))
+        [incident] = self.open_incidents()
+        self.assertEqual(incident["address"], self.ADDRESS)
+        [message] = self.smtp.sent
+        self.assertEqual(message["To"], self.ADDRESS)
+
+    def test_unconfirmed_record_is_paused_again(self):
+        self.unconfirmed()  # cut off before the account changed: it can still send
+        saved = []
+        self.assertIs(self.pause(
+            reason="later reason", now=LATER,
+            persist=lambda: saved.append(copy.deepcopy(self.state))), True)
+        self.assert_confirmed(INHERIT)
+        self.assertFalse(saved[0]["paused"][self.ADDRESS]["confirmed"])
+        self.assertEqual(saved[-1], self.state)
+
+    def test_saved_previous_is_never_overwritten(self):
+        # Cut off after the change: the account already holds the paused value.
+        self.unconfirmed(previous=CUSTOM)
+        self.fake.accounts["a1"]["permissions"] = guard.paused_permissions(CUSTOM)
+        self.assertTrue(self.pause(now=LATER))
+        self.assert_confirmed(CUSTOM)
+
+    def test_state_saved_before_the_change_is_enough_to_finish_the_pause(self):
+        saved = []
+        self.pause(persist=lambda: saved.append(copy.deepcopy(self.state)))
+        self.state = saved[0]  # as if the process died there
+        self.fake.accounts["a1"]["permissions"] = dict(INHERIT)
+        self.smtp.sent.clear()
+        self.assertTrue(self.pause())
+        self.assertTrue(self.state["paused"][self.ADDRESS]["confirmed"])
+        self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
+
+    def test_a_failed_retry_rolls_back_to_the_originally_saved_previous(self):
+        self.unconfirmed(previous=CUSTOM)
+        self.fake.accounts["a1"]["permissions"] = guard.paused_permissions(CUSTOM)
+        self.lose_the_read_back()
+        with self.assertRaises(guard.StalwartError):
+            self.pause(now=LATER)
+        self.assertEqual(self.permissions(), CUSTOM)
+        self.assertEqual(self.state["paused"], {})
+
+    def test_unconfirmed_record_is_retried_through_another_alias(self):
+        self.unconfirmed()
+        self.assertTrue(self.pause("sales@client.invalid", now=LATER))
+        self.assertEqual(list(self.state["paused"]), [self.ADDRESS])
+        self.assert_confirmed(INHERIT)
+
+    def test_retry_after_a_kept_failure_reuses_its_incident(self):
+        mend = self.lose_everything_after_the_update()
+        with self.assertRaises(guard.StalwartError):
+            self.pause(reason="first reason")
+        [incident] = copy.deepcopy(self.state["incidents"])
+        mend()
+        self.assertTrue(self.pause(now=LATER))
+        self.assert_confirmed(INHERIT)
+        self.assertEqual(self.state["incidents"], [incident])
+
+    def test_retry_that_is_rolled_back_closes_the_incident(self):
+        mend = self.lose_everything_after_the_update()
+        with self.assertRaises(guard.StalwartError):
+            self.pause()
+        mend()
+        self.fake.accounts["a1"]["permissions"] = dict(INHERIT)
+        self.fake.ignore_updates = True
+        with self.assertRaises(guard.StalwartError):
+            self.pause(now=LATER)
+        self.assertEqual(self.state["paused"], {})
+        [incident] = self.state["incidents"]
+        self.assertEqual(incident["closed"], LATER.isoformat())
+        self.assertEqual(incident["closed_by"], "mail-guard")
+
+    def test_retry_keeps_the_record_when_the_state_cannot_be_saved(self):
+        def persist():
+            raise OSError("disk full")
+
+        self.unconfirmed()
+        before = copy.deepcopy(self.state)
+        with self.assertRaises(OSError):
+            self.pause(persist=persist)
+        self.assertEqual(self.state, before)
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+
+    def test_unconfirmed_record_of_a_now_protected_account_is_not_applied(self):
+        self.unconfirmed()
+        self.fake.accounts["a1"]["roles"] = {"@type": "Admin"}
+        before = copy.deepcopy(self.state)
+        with self.assertRaises(guard.ProtectedAccount):
+            self.pause()
+        self.assertEqual(self.state, before)
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+
+    def test_confirmed_record_is_left_alone_after_a_person_re_enables_sending(self):
+        self.pause()
+        self.fake.accounts["a1"]["permissions"] = dict(INHERIT)
+        before = copy.deepcopy(self.state)
+        self.assertIs(self.pause(now=LATER, persist=self.fail), False)
+        self.assertEqual(self.state, before)
+        self.assertEqual(self.permissions(), INHERIT)
+        self.assertEqual(len(self.fake.calls("x:Account/set")), 1)
+
+    def test_unconfirmed_record_can_be_unpaused(self):
+        self.unconfirmed(previous=CUSTOM)
+        self.fake.accounts["a1"]["permissions"] = guard.paused_permissions(CUSTOM)
+        guard.unpause(self.api, self.state, self.ADDRESS, "owner", LATER)
+        self.assertEqual(self.permissions(), CUSTOM)
+        self.assertEqual(self.state["paused"], {})
+
+
+class StaleRecordTest(RecoveryTestCase):
+    def assert_closed_by_guard(self, incident):
+        self.assertEqual(incident["closed"], LATER.isoformat())
+        self.assertEqual(incident["closed_by"], "mail-guard")
+
+    def test_recreated_mailbox_is_paused_and_the_stale_incident_closed(self):
+        self.pause()
+        self.recreate()
+        self.assertTrue(self.pause(now=LATER))
+        self.assertEqual(self.state["paused"][self.ADDRESS]["account_id"], "a9")
+        self.assertEqual(self.permissions("a9"), guard.paused_permissions(INHERIT))
+        old, new = self.state["incidents"]
+        self.assert_closed_by_guard(old)
+        self.assertIsNone(new["closed"])
+        self.assertEqual(len(self.smtp.sent), 2)
+
+    def test_stale_unconfirmed_record_does_not_lend_its_previous(self):
+        self.unconfirmed(previous=CUSTOM)
+        self.recreate()
+        self.assertTrue(self.pause(now=LATER))
+        self.assertEqual(self.state["paused"][self.ADDRESS]["previous"], INHERIT)
+
+    def test_address_that_moved_to_another_account_is_paused_there(self):
+        self.pause("sales@client.invalid")
+        self.fake.accounts["a1"]["aliases"] = {}
+        self.fake.accounts["a2"]["aliases"] = {"0": {"name": "sales", "domainId": "c"}}
+        self.assertTrue(self.pause("sales@client.invalid", now=LATER))
+        record = self.state["paused"]["sales@client.invalid"]
+        self.assertEqual((record["account_id"], record["previous"]), ("a2", CUSTOM))
+        self.assert_closed_by_guard(self.state["incidents"][0])
+
+    def test_record_stands_while_its_account_exists(self):
+        self.pause("sales@client.invalid")
+        self.fake.accounts["a1"]["aliases"] = {}
+        before = copy.deepcopy(self.state)
+        self.assertIs(self.pause("sales@client.invalid", now=LATER), False)
+        self.assertEqual(self.state, before)
+
+    def test_an_account_read_without_an_id_does_not_make_the_record_stale(self):
+        self.pause()
+        del self.fake.accounts["a1"]["id"]
+        before = copy.deepcopy(self.state)
+        with self.assertRaises(guard.GuardError):
+            self.pause(now=LATER)
+        self.assertEqual(self.state, before)
+
+    def test_deleted_mailbox_loses_its_record_and_is_reported_unknown(self):
+        self.pause()
+        del self.fake.accounts["a1"]
+        saved = []
+        with self.assertRaises(guard.GuardError):
+            self.pause(now=LATER,
+                       persist=lambda: saved.append(copy.deepcopy(self.state)))
+        self.assertEqual(self.state["paused"], {})
+        self.assert_closed_by_guard(self.state["incidents"][0])
+        self.assertEqual(saved, [self.state])
+
+    def test_stale_record_is_cleared_even_when_the_new_account_is_protected(self):
+        self.pause()
+        self.recreate()
+        self.fake.accounts["a9"]["roles"] = {"@type": "Admin"}
+        saved = []
+        with self.assertRaises(guard.ProtectedAccount):
+            self.pause(now=LATER,
+                       persist=lambda: saved.append(copy.deepcopy(self.state)))
+        self.assertEqual(self.state["paused"], {})
+        self.assertEqual(saved, [self.state])
+        self.assertEqual(self.permissions("a9"), INHERIT)
+
+    def test_unpause_of_a_deleted_account_clears_the_record(self):
+        self.pause()
+        del self.fake.accounts["a1"]
+        self.assertIsNone(
+            guard.unpause(self.api, self.state, self.ADDRESS, "owner", LATER))
+        self.assertEqual(self.state["paused"], {})
+        [incident] = self.state["incidents"]
+        self.assertEqual(incident["closed"], LATER.isoformat())
+        self.assertEqual(incident["closed_by"], "owner")
+        self.assertEqual(len(self.fake.calls("x:Account/set")), 1)  # the pause only
+
+    def test_unpause_after_a_recreate_leaves_the_new_account_alone(self):
+        self.pause()
+        self.recreate()
+        self.fake.accounts["a9"]["permissions"] = copy.deepcopy(CUSTOM)
+        guard.unpause(self.api, self.state, self.ADDRESS, "owner", LATER)
+        self.assertEqual(self.permissions("a9"), CUSTOM)
+        self.assertEqual(self.state["paused"], {})
+
+    def test_a_failed_lookup_is_not_taken_for_a_missing_account(self):
+        self.pause()
+        before = copy.deepcopy(self.state)
+        # Neither returned nor reported missing.
+        for answer in ({}, {"list": []}, {"list": [], "notFound": []}):
+            self.fake.answer = lambda name, args, answer=answer: answer
+            with self.assertRaises(guard.StalwartError):
+                guard.unpause(self.api, self.state, self.ADDRESS, "owner", LATER)
+            with self.assertRaises(guard.StalwartError):
+                self.pause(now=LATER)
+            self.assertEqual(self.state, before)
 
 
 class MainTest(unittest.TestCase):
