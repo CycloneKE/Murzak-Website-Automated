@@ -266,6 +266,21 @@ class PolicyBlockTest(unittest.TestCase):
         for host in ("", "mx.example.invalid", "evilgoogle.com", "google.com.example.invalid"):
             self.assertFalse(guard.is_policy_block(421, text, host), host)
 
+    def test_words_inside_email_addresses_do_not_count(self):
+        for text in ("5.1.1 <spam@x.invalid> user unknown",
+                     "5.1.1 user blocked@y.invalid does not exist",
+                     "no mailbox bob@spam-blocked.invalid here",
+                     "unknown recipient (unauthenticated.user@y.invalid).",
+                     "unknown:'antispam+bob@y.invalid'"):
+            self.assertFalse(guard.is_policy_block(550, text), text)
+
+    def test_words_next_to_email_addresses_still_count(self):
+        for text in ("<a@x.invalid> rejected as spam",
+                     "blocked:<a@x.invalid>",
+                     "spam@x.invalid: sender is unauthenticated",
+                     "5.7.1 <spam@x.invalid> not permitted"):
+            self.assertTrue(guard.is_policy_block(550, text), text)
+
     def test_ip_addresses_are_not_enhanced_codes(self):
         self.assertFalse(guard.is_policy_block(550, "no route to 10.5.7.2"))
         self.assertFalse(guard.is_policy_block(550, "host 5.7.12.9 refused"))
@@ -473,6 +488,104 @@ class CountersTest(unittest.TestCase):
         counters = {}
         guard.prune(counters, NOW, guard.WINDOW)
         self.assertEqual(counters, {})
+
+
+def rejected_without_scalar(recipients, ts=NOW, code=550, details="blocked", qid=1,
+                            queue="remote"):
+    """A delivery.message-rejected line naming only the envelope list."""
+    to = ", ".join('"%s"' % r for r in recipients)
+    return (
+        "%s INFO Message rejected by remote server (delivery.message-rejected) "
+        'queueId = %s, queueName = "%s", from = "a@x.invalid", to = [%s], size = 100, '
+        'total = %d, hostname = "%s", code = %d, details = "%s", elapsed = 5ms'
+        % (stamp(ts), qid, queue, to, len(recipients), GMAIL, code, details)
+    )
+
+
+class AmbiguousRejectionTest(unittest.TestCase):
+    """A rejection naming several envelope recipients cannot say which ones failed."""
+
+    BOTH = ["b@y.invalid", "c@z.invalid"]
+
+    def setUp(self):
+        self.submitted = queued(1, "a@x.invalid", self.BOTH)
+
+    def keys(self, counters):
+        return sorted(e[4] for e in counters["a@x.invalid"])
+
+    def stats(self, counters, now=NOW):
+        return guard.sender_stats(counters, "a@x.invalid", now)
+
+    def test_policy_rejection_records_only_a_message_marker(self):
+        for code in (550, 421):
+            counters = counted(self.submitted, rejected_without_scalar(self.BOTH, code=code))
+            self.assertEqual(self.keys(counters), ["1", "1|*"], code)
+            marker = [e for e in counters["a@x.invalid"] if e[4] == "1|*"][0]
+            self.assertEqual((marker[0], marker[2], marker[3]), (NOW.isoformat(), 0, True))
+            self.assertEqual(
+                self.stats(counters),
+                guard.Stats(attempts=0, delivered=0, perm_fail=0, policy_blocks=1, recipients=2),
+            )
+
+    def test_other_rejection_records_nothing(self):
+        for code, details in ((550, "5.1.1 user unknown"), (451, "try again later")):
+            counters = counted(
+                self.submitted,
+                rejected_without_scalar(self.BOTH, code=code, details=details),
+            )
+            self.assertEqual(self.keys(counters), ["1"], code)
+
+    def test_marker_and_dsn_lines_count_the_message_once(self):
+        lines = [self.submitted, rejected_without_scalar(self.BOTH)]
+        lines += [outcome("delivery.dsn-perm-fail", 1, "a@x.invalid", r, code=550,
+                          details="blocked") for r in self.BOTH]
+        self.assertEqual(
+            self.stats(counted(*lines)),
+            guard.Stats(attempts=2, delivered=0, perm_fail=2, policy_blocks=1, recipients=2),
+        )
+
+    def test_a_delivered_recipient_is_not_overwritten(self):
+        counters = counted(
+            self.submitted,
+            outcome("delivery.delivered", 1, "a@x.invalid", "c@z.invalid", code=250),
+            rejected_without_scalar(self.BOTH),
+        )
+        stats = self.stats(counters)
+        self.assertEqual((stats.delivered, stats.perm_fail), (1, 0))
+
+    def test_repeated_marker_is_one_entry_with_the_latest_time(self):
+        later = NOW + timedelta(minutes=30)
+        events = parse_all([self.submitted,
+                            rejected_without_scalar(self.BOTH, code=421),
+                            rejected_without_scalar(self.BOTH, code=421, ts=later)])
+        counters = {}
+        guard.add_events(counters, events)
+        first = copy.deepcopy(counters)
+        guard.add_events(counters, events)
+        self.assertEqual(counters, first)
+        self.assertEqual(self.keys(counters), ["1", "1|*"])
+        self.assertEqual(self.stats(counters, NOW + timedelta(minutes=80)).policy_blocks, 1)
+        guard.prune(counters, NOW + timedelta(minutes=91), guard.WINDOW)
+        self.assertEqual(senders(counters), [])
+
+    def test_marker_needs_an_authenticated_remote_message(self):
+        self.assertEqual(senders(counted(rejected_without_scalar(self.BOTH))), [])
+        counters = counted(self.submitted, rejected_without_scalar(self.BOTH, queue="report"))
+        self.assertEqual(self.keys(counters), ["1"])
+
+    def test_single_recipient_rejection_records_the_outcome(self):
+        for code, kind in ((550, "perm_fail"), (421, "temp_fail")):
+            counters = counted(queued(1, "a@x.invalid", ["b@y.invalid"]),
+                               rejected_without_scalar(["b@y.invalid"], code=code))
+            self.assertEqual(self.keys(counters), ["1", "1|b@y.invalid"])
+            entry = [e for e in counters["a@x.invalid"] if e[4] == "1|b@y.invalid"][0]
+            self.assertEqual(entry[1:4], [kind, 1, True])
+
+    def test_scalar_to_makes_a_rejection_unambiguous(self):
+        line = rejected_without_scalar(self.BOTH).replace(
+            "code = 550", 'to = "c@z.invalid", code = 550')
+        counters = counted(self.submitted, line)
+        self.assertEqual(self.keys(counters), ["1", "1|c@z.invalid"])
 
 
 class MainTest(unittest.TestCase):
