@@ -14,6 +14,8 @@ import io
 import json
 import pathlib
 import sys
+import tempfile
+import traceback
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -660,6 +662,322 @@ class AmbiguousRejectionTest(unittest.TestCase):
             "code = 550", 'to = "c@z.invalid", code = 550')
         counters = counted(self.submitted, line)
         self.assertEqual(self.keys(counters), ["1", "1|c@z.invalid"])
+
+
+# Made-up values: nothing here is a real credential.
+REQUIRED_ENV = {
+    "STALWART_URL": "https://stalwart.invalid",
+    "STALWART_API_KEY": "fake-api-key-5c1d",
+    "ADMIN_EMAILS": "ops@platform.invalid",
+    "SMTP_HOST": "mail.platform.invalid",
+    "SMTP_USER": "alerts@platform.invalid",
+    "SMTP_PASSWORD": "fake-smtp-password-9f2a",
+}
+SECRETS = (REQUIRED_ENV["STALWART_API_KEY"], REQUIRED_ENV["SMTP_PASSWORD"])
+PLATFORM_SENDERS = {
+    "admin@murzaktech.tech", "alerts@murzaktech.tech", "postmaster@murzaktech.tech",
+}
+INTEGER_KEYS = (
+    "SMTP_PORT", "POLICY_BLOCKS", "BOUNCE_MIN", "VOLUME_PER_HOUR", "YOUNG_DAYS",
+    "YOUNG_VOLUME_PER_HOUR", "MAIL_OUTBOUND_PER_HOUR", "MAIL_OUTBOUND_YOUNG_PER_HOUR",
+    "CAP_PLATFORM",
+)
+
+
+def env_text(**changes):
+    """An env file with the required keys; a value of None leaves the key out."""
+    env = dict(REQUIRED_ENV, **changes)
+    return "".join("%s=%s\n" % (key, value) for key, value in env.items() if value is not None)
+
+
+def load_env(content):
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory) / "mail-guard.env"
+        path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+        return guard.load_config(path)
+
+
+class LoadConfigTest(unittest.TestCase):
+    def error(self, content):
+        with self.assertRaises(guard.ConfigError) as caught:
+            load_env(content)
+        return caught.exception
+
+    def assert_hidden(self, error, *values):
+        """Neither the message nor a printed traceback shows any of the values."""
+        shown = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        for value in values:
+            self.assertNotIn(value, str(error))
+            self.assertNotIn(value, repr(error))
+            self.assertNotIn(value, shown)
+
+    def test_load_config_defaults_and_overrides(self):
+        cfg = load_env(env_text())
+        self.assertEqual(
+            (cfg.stalwart_url, cfg.stalwart_key, cfg.stalwart_auth, cfg.stalwart_user),
+            ("https://stalwart.invalid", "fake-api-key-5c1d", "bearer", ""),
+        )
+        self.assertEqual(
+            (cfg.smtp_host, cfg.smtp_port, cfg.smtp_user, cfg.smtp_password),
+            ("mail.platform.invalid", 465, "alerts@platform.invalid",
+             "fake-smtp-password-9f2a"),
+        )
+        self.assertEqual(cfg.admin_emails, ["ops@platform.invalid"])
+        self.assertEqual(cfg.alerts_from, "alerts@murzaktech.tech")
+        self.assertEqual(cfg.exempt, frozenset(PLATFORM_SENDERS))
+        self.assertEqual((cfg.ip, cfg.domain), ("187.124.217.78", "murzaktech.tech"))
+        self.assertEqual((cfg.cap_normal, cfg.cap_young, cfg.cap_platform), (100, 30, 500))
+        self.assertEqual(cfg.state_dir, pathlib.Path("/var/lib/murzak/mail-guard"))
+        self.assertEqual((cfg.policy_blocks, cfg.bounce_min, cfg.bounce_rate), (3, 10, 0.25))
+        self.assertEqual(
+            (cfg.volume_per_hour, cfg.young_days, cfg.young_volume_per_hour), (200, 14, 60))
+
+        cfg = load_env(env_text(
+            STALWART_AUTH="basic", STALWART_API_USER="apiuser",
+            ADMIN_EMAILS="one@platform.invalid, two@platform.invalid,",
+            SMTP_PORT="587", ALERTS_FROM="guard@platform.invalid",
+            EXEMPT_SENDERS="news@platform.invalid, billing@platform.invalid",
+            GUARD_IP="192.0.2.7", GUARD_DOMAIN="platform.invalid", STATE_DIR="/tmp/guard",
+            POLICY_BLOCKS="4", BOUNCE_MIN="11", BOUNCE_RATE="0.5", VOLUME_PER_HOUR="201",
+            YOUNG_DAYS="15", YOUNG_VOLUME_PER_HOUR="61", MAIL_OUTBOUND_PER_HOUR="101",
+            MAIL_OUTBOUND_YOUNG_PER_HOUR="31", CAP_PLATFORM="501",
+        ))
+        self.assertEqual((cfg.stalwart_auth, cfg.stalwart_user), ("basic", "apiuser"))
+        self.assertEqual(cfg.admin_emails, ["one@platform.invalid", "two@platform.invalid"])
+        self.assertEqual(cfg.smtp_port, 587)
+        self.assertEqual(cfg.alerts_from, "guard@platform.invalid")
+        self.assertEqual(
+            cfg.exempt,
+            PLATFORM_SENDERS | {"news@platform.invalid", "billing@platform.invalid"},
+        )
+        self.assertEqual((cfg.ip, cfg.domain), ("192.0.2.7", "platform.invalid"))
+        self.assertEqual(cfg.state_dir, pathlib.Path("/tmp/guard"))
+        self.assertEqual((cfg.policy_blocks, cfg.bounce_min, cfg.bounce_rate), (4, 11, 0.5))
+        self.assertEqual(
+            (cfg.volume_per_hour, cfg.young_days, cfg.young_volume_per_hour), (201, 15, 61))
+        self.assertEqual((cfg.cap_normal, cfg.cap_young, cfg.cap_platform), (101, 31, 501))
+
+    def test_file_syntax(self):
+        lines = [
+            "ADMIN_EMAILS=ops@platform.invalid",  # first line, behind the byte order mark
+            "# comment", "", "   # indented comment", "a line without an equals sign",
+            "STALWART_AUTH=BEARER",
+            "  STALWART_URL = https://stalwart.invalid/  ",
+            'STALWART_API_KEY="key=with#signs"',
+            "SMTP_PASSWORD='quoted password'",
+            "SMTP_HOST=mail.platform.invalid",
+            "SMTP_USER=alerts@platform.invalid",
+            "#SMTP_PORT=25",
+            "POLICY_BLOCKS=",
+        ]
+        # A Windows editor's byte order mark and line endings change nothing.
+        cfg = load_env("\r\n".join(lines).encode("utf-8-sig"))
+        self.assertEqual(cfg.stalwart_auth, "bearer")
+        self.assertEqual(cfg.stalwart_url, "https://stalwart.invalid")
+        self.assertEqual(cfg.stalwart_key, "key=with#signs")
+        self.assertEqual(cfg.smtp_password, "quoted password")
+        self.assertEqual((cfg.smtp_port, cfg.policy_blocks), (465, 3))
+
+    def test_missing_required_key_raises_without_value(self):
+        for key in REQUIRED_ENV:
+            for value in (None, ""):
+                error = self.error(env_text(**{key: value}))
+                self.assertIn(key, str(error))
+                self.assert_hidden(error, *SECRETS)
+                self.assertIsInstance(error, guard.GuardError)
+
+    def test_every_missing_key_is_named(self):
+        message = str(self.error(""))
+        for key in REQUIRED_ENV:
+            self.assertIn(key, message)
+        self.assertNotIn("STALWART_API_USER", message)
+
+    def test_admin_emails_with_no_address_counts_as_missing(self):
+        self.assertIn("ADMIN_EMAILS", str(self.error(env_text(ADMIN_EMAILS=" , "))))
+
+    def test_api_user_is_required_only_for_basic_auth(self):
+        error = self.error(env_text(STALWART_AUTH="basic"))
+        self.assertIn("STALWART_API_USER", str(error))
+        self.assert_hidden(error, *SECRETS)
+        self.assertEqual(load_env(env_text(STALWART_AUTH="bearer")).stalwart_user, "")
+
+    def test_unknown_auth_is_rejected_without_the_value(self):
+        error = self.error(env_text(STALWART_AUTH="misplaced-secret"))
+        self.assertIn("STALWART_AUTH", str(error))
+        self.assert_hidden(error, "misplaced-secret", *SECRETS)
+
+    def test_malformed_number_names_the_key_not_the_value(self):
+        for key in INTEGER_KEYS + ("BOUNCE_RATE",):
+            error = self.error(env_text(**{key: "misplaced-secret"}))
+            self.assertIn(key, str(error))
+            self.assert_hidden(error, "misplaced-secret", *SECRETS)
+        for key in INTEGER_KEYS:
+            self.assertIn(key, str(self.error(env_text(**{key: "2.5"}))))
+
+    def test_out_of_range_number_is_rejected(self):
+        # A zero threshold would pause every sender.
+        for key in INTEGER_KEYS:
+            self.assertIn(key, str(self.error(env_text(**{key: "-1"}))))
+            if key != "YOUNG_DAYS":
+                self.assertIn(key, str(self.error(env_text(**{key: "0"}))))
+        self.assertIn("SMTP_PORT", str(self.error(env_text(SMTP_PORT="65536"))))
+        for value in ("-0.1", "0", "1.01", "25", "nan", "inf"):
+            self.assertIn("BOUNCE_RATE", str(self.error(env_text(BOUNCE_RATE=value))))
+
+    def test_range_limits_are_accepted(self):
+        cfg = load_env(env_text(YOUNG_DAYS="0", BOUNCE_RATE="1", SMTP_PORT="65535",
+                                POLICY_BLOCKS="1"))
+        self.assertEqual(
+            (cfg.young_days, cfg.bounce_rate, cfg.smtp_port, cfg.policy_blocks),
+            (0, 1.0, 65535, 1),
+        )
+
+    def test_missing_file_raises_config_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(guard.ConfigError):
+                guard.load_config(pathlib.Path(directory) / "absent.env")
+
+    def test_undecodable_file_raises_without_its_content(self):
+        error = self.error(env_text().encode("utf-8") + b"OTHER=\xff\n")
+        self.assert_hidden(error, *SECRETS)
+
+    def test_repr_and_str_hide_secrets(self):
+        cfg = load_env(env_text())
+        for shown in (repr(cfg), str(cfg), "%s %r" % (cfg, [cfg])):
+            for secret in SECRETS:
+                self.assertNotIn(secret, shown)
+        self.assertIn("stalwart.invalid", repr(cfg))
+
+    def test_default_config_path(self):
+        self.assertEqual(guard.DEFAULT_CONFIG, pathlib.Path("/etc/murzak/mail-guard.env"))
+
+
+def make_config(**changes):
+    values = dict(
+        stalwart_url="https://stalwart.invalid", stalwart_key="fake-api-key-5c1d",
+        admin_emails=["ops@platform.invalid"], smtp_host="mail.platform.invalid",
+        smtp_user="alerts@platform.invalid", smtp_password="fake-smtp-password-9f2a",
+    )
+    return guard.Config(**dict(values, **changes))
+
+
+class ExemptTest(unittest.TestCase):
+    def test_exempt_matches_case_insensitively(self):
+        cfg = load_env(env_text(EXEMPT_SENDERS="News@Client.Invalid"))
+        for sender in ("news@client.invalid", "NEWS@CLIENT.INVALID",
+                       "Admin@MurzakTech.Tech", "postmaster@murzaktech.tech"):
+            self.assertTrue(guard.is_exempt(sender, cfg), sender)
+        for sender in ("user@client.invalid", "xadmin@murzaktech.tech",
+                       "admin@murzaktech.tech.invalid", ""):
+            self.assertFalse(guard.is_exempt(sender, cfg), sender)
+
+    def test_platform_defaults_can_never_be_removed(self):
+        for cfg in (
+            load_env(env_text(EXEMPT_SENDERS="other@client.invalid")),
+            make_config(exempt=frozenset()),
+            make_config(exempt=frozenset({"Other@Client.Invalid"})),
+        ):
+            for sender in PLATFORM_SENDERS:
+                self.assertTrue(guard.is_exempt(sender, cfg), sender)
+        self.assertTrue(guard.is_exempt("other@client.invalid", cfg))
+
+
+def stats(attempts=0, perm_fail=0, policy_blocks=0, recipients=0):
+    return guard.Stats(attempts=attempts, delivered=attempts - perm_fail, perm_fail=perm_fail,
+                       policy_blocks=policy_blocks, recipients=recipients)
+
+
+class DecideTest(unittest.TestCase):
+    OLD = NOW - timedelta(days=400)
+
+    def fired(self, seen, created_at=OLD, cfg=None):
+        trigger = guard.decide(seen, created_at, cfg or make_config(), NOW)
+        return None if trigger is None else trigger.name
+
+    def days_old(self, days):
+        return NOW - timedelta(days=days)
+
+    def test_quiet_sender_fires_nothing(self):
+        self.assertIsNone(self.fired(stats()))
+
+    def test_two_policy_blocks_do_not_fire(self):
+        self.assertIsNone(self.fired(stats(policy_blocks=2)))
+
+    def test_three_policy_blocks_fire(self):
+        self.assertEqual(self.fired(stats(policy_blocks=3)), "policy_blocks")
+
+    def test_bounce_rate_at_the_limit_fires(self):
+        self.assertEqual(self.fired(stats(attempts=40, perm_fail=10)), "bounce_surge")
+
+    def test_bounce_rate_under_the_limit_does_not_fire(self):
+        self.assertIsNone(self.fired(stats(attempts=41, perm_fail=10)))
+
+    def test_too_few_bounces_do_not_fire(self):
+        self.assertIsNone(self.fired(stats(attempts=9, perm_fail=9)))
+
+    def test_ten_bounces_fire(self):
+        self.assertEqual(self.fired(stats(attempts=10, perm_fail=10)), "bounce_surge")
+
+    def test_199_recipients_do_not_fire(self):
+        self.assertIsNone(self.fired(stats(recipients=199)))
+
+    def test_200_recipients_fire(self):
+        self.assertEqual(self.fired(stats(recipients=200)), "volume")
+
+    def test_young_mailbox_under_its_limit_does_not_fire(self):
+        self.assertIsNone(self.fired(stats(recipients=59), self.days_old(13)))
+
+    def test_young_mailbox_at_its_limit_fires(self):
+        self.assertEqual(self.fired(stats(recipients=60), self.days_old(13)), "young_volume")
+
+    def test_older_mailbox_is_not_young(self):
+        self.assertIsNone(self.fired(stats(recipients=60), self.days_old(15)))
+
+    def test_young_means_under_young_days(self):
+        seen = stats(recipients=60)
+        almost = self.days_old(14) + timedelta(seconds=1)
+        self.assertEqual(self.fired(seen, almost), "young_volume")
+        self.assertIsNone(self.fired(seen, self.days_old(14)))
+
+    def test_unknown_creation_time_is_not_young(self):
+        self.assertIsNone(self.fired(stats(recipients=60), None))
+        self.assertEqual(self.fired(stats(recipients=200), None), "volume")
+
+    def test_policy_block_wins_when_several_fire(self):
+        young = self.days_old(1)
+        everything = dict(attempts=10, perm_fail=10, policy_blocks=3, recipients=200)
+        self.assertEqual(self.fired(stats(**everything), young), "policy_blocks")
+        everything["policy_blocks"] = 0
+        self.assertEqual(self.fired(stats(**everything), young), "bounce_surge")
+        everything.update(attempts=0, perm_fail=0)
+        self.assertEqual(self.fired(stats(**everything), young), "young_volume")
+        self.assertEqual(self.fired(stats(**everything)), "volume")
+
+    def test_thresholds_come_from_config(self):
+        cfg = make_config(policy_blocks=1, bounce_min=2, bounce_rate=0.1, volume_per_hour=5,
+                          young_days=30, young_volume_per_hour=3)
+        self.assertEqual(self.fired(stats(policy_blocks=1), cfg=cfg), "policy_blocks")
+        self.assertEqual(self.fired(stats(attempts=20, perm_fail=2), cfg=cfg), "bounce_surge")
+        self.assertIsNone(self.fired(stats(attempts=21, perm_fail=2), cfg=cfg))
+        self.assertEqual(self.fired(stats(recipients=5), cfg=cfg), "volume")
+        self.assertEqual(
+            self.fired(stats(recipients=3), self.days_old(20), cfg), "young_volume")
+
+    def test_detail_holds_counts_only(self):
+        cfg = make_config()
+        young = self.days_old(1)
+        cases = [
+            (stats(policy_blocks=4), self.OLD,
+             "4 messages blocked by policy in 60 min"),
+            (stats(attempts=30, perm_fail=12), self.OLD,
+             "12 of 30 delivery attempts failed permanently in 60 min"),
+            (stats(recipients=75), young,
+             "75 external recipients in 60 min from a new mailbox"),
+            (stats(recipients=250), self.OLD,
+             "250 external recipients in 60 min"),
+        ]
+        for seen, created_at, detail in cases:
+            self.assertEqual(guard.decide(seen, created_at, cfg, NOW).detail, detail)
 
 
 class MainTest(unittest.TestCase):

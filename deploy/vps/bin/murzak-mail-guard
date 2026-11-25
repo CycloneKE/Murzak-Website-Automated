@@ -5,8 +5,167 @@ Reads Stalwart's log and keeps rolling per-sender delivery counters. Stdlib only
 """
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# ---- Errors ----
+
+
+class GuardError(Exception):
+    """A failure the guard reports. Messages never hold a secret."""
+
+
+class ConfigError(GuardError):
+    pass
+
+
+# ---- Config ----
+
+DEFAULT_CONFIG = Path("/etc/murzak/mail-guard.env")
+# Platform senders: alerted about, never paused. EXEMPT_SENDERS can only add to them.
+DEFAULT_EXEMPT = frozenset({
+    "admin@murzaktech.tech", "alerts@murzaktech.tech", "postmaster@murzaktech.tech",
+})
+# STALWART_API_USER is also required for basic auth.
+_REQUIRED_KEYS = (
+    "STALWART_URL", "STALWART_API_KEY", "ADMIN_EMAILS",
+    "SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD",
+)
+# env key -> Config field, for values taken as written
+_TEXT_KEYS = {
+    "STALWART_URL": "stalwart_url",
+    "STALWART_API_KEY": "stalwart_key",
+    "STALWART_API_USER": "stalwart_user",
+    "SMTP_HOST": "smtp_host",
+    "SMTP_USER": "smtp_user",
+    "SMTP_PASSWORD": "smtp_password",
+    "ALERTS_FROM": "alerts_from",
+    "GUARD_IP": "ip",
+    "GUARD_DOMAIN": "domain",
+}
+# env key -> (Config field, smallest, largest). A threshold of 0 would pause every
+# sender, so they start at 1; YOUNG_DAYS=0 switches the young-mailbox rule off.
+_INTEGER_KEYS = {
+    "SMTP_PORT": ("smtp_port", 1, 65535),
+    "POLICY_BLOCKS": ("policy_blocks", 1, None),
+    "BOUNCE_MIN": ("bounce_min", 1, None),
+    "VOLUME_PER_HOUR": ("volume_per_hour", 1, None),
+    "YOUNG_DAYS": ("young_days", 0, 36500),
+    "YOUNG_VOLUME_PER_HOUR": ("young_volume_per_hour", 1, None),
+    "MAIL_OUTBOUND_PER_HOUR": ("cap_normal", 1, None),
+    "MAIL_OUTBOUND_YOUNG_PER_HOUR": ("cap_young", 1, None),
+    "CAP_PLATFORM": ("cap_platform", 1, None),
+}
+
+
+@dataclass
+class Config:
+    stalwart_url: str
+    stalwart_key: str = field(repr=False)
+    admin_emails: "list[str]"
+    smtp_host: str
+    smtp_user: str
+    smtp_password: str = field(repr=False)
+    stalwart_auth: str = "bearer"  # or "basic", which also needs stalwart_user
+    stalwart_user: str = ""
+    smtp_port: int = 465
+    alerts_from: str = "alerts@murzaktech.tech"
+    exempt: "frozenset[str]" = DEFAULT_EXEMPT
+    ip: str = "187.124.217.78"
+    domain: str = "murzaktech.tech"
+    cap_normal: int = 100  # recipients per hour
+    cap_young: int = 30
+    cap_platform: int = 500
+    state_dir: Path = Path("/var/lib/murzak/mail-guard")
+    # Pause triggers, over the rolling WINDOW
+    policy_blocks: int = 3
+    bounce_min: int = 10
+    bounce_rate: float = 0.25
+    volume_per_hour: int = 200
+    young_days: int = 14
+    young_volume_per_hour: int = 60
+
+    def __post_init__(self):
+        added = frozenset(address.strip().lower() for address in self.exempt)
+        self.exempt = DEFAULT_EXEMPT | added
+
+
+def _read_env(path):
+    """The non-empty KEY=value settings of an env file."""
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = list(handle)
+    except OSError as error:
+        raise ConfigError("cannot read %s: %s" % (path, error.strerror)) from None
+    except UnicodeError:
+        raise ConfigError("%s is not UTF-8 text" % path) from None
+    env = {}
+    for line in lines:
+        key, equals, value = line.strip().partition("=")
+        if not equals or key.startswith("#"):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        env[key.strip()] = value
+    return {key: value for key, value in env.items() if value}
+
+
+def _comma_list(text):
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def _number(env, key, convert, is_valid, wanted):
+    try:
+        number = convert(env[key])
+    except ValueError:
+        number = None
+    # Raised outside the handler, so no traceback can show the value.
+    if number is None or not is_valid(number):
+        raise ConfigError("%s must be %s" % (key, wanted))
+    return number
+
+
+def load_config(path):
+    """A Config from an env file. A ConfigError names keys, never values."""
+    env = _read_env(path)
+    auth = env.get("STALWART_AUTH", "bearer").lower()
+    if auth not in ("bearer", "basic"):
+        raise ConfigError("STALWART_AUTH must be bearer or basic")
+    admins = _comma_list(env.get("ADMIN_EMAILS", ""))
+    if not admins:
+        env.pop("ADMIN_EMAILS", None)
+    required = _REQUIRED_KEYS + (("STALWART_API_USER",) if auth == "basic" else ())
+    missing = [key for key in required if key not in env]
+    if missing:
+        raise ConfigError("missing %s in %s" % (", ".join(missing), path))
+
+    settings = {name: env[key] for key, name in _TEXT_KEYS.items() if key in env}
+    settings["stalwart_url"] = settings["stalwart_url"].rstrip("/")
+    settings["stalwart_auth"] = auth
+    settings["admin_emails"] = admins
+    settings["exempt"] = frozenset(_comma_list(env.get("EXEMPT_SENDERS", "")))
+    if "STATE_DIR" in env:
+        settings["state_dir"] = Path(env["STATE_DIR"])
+    for key, (name, low, high) in _INTEGER_KEYS.items():
+        if key in env:
+            wanted = ("a whole number of at least %d" % low if high is None
+                      else "a whole number from %d to %d" % (low, high))
+            settings[name] = _number(
+                env, key, int,
+                lambda n: n >= low and (high is None or n <= high), wanted)
+    if "BOUNCE_RATE" in env:
+        settings["bounce_rate"] = _number(
+            env, "BOUNCE_RATE", float, lambda n: 0 < n <= 1,
+            "a number above 0 and at most 1")
+    return Config(**settings)
+
+
+def is_exempt(sender, cfg):
+    """True for a sender that is alerted about but never paused."""
+    return sender.strip().lower() in cfg.exempt
+
 
 # ---- Log parsing ----
 
@@ -304,6 +463,42 @@ def sender_stats(counters, sender, now):
         policy_blocks=len(blocked_messages),
         recipients=recipients,
     )
+
+
+# ---- Pause triggers ----
+
+
+@dataclass
+class Trigger:
+    name: str  # "policy_blocks" | "bounce_surge" | "young_volume" | "volume"
+    detail: str  # counts only: no addresses
+
+
+def decide(stats, created_at, cfg, now):
+    """The first trigger one sender's Stats cross, or None.
+
+    created_at is when the mailbox was made (aware), or None if unknown, which
+    counts as not young.
+    """
+    if stats.policy_blocks >= cfg.policy_blocks:
+        return Trigger(
+            "policy_blocks",
+            "%d messages blocked by policy in 60 min" % stats.policy_blocks)
+    # bounce_min is at least 1, so attempts is not 0 when the division is reached.
+    if (stats.perm_fail >= cfg.bounce_min
+            and stats.perm_fail / stats.attempts >= cfg.bounce_rate):
+        return Trigger(
+            "bounce_surge",
+            "%d of %d delivery attempts failed permanently in 60 min"
+            % (stats.perm_fail, stats.attempts))
+    young = created_at is not None and now - created_at < timedelta(days=cfg.young_days)
+    if young and stats.recipients >= cfg.young_volume_per_hour:
+        return Trigger(
+            "young_volume",
+            "%d external recipients in 60 min from a new mailbox" % stats.recipients)
+    if stats.recipients >= cfg.volume_per_hour:
+        return Trigger("volume", "%d external recipients in 60 min" % stats.recipients)
+    return None
 
 
 # ---- CLI ----
