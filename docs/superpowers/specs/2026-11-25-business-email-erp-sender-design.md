@@ -64,10 +64,20 @@ setting.
 - **Shop owners are System Manager on their own site** and can read a stored Email Account
   password. That is acceptable here because the credential is for the customer's own mailbox
   and is scoped to it.
-- **Mail orders**: Sales Order `config_json.mailSetup` holds `domain`, `mailboxes` (list of
-  local parts, the first is treated as the owner's), and `state`
-  (`awaiting_payment|paid|provisioned|live|needs_attention`). `live` is set by
-  `mailLiveSweep` only after the domain's DNS records verify. The order carries `web_account`,
+- **POS mail goes through the shop's own site.** In `techsavanna_pos` (repo
+  MurzakTech/Murzak-PoS-Backend) all mail is `frappe.sendmail` from `api/password_reset.py`,
+  `api/staff_signin_api.py` and `api/alerts.py`; per-shop POS hosts pin `/api` to that shop's
+  own bench site, so the site's default outgoing Email Account is what they use. The POS does
+  not email sales receipts today; adding that is out of scope. The shared `api.pos` site (Gmail)
+  is untouched by this work.
+- **Mail orders**: Checkout Order (`ORDER_DOCTYPE` in `mailSetupStore.js`) `config_json.mailSetup`
+  holds `domain`, `businessName`, `mailboxes` (entries with a `localPart`; the first is treated
+  as the owner's), and `state` (`awaiting_payment|paid|provisioned|live|needs_attention`).
+  `live` is set by `mailLiveSweep` only after the domain's DNS records verify. Nothing ever
+  moves a setup out of `live`: cancellation shows as Checkout Order `status = Cancelled`, and an
+  unpaid renewal as Web Account `account_status` Suspended/Cancelled or a Suspended service row
+  (the signals `murzak-shop-lifecycle` follows; `renewalService.js` sets them after the grace
+  window). The Stalwart mailbox itself is not suspended on lapse. The order carries `web_account`,
   which is how it is matched to bench sites (Provisioning Jobs carry `web_account` too).
 - **Stalwart** runs on the same VPS. The Node client (`backend/services/email/stalwartClient.js`)
   talks JMAP management at `{STALWART_URL}/jmap`. Its wire shapes are **unverified live**: the
