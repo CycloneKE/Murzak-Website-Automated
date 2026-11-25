@@ -18,10 +18,12 @@ import json
 import os
 import pathlib
 import smtplib
+import socket
 import ssl
 import stat
 import sys
 import tempfile
+import threading
 import traceback
 import unittest
 import unittest.mock
@@ -2142,6 +2144,145 @@ class StaleRecordTest(RecoveryTestCase):
             with self.assertRaises(guard.StalwartError):
                 self.pause(now=LATER)
             self.assertEqual(self.state, before)
+
+
+REVERSED_IP = "78.217.124.187"  # 187.124.217.78
+IP_QUERIES = {name: "%s.%s" % (REVERSED_IP, name) for name in (
+    "zen.spamhaus.org", "b.barracudacentral.org", "bl.spamcop.net",
+    "dnsbl-1.uceprotect.net")}
+ALL_QUERIES = dict(IP_QUERIES, **{"dbl.spamhaus.org": "murzaktech.tech.dbl.spamhaus.org"})
+
+
+def no_such_name():
+    return socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+
+class FakeDns:
+    """gethostbyname_ex from a table of query -> addresses or an error to raise.
+
+    A name that is not in the table does not exist.
+    """
+
+    def __init__(self, table=None):
+        self.table = table or {}
+        self.queries = []
+
+    def __call__(self, name):
+        self.queries.append(name)
+        answer = self.table.get(name, no_such_name())
+        if isinstance(answer, BaseException):
+            raise answer
+        return (name, [], list(answer))
+
+
+class BlocklistTest(unittest.TestCase):
+    QUERY = IP_QUERIES["zen.spamhaus.org"]
+
+    def look_up(self, answer):
+        return guard.dnsbl_lookup(self.QUERY, FakeDns({self.QUERY: answer}))
+
+    def check(self, table=None, **changes):
+        return guard.check_blocklists(make_config(**changes), resolve=FakeDns(table))
+
+    def test_the_lists_checked(self):
+        self.assertEqual(guard.IP_LISTS, tuple(IP_QUERIES))
+        self.assertEqual(guard.DOMAIN_LISTS, ("dbl.spamhaus.org",))
+
+    def test_reversed_ip_query(self):
+        dns = FakeDns()
+        guard.check_blocklists(make_config(), resolve=dns)
+        self.assertIn("78.217.124.187.zen.spamhaus.org", dns.queries)
+        self.assertCountEqual(dns.queries, ALL_QUERIES.values())
+
+    def test_the_configured_ip_and_domain_are_checked(self):
+        dns = FakeDns()
+        guard.check_blocklists(
+            make_config(ip="192.0.2.7", domain="platform.invalid"), resolve=dns)
+        self.assertCountEqual(
+            dns.queries,
+            ["7.2.0.192.%s" % name for name in IP_QUERIES]
+            + ["platform.invalid.dbl.spamhaus.org"])
+
+    def test_nxdomain_is_clear(self):
+        self.assertEqual(self.look_up(no_such_name()), "clear")
+        self.assertEqual(self.check(), dict.fromkeys(ALL_QUERIES, "clear"))
+
+    def test_refused_answer_is_unknown_not_listed(self):
+        for address in ("127.255.255.254", "127.255.255.252", "127.255.255.255",
+                        "127.255.255.0"):
+            self.assertEqual(self.look_up([address]), "unknown", address)
+        self.assertEqual(
+            self.look_up(["127.255.255.254", "127.255.255.255"]), "unknown")
+
+    def test_real_listing_is_listed(self):
+        for address in ("127.0.0.2", "127.0.0.11", "127.0.1.2", "127.255.254.255"):
+            self.assertEqual(self.look_up([address]), "listed", address)
+        # One real code among refusals is still a listing.
+        self.assertEqual(self.look_up(["127.255.255.254", "127.0.0.2"]), "listed")
+
+    def test_an_answer_that_is_no_list_code_is_unknown(self):
+        # For instance a resolver that sends missing names to a web page.
+        for answer in (["192.0.2.1"], ["128.0.0.2"], ["126.255.255.255"], [],
+                       ["not an address"]):
+            self.assertEqual(self.look_up(answer), "unknown", answer)
+
+    def test_timeout_is_unknown(self):
+        for error in (socket.timeout("timed out"), TimeoutError(),
+                      socket.gaierror(socket.EAI_AGAIN, "Temporary failure")):
+            self.assertEqual(self.look_up(error), "unknown", repr(error))
+
+    def test_other_resolver_errors_are_unknown(self):
+        for error in (socket.gaierror(socket.EAI_FAIL, "failure"), socket.gaierror(),
+                      socket.herror(1, "Unknown host"), OSError("unreachable"),
+                      UnicodeError("label too long"), RuntimeError("broken")):
+            self.assertEqual(self.look_up(error), "unknown", repr(error))
+        self.assertEqual(
+            guard.dnsbl_lookup(self.QUERY, lambda name: None), "unknown")
+
+    def test_a_lookup_that_hangs_is_unknown(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hang(name):
+            if name == self.QUERY:
+                release.wait(30)
+            raise no_such_name()
+
+        with unittest.mock.patch.object(guard, "DNS_TIMEOUT", 0.2):
+            found = guard.check_blocklists(make_config(), resolve=hang)
+        self.assertFalse(release.is_set())
+        self.assertEqual(found, dict(
+            dict.fromkeys(ALL_QUERIES, "clear"), **{"zen.spamhaus.org": "unknown"}))
+
+    def test_each_list_gets_its_own_answer(self):
+        found = self.check({
+            IP_QUERIES["zen.spamhaus.org"]: TimeoutError(),
+            IP_QUERIES["bl.spamcop.net"]: ["127.0.0.2"],
+            IP_QUERIES["dnsbl-1.uceprotect.net"]: ["127.255.255.254"],
+            ALL_QUERIES["dbl.spamhaus.org"]: ["127.0.1.2"],
+        })
+        self.assertEqual(found, {
+            "zen.spamhaus.org": "unknown",
+            "b.barracudacentral.org": "clear",
+            "bl.spamcop.net": "listed",
+            "dnsbl-1.uceprotect.net": "unknown",
+            "dbl.spamhaus.org": "listed",
+        })
+
+    def test_an_ip_that_is_not_ipv4_is_unknown_and_not_queried(self):
+        # A made-up query would not exist, which would read as "clear".
+        for ip in ("2001:db8::1", "mail.platform.invalid", "187.124.217",
+                   "187.124.217.999"):
+            dns = FakeDns()
+            found = guard.check_blocklists(make_config(ip=ip), resolve=dns)
+            self.assertEqual(found, dict(
+                dict.fromkeys(IP_QUERIES, "unknown"), **{"dbl.spamhaus.org": "clear"}), ip)
+            self.assertEqual(dns.queries, [ALL_QUERIES["dbl.spamhaus.org"]], ip)
+
+    def test_the_system_resolver_is_the_default(self):
+        for function in (guard.dnsbl_lookup, guard.check_blocklists):
+            self.assertIs(inspect.signature(function).parameters["resolve"].default,
+                          socket.gethostbyname_ex)
 
 
 class MainTest(unittest.TestCase):

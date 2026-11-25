@@ -7,13 +7,16 @@ mailbox cannot send but still receives; only a person unpauses it. Stdlib only.
 import base64
 import contextlib
 import copy
+import ipaddress
 import json
 import os
 import re
 import smtplib
+import socket
 import ssl
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -1000,6 +1003,60 @@ def unpause(api, state, address, actor, now):
     if api.get_account(record["account_id"]) is not None:
         api.set_permissions(record["account_id"], record["previous"])
     _drop_record(state, address, actor, now)
+
+
+# ---- Blocklists ----
+
+IP_LISTS = ("zen.spamhaus.org", "b.barracudacentral.org", "bl.spamcop.net",
+            "dnsbl-1.uceprotect.net")
+DOMAIN_LISTS = ("dbl.spamhaus.org",)
+DNS_TIMEOUT = 15  # seconds; the system resolver takes no timeout of its own
+# A list answers with a 127.x address. One in 127.255.255.x means it refused the
+# query (Spamhaus does this to public resolvers), so it says nothing either way.
+_LIST_ANSWERS = ipaddress.ip_network("127.0.0.0/8")
+_REFUSALS = ipaddress.ip_network("127.255.255.0/24")
+
+
+def _dnsbl_verdict(query, resolve):
+    try:
+        answers = [ipaddress.IPv4Address(text) for text in resolve(query)[2]]
+    except socket.gaierror as error:
+        return "clear" if error.errno == socket.EAI_NONAME else "unknown"
+    except Exception:  # whatever else goes wrong is no evidence either way
+        return "unknown"
+    if any(ip in _LIST_ANSWERS and ip not in _REFUSALS for ip in answers):
+        return "listed"
+    return "unknown"
+
+
+def dnsbl_lookup(query, resolve=socket.gethostbyname_ex):
+    """One blocklist query name's verdict: "listed", "clear" or "unknown".
+
+    "clear" only when the name does not exist. A failed lookup, or one still
+    running after DNS_TIMEOUT, is "unknown"; a hung thread is left behind and ends
+    with the process.
+    """
+    found = []
+    worker = threading.Thread(
+        target=lambda: found.append(_dnsbl_verdict(query, resolve)), daemon=True)
+    worker.start()
+    worker.join(DNS_TIMEOUT)
+    return found[0] if found else "unknown"
+
+
+def check_blocklists(cfg, resolve=socket.gethostbyname_ex):
+    """{list name: verdict} for cfg.ip on IP_LISTS and cfg.domain on DOMAIN_LISTS."""
+    try:
+        reversed_ip = ".".join(reversed(str(ipaddress.IPv4Address(cfg.ip)).split(".")))
+    except ValueError:
+        # A made-up query would not exist, which would read as "clear".
+        results = dict.fromkeys(IP_LISTS, "unknown")
+    else:
+        results = {name: dnsbl_lookup("%s.%s" % (reversed_ip, name), resolve)
+                   for name in IP_LISTS}
+    for name in DOMAIN_LISTS:
+        results[name] = dnsbl_lookup("%s.%s" % (cfg.domain, name), resolve)
+    return results
 
 
 # ---- CLI ----
