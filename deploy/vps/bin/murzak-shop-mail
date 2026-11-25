@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
-# murzak-shop-mail <site> [<site> ...]
+# murzak-shop-mail <site> [<site> ...]       set the shared no-reply sender
+# murzak-shop-mail --sender <site>           set a sender the caller supplies
+# murzak-shop-mail --status <site> [...]     report each site's default sender
 #
 # Gives a customer's Frappe site (a Murzak POS shop) an outgoing email account,
 # so the shop's own "Email me a code" password reset and any notification can
@@ -15,8 +17,11 @@
 #   transactional mail provider (Brevo, Mailgun, SES...), never the Gmail
 #   account the shared api.pos site uses. If one leaks, replace that one key and
 #   re-run this script on every shop; nothing else is exposed.
+#   (--sender is for a credential that is the site owner's to read anyway, such
+#   as the password of their own mailbox.)
 #
-# CONFIG: /etc/murzak/shop-mail.env, root-only (mode 600), never in git:
+# CONFIG (shared sender only; --sender and --status never read it):
+# /etc/murzak/shop-mail.env, root-only (mode 600), never in git:
 #   SHOP_SMTP_HOST=smtp-relay.example.com
 #   SHOP_SMTP_PORT=587                 # default 587
 #   SHOP_SMTP_SECURITY=starttls        # starttls (587, default) or ssl (465)
@@ -25,21 +30,45 @@
 #   SHOP_MAIL_FROM=no-reply@murzaktech.tech   # must be a verified sender/domain
 #   SHOP_MAIL_NAME="Murzak POS"        # display name; also the account's name
 #
+# --sender takes one site, the account in the environment and the password on the
+# first line of stdin:
+#   SENDER_NAME                        display name; also the account's name
+#   SENDER_ADDRESS, SENDER_LOGIN, SENDER_SMTP_HOST
+#   SENDER_SMTP_PORT                   default 465
+#   SENDER_SMTP_SECURITY               ssl or starttls; default ssl on port 465,
+#                                      otherwise starttls
+# It refuses to touch an account of that name which has a different address.
+#
+# BOTH WRITING MODES: SENDER_RETIRE_ACCOUNT=<account name> (optional) stops that
+# one account sending, once the new one has saved.
+#
 # The password goes to the bench user on STDIN, not in sudo's environment: sudo
 # logs ENV= for every command it runs, which is how secrets reached the journal
-# before (see murzak-bench-provision).
+# before (see murzak-bench-provision). sudo is skipped when already BENCH_USER.
 #
 # IDEMPOTENT: re-running updates the existing account in place (this is how a
 # rotated key is rolled out). Saving the account makes Frappe open a real SMTP
 # connection, so a wrong host, login or key fails here instead of silently.
 #
-# Exit codes: 0 applied
-#             3 not configured (no /etc/murzak/shop-mail.env) - skipped, harmless
-#             2 bad input or unsafe config (never retry blindly)
-#             1 the site rejected it (e.g. SMTP login failed) - fix, then re-run
+# --status prints one JSON line per site, in the order given:
+#   {"site": s, "default": null}                         no default sender
+#   {"site": s, "default": {"name": n, "emailId": e}}    the enabled default
+#   {"site": s, "error": "..."}
+# All sites share one bench process, so a frequent caller adds one sudo line to
+# the journal, not one per site.
 #
-# Only diagnostics go to stderr; stdout stays empty so a caller can capture its
-# own output safely.
+# Exit codes, writing modes:
+#             0 applied
+#             3 shared mode not configured (no /etc/murzak/shop-mail.env) -
+#               skipped, harmless
+#             2 bad input or unsafe config (never retry blindly); with --sender
+#               also: the account name is taken by a different address
+#             1 the site rejected it (e.g. SMTP login failed) - fix, then re-run
+# Exit codes, --status: 0 every site answered, 1 at least one error line,
+#             2 bad usage.
+#
+# Diagnostics go to stderr. stdout stays empty, apart from the --status lines,
+# so a caller can capture its own output safely.
 
 set -euo pipefail
 
@@ -51,43 +80,143 @@ log()    { printf '%s %s\n' "[$(date -u +%H:%M:%S)]" "$*" >&2; }
 die()    { log "ERROR: $*"; exit "${2:-1}"; }
 refuse() { log "REFUSED: $*"; exit 2; }
 
-[ "$#" -ge 1 ] || refuse "usage: murzak-shop-mail <site> [<site> ...]"
-
-if [ ! -e "$CONF" ]; then
-  log "shop mail is not configured (no $CONF) - shops cannot send email yet"
-  exit 3
-fi
-
-# The file holds a live SMTP key: insist it is not readable by group/other.
-mode="$(stat -c '%a' "$CONF")"
-case "$mode" in
-  400|600) ;;
-  *) refuse "$CONF has mode $mode; it holds a secret and must be 600 (chmod 600 $CONF)" ;;
-esac
-
-set -a; . "$CONF"; set +a
-# Do not leave the key exported: it would sit in the environment of every child.
-export -n SHOP_SMTP_PASSWORD
-
-: "${SHOP_SMTP_PORT:=587}"
-: "${SHOP_SMTP_SECURITY:=starttls}"
-: "${SHOP_MAIL_NAME:=Murzak POS}"
-[ -n "${SHOP_SMTP_HOST:-}" ]     || refuse "SHOP_SMTP_HOST is empty in $CONF"
-[ -n "${SHOP_SMTP_USER:-}" ]     || refuse "SHOP_SMTP_USER is empty in $CONF"
-[ -n "${SHOP_SMTP_PASSWORD:-}" ] || refuse "SHOP_SMTP_PASSWORD is empty in $CONF"
-[ -n "${SHOP_MAIL_FROM:-}" ]     || refuse "SHOP_MAIL_FROM is empty in $CONF"
-case "$SHOP_SMTP_SECURITY" in starttls|ssl) ;; *) refuse "SHOP_SMTP_SECURITY must be starttls or ssl" ;; esac
-case "$SHOP_SMTP_PORT" in ''|*[!0-9]*) refuse "SHOP_SMTP_PORT must be a number" ;; esac
-[ -d "$BENCH_DIR" ] || refuse "bench directory ${BENCH_DIR} not found"
+# Run a command as the bench owner (skipped when we already are that user).
+# KEEP names the variables sudo carries across; never put a secret in it.
+KEEP=""
+as_bench() {
+  if [ "$(id -un)" = "$BENCH_USER" ]; then "$@"
+  else sudo -u "$BENCH_USER" ${KEEP:+--preserve-env="$KEEP"} "$@"; fi
+}
 
 # Site names become hostnames and a python argument; same shape the provisioner
 # builds (lowercase labels), checked here because this can be run by hand.
 site_re='^[a-z0-9]([a-z0-9.-]*[a-z0-9])$'
+
+# One JSON line per site on stdout; returns 1 if any of them is an error.
+report_status() { # site...
+  local out rc=0 line site answered=0 start='{"site": '
+  out="$(as_bench bash -lc "cd '$BENCH_DIR/sites' && ../env/bin/python - \"\$@\" <<'PY'
+import json, os, re, sys
+
+def default_sender(site):
+    if not re.fullmatch('${site_re}', site):
+        raise ValueError('not a valid site name')
+    if not os.path.isdir(site):
+        raise ValueError('site does not exist on this bench')
+    import frappe
+    try:
+        frappe.init(site=site, sites_path='.')
+        frappe.connect()
+        row = frappe.db.get_value('Email Account', {'enable_outgoing': 1, 'default_outgoing': 1},
+                                  ['name', 'email_id'], as_dict=True)
+        return {'name': row['name'], 'emailId': row['email_id']} if row else None
+    except Exception as exc:
+        text = type(exc).__name__ + ': ' + str(exc)
+        for key, value in (getattr(frappe.local, 'conf', None) or {}).items():
+            if 'password' in key and value:
+                text = text.replace(str(value), '***')
+        raise RuntimeError(text)
+    finally:
+        frappe.destroy()
+
+# Only result lines belong on stdout; anything Frappe prints is a diagnostic.
+results, sys.stdout = sys.stdout, sys.stderr
+failed = 0
+for site in sys.argv[1:]:
+    try:
+        line = {'site': site, 'default': default_sender(site)}
+    except Exception as exc:
+        failed = 1
+        line = {'site': site, 'error': ' '.join(str(exc).split())[:300]}
+    print(json.dumps(line), file=results, flush=True)
+sys.exit(failed)
+PY" murzak-shop-mail "$@")" || rc=1
+
+  # The login shell can print too: let only result lines through.
+  while IFS= read -r line; do
+    case "$line" in
+      *"$start"*) printf '%s%s\n' "$start" "${line#*"$start"}"; answered=$((answered + 1)) ;;
+      ?*) printf '%s\n' "$line" >&2 ;;
+    esac
+  done <<<"$out"
+
+  # A bench that died part-way (or never started) still owes a line per site.
+  for site in "${@:answered+1}"; do
+    site="${site//\\/\\\\}"; site="${site//\"/\\\"}"; site="${site//[[:cntrl:]]/ }"
+    printf '{"site": "%s", "error": "the bench did not report on this site"}\n' "$site"
+    rc=1
+  done
+  return "$rc"
+}
+
+mode=shared
+case "${1:-}" in
+  --status) mode=status; shift ;;
+  --sender) mode=sender; shift ;;
+esac
+[ "$#" -ge 1 ] || refuse "usage: murzak-shop-mail [--status] <site> [<site> ...] | --sender <site>"
+
+if [ "$mode" = status ]; then
+  [ -d "$BENCH_DIR" ] || refuse "bench directory ${BENCH_DIR} not found"
+  report_status "$@" || exit 1
+  exit 0
+fi
+
+if [ "$mode" = sender ]; then
+  [ "$#" -eq 1 ] || refuse "--sender takes exactly one site"
+  for var in SENDER_NAME SENDER_ADDRESS SENDER_LOGIN SENDER_SMTP_HOST; do
+    [ -n "${!var:-}" ] || refuse "$var is empty"
+  done
+  SHOP_SMTP_PASSWORD=""
+  IFS= read -r SHOP_SMTP_PASSWORD || true
+  export -n SHOP_SMTP_PASSWORD
+  [ -n "$SHOP_SMTP_PASSWORD" ] || refuse "no password on stdin"
+  SHOP_MAIL_NAME="$SENDER_NAME"
+  SHOP_MAIL_FROM="$SENDER_ADDRESS"
+  SHOP_SMTP_USER="$SENDER_LOGIN"
+  SHOP_SMTP_HOST="$SENDER_SMTP_HOST"
+  SHOP_SMTP_PORT="${SENDER_SMTP_PORT:-465}"
+  security=starttls
+  [ "$SHOP_SMTP_PORT" != 465 ] || security=ssl
+  SHOP_SMTP_SECURITY="${SENDER_SMTP_SECURITY:-$security}"
+  refuse_taken_name=1
+else
+  if [ ! -e "$CONF" ]; then
+    log "shop mail is not configured (no $CONF) - shops cannot send email yet"
+    exit 3
+  fi
+
+  # The file holds a live SMTP key: insist it is not readable by group/other.
+  file_mode="$(stat -c '%a' "$CONF")"
+  case "$file_mode" in
+    400|600) ;;
+    *) refuse "$CONF has mode $file_mode; it holds a secret and must be 600 (chmod 600 $CONF)" ;;
+  esac
+
+  set -a; . "$CONF"; set +a
+  # Do not leave the key exported: it would sit in the environment of every child.
+  export -n SHOP_SMTP_PASSWORD
+
+  : "${SHOP_SMTP_PORT:=587}"
+  : "${SHOP_SMTP_SECURITY:=starttls}"
+  : "${SHOP_MAIL_NAME:=Murzak POS}"
+  [ -n "${SHOP_SMTP_HOST:-}" ]     || refuse "SHOP_SMTP_HOST is empty in $CONF"
+  [ -n "${SHOP_SMTP_USER:-}" ]     || refuse "SHOP_SMTP_USER is empty in $CONF"
+  [ -n "${SHOP_SMTP_PASSWORD:-}" ] || refuse "SHOP_SMTP_PASSWORD is empty in $CONF"
+  [ -n "${SHOP_MAIL_FROM:-}" ]     || refuse "SHOP_MAIL_FROM is empty in $CONF"
+  # The shared account is ours, so a changed SHOP_MAIL_FROM updates it in place.
+  refuse_taken_name=""
+fi
+case "$SHOP_SMTP_SECURITY" in starttls|ssl) ;; *) refuse "SMTP security must be starttls or ssl" ;; esac
+case "$SHOP_SMTP_PORT" in ''|*[!0-9]*) refuse "SMTP port must be a number" ;; esac
+[ -d "$BENCH_DIR" ] || refuse "bench directory ${BENCH_DIR} not found"
+
 for site in "$@"; do
   ( export LC_ALL=C; [[ "$site" =~ $site_re ]] ) || refuse "'$site' is not a valid site name"
   [ -d "${BENCH_DIR}/sites/${site}" ] || refuse "site ${site} does not exist on this bench"
 done
 
+KEEP=SHOP_SITE,SHOP_SMTP_HOST,SHOP_SMTP_PORT,SHOP_SMTP_SECURITY,SHOP_SMTP_USER,SHOP_MAIL_FROM,SHOP_MAIL_NAME,SHOP_REFUSE_TAKEN_NAME,SHOP_RETIRE_ACCOUNT
 failures=0
 for site in "$@"; do
   log "configuring outgoing email on ${site}"
@@ -95,9 +224,8 @@ for site in "$@"; do
       SHOP_SITE="$site" SHOP_SMTP_HOST="$SHOP_SMTP_HOST" SHOP_SMTP_PORT="$SHOP_SMTP_PORT" \
       SHOP_SMTP_SECURITY="$SHOP_SMTP_SECURITY" SHOP_SMTP_USER="$SHOP_SMTP_USER" \
       SHOP_MAIL_FROM="$SHOP_MAIL_FROM" SHOP_MAIL_NAME="$SHOP_MAIL_NAME" \
-      sudo -u "$BENCH_USER" \
-        --preserve-env=SHOP_SITE,SHOP_SMTP_HOST,SHOP_SMTP_PORT,SHOP_SMTP_SECURITY,SHOP_SMTP_USER,SHOP_MAIL_FROM,SHOP_MAIL_NAME \
-        bash -lc "IFS= read -r SMTP_PW; export SMTP_PW; cd '$BENCH_DIR/sites' && ../env/bin/python - <<'PY'
+      SHOP_REFUSE_TAKEN_NAME="$refuse_taken_name" SHOP_RETIRE_ACCOUNT="${SENDER_RETIRE_ACCOUNT:-}" \
+      as_bench bash -lc "IFS= read -r SMTP_PW; export SMTP_PW; cd '$BENCH_DIR/sites' && ../env/bin/python - <<'PY'
 import json, os, frappe
 
 frappe.init(site=os.environ['SHOP_SITE'], sites_path='.')
@@ -111,10 +239,12 @@ try:
     ssl = e['SHOP_SMTP_SECURITY'] == 'ssl'
     different = login != sender
 
-    if frappe.db.exists('Email Account', name):
-        doc = frappe.get_doc('Email Account', name)
-    else:
-        doc = frappe.new_doc('Email Account')
+    exists = frappe.db.exists('Email Account', name)
+    doc = frappe.get_doc('Email Account', name) if exists else frappe.new_doc('Email Account')
+    # A caller-supplied name may already belong to an account the owner made.
+    if exists and e.get('SHOP_REFUSE_TAKEN_NAME') and (doc.email_id or '').lower() != sender.lower():
+        print(json.dumps({'state': 'name_taken'}))
+        raise SystemExit(0)
 
     doc.update({
         'email_account_name': name,
@@ -137,15 +267,24 @@ try:
     # save() opens a real SMTP connection (Email Account.validate_smtp_conn),
     # so a bad host, login or key raises here.
     doc.save(ignore_permissions=True)
+    retire = (e.get('SHOP_RETIRE_ACCOUNT') or '').strip()
+    # Account names compare without case in MariaDB: never retire the new one.
+    if retire and retire.lower() != doc.name.lower() and frappe.db.exists('Email Account', retire):
+        frappe.db.set_value('Email Account', retire, {'enable_outgoing': 0, 'default_outgoing': 0})
     frappe.db.commit()
     print(json.dumps({'state': 'applied', 'account': name}))
 finally:
     frappe.destroy()
-PY" 2>&1)"; then
-    log "  ok: $(printf '%s\n' "$out" | tail -1 | cut -c1-200)"
-  else
+PY" 2>&1)"; then rc=0; else rc=$?; fi
+  # Whatever Frappe or the mail server said, the password never reaches a log.
+  out="${out//"$SHOP_SMTP_PASSWORD"/***}"
+  if [ "$rc" -ne 0 ]; then
     failures=$((failures + 1))
     log "  FAILED on ${site}: $(printf '%s' "$out" | tail -3 | tr '\n' ' ' | cut -c1-400)"
+  elif [[ "$out" == *'"state": "name_taken"'* ]]; then
+    refuse "${site} already has an Email Account named '${SHOP_MAIL_NAME}' with a different address; nothing changed"
+  else
+    log "  ok: $(printf '%s\n' "$out" | tail -1 | cut -c1-200)"
   fi
 done
 

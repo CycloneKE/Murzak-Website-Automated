@@ -22,6 +22,7 @@ secrets/
 # Dependencies / build output (don't track these either)
 node_modules/
 dist/
+__pycache__/
 
 # Skill tooling (installed locally, not part of the app)
 .agents/
