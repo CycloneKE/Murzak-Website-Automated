@@ -1059,6 +1059,175 @@ def check_blocklists(cfg, resolve=socket.gethostbyname_ex):
     return results
 
 
+# ---- Alerts and public status ----
+
+REMINDER = timedelta(hours=24)
+_VERDICTS = ("listed", "clear", "unknown")
+# The exception class a run error starts with: "StalwartError: ...".
+_ERROR_NAME = re.compile(r"[A-Z][A-Za-z]{0,40}(?:Error|Expired)(?=:|$)")
+
+
+def _public_reason(error, listed):
+    """Why the state is "fail", or None. Anyone can read this.
+
+    Of an error only the exception class is used: its message can name files,
+    hosts, mailboxes or secrets.
+    """
+    parts = []
+    if error is not None:
+        name = _ERROR_NAME.match(error)
+        parts.append("guard run failed" + (": " + name.group() if name else ""))
+    if listed:
+        parts.append("listed on " + ", ".join(listed))
+    return "; ".join(parts) or None
+
+
+def build_status(state, blocklists, error, now):
+    """The public status. It never holds an address or a secret.
+
+    Every text in it is the guard's own wording, a known list name or an
+    exception class: only those list names and verdicts are copied over.
+    `error` is the run's failure as "ExceptionClass: message", or None.
+    """
+    lists = {name: verdict if verdict in _VERDICTS else "unknown"
+             for name, verdict in blocklists.items()
+             if name in IP_LISTS + DOMAIN_LISTS}
+    listed = [name for name, verdict in lists.items() if verdict == "listed"]
+    paused = len(state["paused"])
+    if error is not None or listed:
+        level = "fail"
+    elif paused or "unknown" in lists.values():
+        level = "warn"
+    else:
+        level = "ok"
+    return {
+        "state": level,
+        "checkedAt": now.isoformat(),
+        "pausedCount": paused,
+        "blocklists": lists,
+        "reason": _public_reason(error, listed),
+    }
+
+
+@dataclass
+class Alert:
+    key: str  # what it is about; state["alerts"] holds when it was last sent
+    subject: str
+    body: str
+
+    def __post_init__(self):
+        # A line break would make the mail unsendable, on every run.
+        self.subject = " ".join(self.subject.split())
+
+
+def _reminder_due(sent, now):
+    """True if never sent, or last sent a REMINDER or more ago."""
+    return sent is None or now - datetime.fromisoformat(sent) >= REMINDER
+
+
+def _incident_alert(key, incident, record):
+    """About an open pause incident. record = its entry in state["paused"], or None."""
+    address = incident["address"]
+    if record is not None and not record.get("confirmed"):
+        subject = "pause NOT confirmed for %s" % address
+        what = ("The guard tried to pause %s but could not confirm the change.\n"
+                "The mailbox may still be able to send. Check it by hand." % address)
+    else:
+        subject = "sending paused for %s" % address
+        what = "Sending from %s is paused. It can still receive." % address
+    return Alert(
+        key,
+        "Mail guard%s: %s" % (
+            "" if incident["alerted"] is None else " reminder", subject),
+        "%s\n\nReason: %s\nSince: %s\n\n"
+        "Paused mailboxes: sudo murzak-mail-guard status\n"
+        "After checking this one: sudo murzak-mail-guard unpause %s\n"
+        % (what, incident["reason"], incident["opened"], address))
+
+
+def alerts_due(state, blocklists, error, now):
+    """The alerts to send now. Each is due at first and then every REMINDER.
+
+    An open incident is told until it closes. A listing seen "clear" is forgotten,
+    so that it is new if it comes back; an "unknown" answer changes nothing. A run
+    error and an exempt hit may come and go between runs, so their sent times are
+    kept: at most one mail a REMINDER for each.
+    """
+    sent = state["alerts"]
+    due = []
+    if error is not None and _reminder_due(sent.get("error"), now):
+        due.append(Alert(
+            "error", "Mail guard: a run failed",
+            "A mail guard run failed:\n\n%s\n\n"
+            "Log: sudo journalctl -u murzak-mail-guard\n" % error))
+    for incident in state["incidents"]:
+        if incident["closed"] is not None:
+            continue
+        key = "incident:%s" % incident["id"]
+        if (incident["alerted"] is None
+                or _reminder_due(sent.get(key, incident["alerted"]), now)):
+            record = state["paused"].get(incident["address"])
+            due.append(_incident_alert(key, incident, record))
+    for name, verdict in blocklists.items():
+        key = "bl:%s" % name
+        if verdict == "clear":
+            sent.pop(key, None)
+        elif verdict == "listed" and _reminder_due(sent.get(key), now):
+            due.append(Alert(
+                key, "Mail guard: listed on %s" % name,
+                "The blocklist %s lists our sending IP or domain.\n"
+                "Mail may be refused until it is removed. Find the sender at fault,\n"
+                "then ask the list to remove the entry.\n" % name))
+    for address, trigger in state["exempt_hits"].items():
+        key = "exempt:%s:%s" % (address, trigger)
+        if _reminder_due(sent.get(key), now):
+            due.append(Alert(
+                key, "Mail guard: %s crossed a limit and was not paused" % address,
+                "%s crossed the %s trigger and was NOT paused.\n\n"
+                "The guard does not pause platform senders or admin accounts, and\n"
+                "cannot pause an address with no matching mailbox or with an older\n"
+                "pause record. Check it by hand.\n" % (address, trigger)))
+    return due
+
+
+def _redact(cfg, text):
+    """text without the configured secrets, also as sent for basic auth."""
+    basic = "%s:%s" % (cfg.stalwart_user, cfg.stalwart_key)
+    for secret in (base64.b64encode(basic.encode("utf-8")).decode("ascii"),
+                   cfg.stalwart_key, cfg.smtp_password):
+        if secret:
+            text = text.replace(secret, "<redacted>")
+    return text
+
+
+def send_alerts(cfg, state, alerts, now, mailer=send_mail):
+    """Mail each alert to the admins and record it once the mailer succeeds.
+
+    An alert that could not be sent stays due. All are tried; then GuardError is
+    raised if any failed.
+    """
+    failed = 0
+    reasons = set()
+    for alert in alerts:
+        try:
+            mailer(cfg, cfg.admin_emails,
+                   _redact(cfg, alert.subject), _redact(cfg, alert.body))
+        except Exception as error:
+            failed += 1
+            # Only a GuardError's message is known to hold no secret.
+            reasons.add(str(error) if isinstance(error, GuardError)
+                        else type(error).__name__)
+            continue
+        state["alerts"][alert.key] = now.isoformat()
+        for incident in state["incidents"]:
+            if alert.key == "incident:%s" % incident["id"] and incident["alerted"] is None:
+                incident["alerted"] = now.isoformat()
+    # Raised outside the handler, so no chained traceback can show a secret.
+    if failed:
+        raise GuardError("%d of %d alerts were not sent: %s" % (
+            failed, len(alerts), "; ".join(sorted(reasons))))
+
+
 # ---- CLI ----
 
 USAGE = ("usage: murzak-mail-guard "

@@ -2285,6 +2285,294 @@ class BlocklistTest(unittest.TestCase):
                           socket.gethostbyname_ex)
 
 
+PAUSE_REASON = "250 external recipients in 60 min"
+LISTS = ("zen.spamhaus.org", "b.barracudacentral.org", "bl.spamcop.net",
+         "dnsbl-1.uceprotect.net", "dbl.spamhaus.org")
+
+
+def lists(**changes):
+    """All lists clear, except those named by their first label."""
+    found = dict.fromkeys(LISTS, "clear")
+    for label, verdict in changes.items():
+        [name] = [n for n in LISTS if n.partition(".")[0] == label]
+        found[name] = verdict
+    return found
+
+
+class StatusTest(PauseTestCase):
+    def status(self, blocklists=None, error=None):
+        return guard.build_status(
+            self.state, lists() if blocklists is None else blocklists, error, NOW)
+
+    def test_status_shape(self):
+        self.assertEqual(self.status(), {
+            "state": "ok", "checkedAt": NOW.isoformat(), "pausedCount": 0,
+            "blocklists": lists(), "reason": None})
+        self.assertEqual(self.status({})["state"], "ok")  # nothing checked yet
+
+    def test_status_has_no_at_sign(self):
+        self.pause()
+        self.pause("other@client.invalid", reason="asked by owner@client.invalid")
+        self.state["exempt_hits"] = {"admin@murzaktech.tech": "volume"}
+        self.assertEqual(len(self.state["incidents"]), 2)
+        status = self.status(
+            dict(lists(zen="listed"), **{"x@client.invalid": "listed",
+                                         "bl.spamcop.net": "y@client.invalid"}),
+            error="GuardError: no mailbox found for shop@client.invalid")
+        self.assertEqual(status["pausedCount"], 2)
+        self.assertNotIn("@", json.dumps(status))
+
+    def test_status_keeps_only_known_lists_and_verdicts(self):
+        status = self.status({"zen.spamhaus.org": "odd", "mail.internal.invalid": "listed"})
+        self.assertEqual(status["blocklists"], {"zen.spamhaus.org": "unknown"})
+        self.assertEqual(status["state"], "warn")
+
+    def test_status_fail_on_listing_or_error_warn_on_unknown_or_paused(self):
+        listed = self.status(lists(zen="listed", dbl="listed", bl="unknown"))
+        self.assertEqual(listed["state"], "fail")
+        self.assertEqual(listed["reason"], "listed on zen.spamhaus.org, dbl.spamhaus.org")
+        failed = self.status(error="StalwartError: Stalwart API: HTTP 500")
+        self.assertEqual(failed["state"], "fail")
+        self.assertEqual(failed["reason"], "guard run failed: StalwartError")
+        both = self.status(lists(zen="listed"), error="OSError: disk full")
+        self.assertEqual(
+            both["reason"], "guard run failed: OSError; listed on zen.spamhaus.org")
+        unknown = self.status(lists(zen="unknown"))
+        self.assertEqual((unknown["state"], unknown["reason"]), ("warn", None))
+        self.assertEqual(self.status(error="")["state"], "fail")
+        self.pause()
+        paused = self.status()
+        self.assertEqual(
+            (paused["state"], paused["pausedCount"], paused["reason"]), ("warn", 1, None))
+        self.assertEqual(self.status(error="OSError: x")["state"], "fail")
+
+    def test_status_reason_holds_no_internal_detail(self):
+        details = (
+            "GuardError: cannot load /var/lib/murzak/mail-guard/state.json: not valid JSON",
+            "StalwartError: Stalwart API: URLError: stalwart-x7f2:8080 refused",
+            "CalledProcessError: Command '['docker', 'logs', 'stalwart-x7f2']' failed",
+            "TimeoutExpired: docker timed out",
+            "ValueError: Invalid header value b'Bearer %s'" % API_KEY,
+        )
+        for error in details:
+            name = error.partition(":")[0]
+            self.assertEqual(
+                self.status(error=error)["reason"], "guard run failed: " + name)
+        # Text that does not start with an error's name is left out altogether.
+        for error in ("cannot read /etc/murzak/mail-guard.env", API_KEY,
+                      API_KEY + ": refused", "stalwart-x7f2: refused",
+                      "shop@client.invalid", "X" * 500 + "Error: y", ""):
+            self.assertEqual(self.status(error=error)["reason"], "guard run failed", error)
+
+
+class AlertTestCase(PauseTestCase):
+    def setUp(self):
+        super().setUp()
+        self.admin = FakeSMTP()
+
+    def run_alerts(self, after=timedelta(0), blocklists=None, error=None):
+        """One run's alerting; the messages it sent."""
+        now = NOW + after
+        due = guard.alerts_due(
+            self.state, lists() if blocklists is None else blocklists, error, now)
+        before = len(self.admin.sent)
+        guard.send_alerts(
+            self.cfg, self.state, due, now,
+            mailer=functools.partial(guard.send_mail, smtp_factory=self.admin))
+        sent = self.admin.sent[before:]
+        self.assertEqual(len(sent), len(due))
+        return sent
+
+
+class AlertsDueTest(AlertTestCase):
+    def test_one_alert_per_incident_then_daily_reminder(self):
+        self.pause()
+        [incident] = self.state["incidents"]
+        [first] = self.run_alerts()
+        self.assertEqual(incident["alerted"], NOW.isoformat())
+        self.assertEqual(
+            self.state["alerts"], {"incident:" + incident["id"]: NOW.isoformat()})
+        self.assertEqual(self.run_alerts(timedelta(minutes=5)), [])
+        self.assertEqual(self.run_alerts(timedelta(hours=23, minutes=59)), [])
+        [reminder] = self.run_alerts(timedelta(hours=24, minutes=1))
+        self.assertEqual(self.run_alerts(timedelta(hours=24, minutes=6)), [])
+        self.assertEqual(len(self.run_alerts(timedelta(hours=48, minutes=1))), 1)
+        self.assertEqual(incident["alerted"], NOW.isoformat())  # when first told
+        self.assertEqual(first["To"], "ops@platform.invalid")
+        self.assertEqual(first["From"], "alerts@murzaktech.tech")
+        for message in (first, reminder):
+            self.assertIn(self.ADDRESS, message["Subject"])
+            body = message.get_content()
+            self.assertIn(PAUSE_REASON, body)
+            self.assertIn("murzak-mail-guard unpause " + self.ADDRESS, body)
+        self.assertNotIn("reminder", first["Subject"])
+        self.assertIn("reminder", reminder["Subject"])
+
+    def test_each_incident_has_its_own_alert(self):
+        self.pause()
+        self.run_alerts()
+        self.pause("other@client.invalid", now=LATER)
+        [message] = self.run_alerts(timedelta(hours=2))
+        self.assertIn("other@client.invalid", message["Subject"])
+
+    def test_closed_incident_sends_nothing(self):
+        self.pause()
+        self.run_alerts()
+        guard.unpause(self.api, self.state, self.ADDRESS, "joe", LATER)
+        self.assertEqual(self.run_alerts(timedelta(hours=25)), [])
+        self.pause(now=NOW + timedelta(hours=26))  # a new incident, told at once
+        self.assertEqual(len(self.run_alerts(timedelta(hours=26))), 1)
+
+    def test_unconfirmed_pause_alert_says_it_may_still_send(self):
+        self.pause()
+        self.state["paused"][self.ADDRESS]["confirmed"] = False
+        [message] = self.run_alerts()
+        self.assertIn("NOT confirmed", message["Subject"])
+        self.assertIn("may still be able to send", message.get_content())
+
+    def test_new_listing_alerts_then_daily_and_again_after_it_clears(self):
+        listed = lists(zen="listed")
+        [message] = self.run_alerts(blocklists=listed)
+        self.assertIn("zen.spamhaus.org", message["Subject"])
+        self.assertIn("zen.spamhaus.org", message.get_content())
+        self.assertEqual(self.state["alerts"], {"bl:zen.spamhaus.org": NOW.isoformat()})
+        self.assertEqual(self.run_alerts(timedelta(minutes=5), listed), [])
+        # An unanswered check says nothing: the listing is not new when seen again.
+        unknown = lists(zen="unknown")
+        self.assertEqual(self.run_alerts(timedelta(minutes=30), unknown), [])
+        self.assertEqual(self.run_alerts(timedelta(hours=1), listed), [])
+        self.assertEqual(len(self.run_alerts(timedelta(hours=24), listed)), 1)
+        self.assertEqual(self.run_alerts(timedelta(hours=25)), [])  # cleared
+        self.assertEqual(self.state["alerts"], {})
+        self.assertEqual(len(self.run_alerts(timedelta(hours=26), listed)), 1)
+
+    def test_two_listings_are_two_alerts(self):
+        self.assertEqual(
+            len(self.run_alerts(blocklists=lists(zen="listed", dbl="listed"))), 2)
+
+    def test_error_alerts_at_most_daily_even_when_it_comes_and_goes(self):
+        error = "StalwartError: Stalwart API: HTTP 500"
+        [message] = self.run_alerts(error=error)
+        self.assertIn(error, message.get_content())  # admins get the detail
+        self.assertEqual(list(self.state["alerts"]), ["error"])
+        self.assertEqual(self.run_alerts(timedelta(minutes=5), error=error), [])
+        self.assertEqual(self.run_alerts(timedelta(minutes=10)), [])
+        self.assertEqual(self.run_alerts(timedelta(minutes=15), error=error), [])
+        self.assertEqual(len(self.run_alerts(timedelta(hours=24), error=error)), 1)
+
+    def test_exempt_trigger_alerts_but_records_no_pause(self):
+        self.state["exempt_hits"] = {"admin@murzaktech.tech": "volume"}
+        [message] = self.run_alerts()
+        self.assertEqual(
+            list(self.state["alerts"]), ["exempt:admin@murzaktech.tech:volume"])
+        self.assertIn("admin@murzaktech.tech", message["Subject"])
+        self.assertIn("volume", message.get_content())
+        self.assertIn("NOT paused", message.get_content())
+        self.assertEqual(self.state["paused"], {})
+        self.assertEqual(self.state["incidents"], [])
+        self.assertEqual(self.fake.requests, [])
+
+    def test_exempt_hit_alerts_at_most_daily_per_sender_and_trigger(self):
+        hits = {"admin@murzaktech.tech": "volume"}
+        self.state["exempt_hits"] = hits
+        self.run_alerts()
+        self.assertEqual(self.run_alerts(timedelta(minutes=5)), [])
+        self.state["exempt_hits"] = {}  # under the trigger for a while
+        self.assertEqual(self.run_alerts(timedelta(hours=1)), [])
+        self.state["exempt_hits"] = hits
+        self.assertEqual(self.run_alerts(timedelta(hours=2)), [])
+        self.state["exempt_hits"] = {"admin@murzaktech.tech": "bounce_surge"}
+        self.assertEqual(len(self.run_alerts(timedelta(hours=3))), 1)
+        self.state["exempt_hits"] = hits
+        self.assertEqual(len(self.run_alerts(timedelta(hours=24))), 1)
+
+    def test_nothing_to_report_sends_nothing(self):
+        self.assertEqual(self.run_alerts(blocklists=lists(zen="unknown")), [])
+        self.assertEqual(self.state, empty_state())
+
+    def test_an_alert_is_due_until_it_is_sent(self):
+        self.pause()
+        for _ in range(2):
+            self.assertEqual(
+                len(guard.alerts_due(self.state, lists(), None, NOW)), 1)
+        self.assertEqual(self.state["alerts"], {})
+        self.assertIsNone(self.state["incidents"][0]["alerted"])
+
+
+class SendAlertsTest(AlertTestCase):
+    def test_alert_body_contains_no_secrets(self):
+        self.cfg = make_config(stalwart_auth="basic", stalwart_user="guard-api")
+        blob = base64.b64encode(("guard-api:" + API_KEY).encode()).decode()
+        secrets = (API_KEY, SMTP_PASSWORD, blob)
+        self.api = guard.StalwartApi(self.cfg, opener=self.fake)
+        self.pause(reason="key %s password %s" % (API_KEY, SMTP_PASSWORD))
+        self.state["exempt_hits"] = {"admin@murzaktech.tech": "volume"}
+        sent = self.run_alerts(
+            blocklists=lists(zen="listed"),
+            error="ValueError: %s then %s then Basic %s" % secrets)
+        self.assertEqual(len(sent), 4)
+        for message in sent:
+            for secret in secrets:
+                self.assertNotIn(secret, message["Subject"])
+                self.assertNotIn(secret, message.get_content())
+                self.assertNotIn(secret, message.as_string())
+        self.assertIn("<redacted>", "".join(m.get_content() for m in sent))
+
+    def alerts(self):
+        self.pause()
+        self.state["exempt_hits"] = {"admin@murzaktech.tech": "volume"}
+        due = guard.alerts_due(self.state, lists(zen="listed"), None, NOW)
+        self.assertEqual(len(due), 3)
+        return due
+
+    def test_only_sent_alerts_are_recorded_and_all_are_tried(self):
+        due = self.alerts()
+        self.assertTrue(due[0].key.startswith("incident:"))
+        tried = []
+
+        def mailer(cfg, to, subject, body):
+            tried.append((to, subject))
+            if subject == due[0].subject:  # the incident's
+                raise guard.GuardError("could not send mail: TimeoutError")
+
+        with self.assertRaises(guard.GuardError) as caught:
+            guard.send_alerts(self.cfg, self.state, due, NOW, mailer=mailer)
+        self.assertEqual(tried, [(["ops@platform.invalid"], a.subject) for a in due])
+        self.assertEqual(
+            self.state["alerts"], {a.key: NOW.isoformat() for a in due[1:]})
+        self.assertIsNone(self.state["incidents"][0]["alerted"])
+        self.assertIn("1 of 3", str(caught.exception))
+        self.assertIn("TimeoutError", str(caught.exception))
+        again = guard.alerts_due(self.state, lists(zen="listed"), None, NOW)
+        self.assertEqual([a.key for a in again], [due[0].key])
+
+    def test_send_failure_message_holds_no_secret(self):
+        due = self.alerts()
+
+        def mailer(cfg, to, subject, body):
+            raise RuntimeError("login %s %s" % (SMTP_PASSWORD, API_KEY))
+
+        with self.assertRaises(guard.GuardError) as caught:
+            guard.send_alerts(self.cfg, self.state, due, NOW, mailer=mailer)
+        error = caught.exception
+        self.assertIn("3 of 3", str(error))
+        self.assertIn("RuntimeError", str(error))
+        for secret in (SMTP_PASSWORD, API_KEY):
+            self.assertNotIn(secret, shown(error))
+        self.assertIsNone(error.__context__)
+        self.assertEqual(self.state["alerts"], {})
+
+    def test_a_subject_is_one_line(self):
+        # A line break would make the mail unsendable, on every run.
+        self.state["exempt_hits"] = {"odd name@client.invalid": "volume"}
+        [message] = self.run_alerts()
+        self.assertIn("odd name@client.invalid", message["Subject"])
+
+    def test_send_mail_is_the_default_mailer(self):
+        default = inspect.signature(guard.send_alerts).parameters["mailer"].default
+        self.assertIs(default, guard.send_mail)
+
+
 class MainTest(unittest.TestCase):
     def test_exits_2_with_usage(self):
         err = io.StringIO()
