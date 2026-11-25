@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""murzak-mail-guard: pause mailboxes that abuse the shared sending IP.
+
+Reads Stalwart's log and keeps rolling per-sender delivery counters. Stdlib only.
+"""
+import re
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+# ---- Log parsing ----
+
+_REJECTED = "delivery.message-rejected"
+
+# Stalwart event id -> Event.kind. The only place event wording lives, so a
+# Stalwart upgrade that renames events is a one-place fix.
+PATTERNS = {
+    "queue.authenticated-message-queued": "auth_queued",
+    "delivery.delivered": "delivered",
+    _REJECTED: "perm_fail",  # "temp_fail" when the remote server answered 4xx
+    "delivery.dsn-perm-fail": "perm_fail",
+    "delivery.dsn-temp-fail": "temp_fail",
+}
+
+# "<timestamp> <LEVEL> <description> (<event.id>) key = value, ..."
+# The description may hold no quote or "=", so text inside a value is never
+# mistaken for the event id.
+_LINE = re.compile(
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))"
+    r' +[A-Z]+ +[^()"=]*\(([a-z0-9-]+\.[a-z0-9-]+)\) *(.*)',
+    re.ASCII,
+)
+# One "key = value" pair. A quoted string ends at a quote followed by the next
+# pair or the end of the line, so a stray quote in a remote server's reply does
+# not cut the line short.
+_PAIR = re.compile(
+    r"(?:^|, )(\w+) = "
+    r'("(?:[^"\\]|\\.|"(?!, \w+ = |$))*"'  # string
+    r'|\[(?:"[^"\\]*(?:\\.[^"\\]*)*"|[^\]"])*\]'  # list
+    r'|[^,\["][^,]*)'  # bare
+    r"(?=, |$)",
+    re.ASCII,
+)
+_LIST_ITEM = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
+_ESCAPE = re.compile(r"\\(.)")
+_CODE = re.compile(r"[0-9]{3}")
+_CODE_IN_DETAILS = re.compile(r"\bCode: ([0-9]{3})\b")  # DSN lines have no code field
+
+
+@dataclass
+class Event:
+    ts: datetime  # UTC, aware
+    kind: str  # "auth_queued" | "delivered" | "perm_fail" | "temp_fail"
+    queue_id: str
+    queue_name: "str | None"
+    sender: str
+    recipients: "list[str]"
+    code: "int | None"
+    details: str
+    hostname: str = ""  # remote server, used by is_policy_block
+
+
+def _unescape(text):
+    return _ESCAPE.sub(lambda m: {"n": "\n", "r": "\r", "t": "\t"}.get(m[1], m[1]), text)
+
+
+def _fields(text):
+    """The leading key = value pairs of a line. The first occurrence of a key wins.
+
+    Delivery lines carry "to" twice, so the envelope list is returned as "to_list"
+    and the single recipient the line is about as "to".
+    """
+    fields = {}
+    position = 0
+    while True:
+        match = _PAIR.match(text, position)
+        if not match:
+            return fields
+        position = match.end()
+        key, raw = match.groups()
+        if raw.startswith("["):
+            value = [_unescape(item) for item in _LIST_ITEM.findall(raw)]
+            if key == "to":
+                key = "to_list"
+        elif raw.startswith('"'):
+            value = _unescape(raw[1:-1])
+        else:
+            value = raw.strip()
+        fields.setdefault(key, value)
+
+
+def parse_line(line):
+    """An Event for a line listed in PATTERNS, otherwise None. Never raises."""
+    match = _LINE.match(line.rstrip("\r\n"))
+    if not match:
+        return None
+    stamp, event_id, rest = match.groups()
+    kind = PATTERNS.get(event_id)
+    if kind is None:
+        return None
+    try:
+        ts = datetime.fromisoformat(stamp).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+    fields = _fields(rest)
+    queue_id = fields.get("queueId")
+    sender = fields.get("from")
+    recipient = fields.get("to")
+    recipients = [recipient] if isinstance(recipient, str) else fields.get("to_list")
+    if not (isinstance(queue_id, str) and queue_id.isdigit()
+            and isinstance(sender, str) and recipients):
+        return None
+
+    details = str(fields.get("details", ""))
+    code_field = str(fields.get("code", ""))
+    if _CODE.fullmatch(code_field):
+        code = int(code_field)
+    else:
+        found = _CODE_IN_DETAILS.search(details)
+        code = int(found[1]) if found else None
+    if event_id == _REJECTED and code is not None and 400 <= code < 500:
+        kind = "temp_fail"
+
+    queue_name = fields.get("queueName")
+    return Event(
+        ts=ts,
+        kind=kind,
+        queue_id=queue_id,
+        queue_name=None if queue_name is None else str(queue_name),
+        sender=sender.lower(),
+        recipients=[address.lower() for address in recipients],
+        code=code,
+        details=details,
+        hostname=str(fields.get("hostname", "")),
+    )
+
+
+# ---- Policy blocks ----
+
+_GREYLIST_WORDS = ("greylist", "graylist")
+_POLICY_WORDS = ("blocked", "spam", "unauthenticated")
+# An enhanced status code x.7.y that is not part of an IP address.
+_POLICY_STATUS = re.compile(r"(?<![0-9.])([45])\.7\.[0-9]{1,3}(?!\.?[0-9])")
+# Receivers whose 4.7.x deferrals are about our reputation (Google, Microsoft, Yahoo).
+_LARGE_PROVIDERS = (
+    "google.com", "googlemail.com",
+    "outlook.com", "hotmail.com", "microsoft.com", "mx.microsoft",
+    "yahoo.com", "yahoodns.net",
+)
+
+
+def _is_large_provider(hostname):
+    host = hostname.lower().rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in _LARGE_PROVIDERS)
+
+
+def is_policy_block(code, details, hostname=""):
+    """True when a failure looks like a spam or policy block rather than a bad address."""
+    if code is None or code < 400:
+        return False
+    text = details.lower()
+    if any(word in text for word in _GREYLIST_WORDS):
+        return False
+    if any(word in text for word in _POLICY_WORDS):
+        return True
+    status_classes = _POLICY_STATUS.findall(text)
+    if code >= 500:
+        return "5" in status_classes
+    return "4" in status_classes and _is_large_provider(hostname)
+
+
+# ---- Rolling counters ----
+#
+# counters = {sender: [[iso_ts, kind, n_recipients, policy_bool, key], ...],
+#             "_auth_queue_ids": {queue_id: iso_ts}}
+#
+# One "auth_queued" entry per message (key = queue_id, n_recipients = external
+# recipients) and one outcome entry per message and recipient
+# (key = "queue_id|recipient"), so reading a log line twice counts it once.
+
+WINDOW = timedelta(minutes=60)
+AUTH_ID_RETENTION = timedelta(days=4)  # the queue retries for 3 days
+_AUTH_IDS = "_auth_queue_ids"
+_OUTCOME_RANK = {"temp_fail": 0, "delivered": 1, "perm_fail": 2}  # higher replaces lower
+
+
+@dataclass
+class Stats:
+    attempts: int  # delivered + perm_fail
+    delivered: int
+    perm_fail: int
+    policy_blocks: int  # messages with at least one policy-blocked recipient
+    recipients: int  # external recipients submitted
+
+
+def add_events(counters, events):
+    """Fold events into counters. Only mail submitted by a logged-in user counts."""
+    auth_ids = counters.setdefault(_AUTH_IDS, {})
+    known = {
+        (sender, entry[4]): entry
+        for sender, entries in counters.items() if sender != _AUTH_IDS
+        for entry in entries
+    }
+
+    def record(event, key, n_recipients, policy):
+        stamp = event.ts.isoformat()
+        entry = known.get((event.sender, key))
+        if entry is None:
+            entry = [stamp, event.kind, n_recipients, policy, key]
+            known[event.sender, key] = entry
+            counters.setdefault(event.sender, []).append(entry)
+        elif event.kind != "auth_queued":
+            if _OUTCOME_RANK[event.kind] > _OUTCOME_RANK[entry[1]]:
+                entry[0], entry[1] = stamp, event.kind
+            elif event.kind == entry[1]:
+                entry[0] = max(entry[0], stamp)
+            entry[3] = entry[3] or policy
+
+    # Submissions first, so an outcome is attributed whatever the order of the batch.
+    for event in sorted(events, key=lambda e: e.kind != "auth_queued"):
+        if "@" not in event.sender:  # null sender; also protects the reserved key
+            continue
+        if event.kind == "auth_queued":
+            auth_ids.setdefault(event.queue_id, event.ts.isoformat())
+            own_domain = event.sender.rpartition("@")[2]
+            external = sum(r.rpartition("@")[2] != own_domain for r in event.recipients)
+            record(event, event.queue_id, external, False)
+        elif event.queue_name == "remote" and event.queue_id in auth_ids:
+            policy = event.kind != "delivered" and is_policy_block(
+                event.code, event.details, event.hostname)
+            for recipient in event.recipients:
+                record(event, "%s|%s" % (event.queue_id, recipient), 1, policy)
+
+
+def prune(counters, now, window):
+    """Drop entries older than the window, and queue ids older than their retention."""
+    auth_ids = counters.get(_AUTH_IDS, {})
+    for queue_id, stamp in list(auth_ids.items()):
+        if datetime.fromisoformat(stamp) < now - AUTH_ID_RETENTION:
+            del auth_ids[queue_id]
+    for sender in [key for key in counters if key != _AUTH_IDS]:
+        kept = [e for e in counters[sender] if datetime.fromisoformat(e[0]) >= now - window]
+        if kept:
+            counters[sender] = kept
+        else:
+            del counters[sender]
+
+
+def sender_stats(counters, sender, now):
+    """What one sender did in the last WINDOW."""
+    delivered = perm_fail = recipients = 0
+    blocked_messages = set()
+    for stamp, kind, n_recipients, policy, key in counters.get(sender.lower(), []):
+        if datetime.fromisoformat(stamp) < now - WINDOW:
+            continue
+        if kind == "auth_queued":
+            recipients += n_recipients
+            continue
+        delivered += kind == "delivered"
+        perm_fail += kind == "perm_fail"
+        if policy:
+            blocked_messages.add(key.partition("|")[0])
+    return Stats(
+        attempts=delivered + perm_fail,
+        delivered=delivered,
+        perm_fail=perm_fail,
+        policy_blocks=len(blocked_messages),
+        recipients=recipients,
+    )
+
+
+# ---- CLI ----
+
+USAGE = ("usage: murzak-mail-guard "
+         "{run | status | unpause <address> | pause <address> --reason <text>}")
+
+
+def main(argv=None):
+    # No subcommand is implemented yet.
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

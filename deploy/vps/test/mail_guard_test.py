@@ -1,0 +1,487 @@
+"""Tests for deploy/vps/bin/murzak-mail-guard.
+
+No network. Run with
+    python deploy/vps/test/mail_guard_test.py -v
+
+fixtures/mail_guard/stalwart.log holds lines captured from the live Stalwart
+v0.16.27 log, with every email address replaced by a *.invalid one.
+"""
+import contextlib
+import copy
+import importlib.machinery
+import importlib.util
+import io
+import json
+import pathlib
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+
+BIN = pathlib.Path(__file__).resolve().parent.parent / "bin"
+FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "mail_guard" / "stalwart.log"
+
+sys.dont_write_bytecode = True  # keep __pycache__ out of deploy/vps/bin
+loader = importlib.machinery.SourceFileLoader("mail_guard", str(BIN / "murzak-mail-guard"))
+spec = importlib.util.spec_from_loader("mail_guard", loader)
+guard = importlib.util.module_from_spec(spec)
+sys.modules["mail_guard"] = guard
+loader.exec_module(guard)
+
+LINES = FIXTURE.read_text(encoding="utf-8").splitlines()
+
+REJECTED_QID = "338027872367150080"  # Gmail 550 5.7.26, 2026-10-31
+FIVE_QID = "338163476419580416"  # one message to five recipients
+SUBMITTED_QID = "342532858098766848"  # authenticated, delivered, 2026-11-25
+
+NOW = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+GMAIL = "gmail-smtp-in.l.google.com"
+
+# SYNTHETIC: the captured log holds no delivery.dsn-temp-fail line. This one is
+# modelled on the real delivery.dsn-perm-fail line.
+SYNTHETIC_TEMP_FAIL = (
+    '2026-11-25T13:20:00Z INFO DSN temporary failure notification (delivery.dsn-temp-fail) '
+    'queueId = 900, queueName = "remote", from = "sender1@platform.invalid", '
+    'to = ["user1@freemail.invalid", "user2@freemail.invalid"], size = 100, total = 2, '
+    'to = "user2@freemail.invalid", hostname = "gmail-smtp-in.l.google.com", '
+    'details = "Unexpected response for RCPT TO: Code: 421, Enhanced code: 4.7.0, '
+    'Message: Try again later", total = 0'
+)
+
+
+def find_lines(event_id, queue_id=None):
+    found = [
+        line for line in LINES
+        if "(%s)" % event_id in line and (queue_id is None or "queueId = %s," % queue_id in line)
+    ]
+    if not found:
+        raise AssertionError("no fixture line for %s %s" % (event_id, queue_id))
+    return found
+
+
+def find_line(event_id, queue_id=None):
+    return find_lines(event_id, queue_id)[0]
+
+
+def parse_all(lines):
+    return [event for event in map(guard.parse_line, lines) if event is not None]
+
+
+def stamp(ts):
+    return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def queued(qid, sender, recipients, ts=NOW):
+    to = ", ".join('"%s"' % r for r in recipients)
+    return (
+        "%s INFO Queued message submission for delivery (queue.authenticated-message-queued) "
+        'queueId = %s, from = "%s", to = [%s], size = 100' % (stamp(ts), qid, sender, to)
+    )
+
+
+def outcome(event_id, qid, sender, recipient, ts=NOW, code=None, details="OK",
+            queue="remote", hostname=GMAIL):
+    code_pair = "" if code is None else "code = %d, " % code
+    return (
+        '%s INFO Outcome (%s) queueId = %s, queueName = "%s", from = "%s", to = ["%s"], '
+        'size = 100, total = 1, hostname = "%s", to = "%s", %sdetails = "%s", elapsed = 5ms'
+        % (stamp(ts), event_id, qid, queue, sender, recipient, hostname, recipient,
+           code_pair, details)
+    )
+
+
+def counted(*lines):
+    counters = {}
+    guard.add_events(counters, parse_all(lines))
+    return counters
+
+
+def senders(counters):
+    return sorted(key for key in counters if key != "_auth_queue_ids")
+
+
+class ParseLineTest(unittest.TestCase):
+    def check(self, line, **expected):
+        event = guard.parse_line(line)
+        self.assertIsNotNone(event, line)
+        for name, value in expected.items():
+            self.assertEqual(getattr(event, name), value, name)
+        return event
+
+    def test_patterns_table(self):
+        self.assertEqual(guard.PATTERNS, {
+            "queue.authenticated-message-queued": "auth_queued",
+            "delivery.delivered": "delivered",
+            "delivery.message-rejected": "perm_fail",
+            "delivery.dsn-perm-fail": "perm_fail",
+            "delivery.dsn-temp-fail": "temp_fail",
+        })
+
+    def test_parses_each_event_kind(self):
+        self.check(
+            find_line("queue.authenticated-message-queued", SUBMITTED_QID),
+            ts=datetime(2026, 11, 25, 13, 13, 14, tzinfo=timezone.utc),
+            kind="auth_queued", queue_id=SUBMITTED_QID, queue_name=None,
+            sender="sender1@platform.invalid", recipients=["user9@freemail.invalid"],
+            code=None, details="",
+        )
+        self.check(
+            find_line("delivery.delivered", SUBMITTED_QID),
+            kind="delivered", queue_id=SUBMITTED_QID, queue_name="remote",
+            sender="sender1@platform.invalid", recipients=["user9@freemail.invalid"],
+            code=250, hostname=GMAIL,
+        )
+        rejected = self.check(
+            find_line("delivery.message-rejected", REJECTED_QID),
+            kind="perm_fail", queue_id=REJECTED_QID, queue_name="remote",
+            sender="sender1@platform.invalid", recipients=["user1@freemail.invalid"],
+            code=550, hostname=GMAIL,
+        )
+        self.assertTrue(rejected.details.startswith("Your email has been blocked"))
+        self.assertIn("unauthenticated.\nGmail requires", rejected.details)
+        self.assertTrue(rejected.details.endswith("- gsmtp"))
+        dsn = self.check(
+            find_line("delivery.dsn-perm-fail", REJECTED_QID),
+            kind="perm_fail", queue_id=REJECTED_QID, queue_name="remote",
+            sender="sender1@platform.invalid", recipients=["user1@freemail.invalid"],
+            code=550, hostname=GMAIL,
+        )
+        self.assertIn("Enhanced code: 5.7.26", dsn.details)
+        self.check(
+            SYNTHETIC_TEMP_FAIL,
+            kind="temp_fail", queue_id="900", queue_name="remote",
+            sender="sender1@platform.invalid", recipients=["user2@freemail.invalid"],
+            code=421,
+        )
+
+    def test_scalar_to_is_the_recipient_of_the_line(self):
+        events = parse_all(find_lines("delivery.delivered", FIVE_QID))
+        self.assertEqual(
+            [e.recipients for e in events],
+            [["user%d@freemail.invalid" % n] for n in range(2, 7)],
+        )
+
+    def test_envelope_list_is_used_without_a_scalar_to(self):
+        event = guard.parse_line(find_line("queue.authenticated-message-queued", FIVE_QID))
+        self.assertEqual(event.recipients, ["user%d@freemail.invalid" % n for n in range(2, 7)])
+
+    def test_rejection_kind_follows_the_code(self):
+        line = find_line("delivery.message-rejected", REJECTED_QID)
+        self.check(line.replace("code = 550", "code = 421"), kind="temp_fail", code=421)
+        self.check(line.replace("code = 550", "code = 554"), kind="perm_fail", code=554)
+
+    def test_dsn_perm_fail_with_4xx_code_stays_permanent(self):
+        line = find_line("delivery.dsn-perm-fail", REJECTED_QID).replace("Code: 550", "Code: 421")
+        self.check(line, kind="perm_fail", code=421)
+
+    def test_dsn_without_a_code_anywhere(self):
+        line = outcome("delivery.dsn-perm-fail", 1, "a@x.invalid", "b@y.invalid",
+                       details="Connection timed out")
+        self.check(line, kind="perm_fail", code=None)
+
+    def test_crlf_is_stripped(self):
+        line = find_line("delivery.delivered", SUBMITTED_QID)
+        self.assertEqual(guard.parse_line(line + "\r\n"), guard.parse_line(line))
+
+    def test_unknown_line_returns_none(self):
+        for event_id in ("auth.success", "smtp.ehlo", "queue.report-queued",
+                         "queue.message-queued", "queue.dsn-queued", "delivery.dsn-success",
+                         "message-ingest.ham", "server.startup"):
+            self.assertIsNone(guard.parse_line(find_line(event_id)), event_id)
+
+    def test_arbitrary_lines_never_raise(self):
+        head = " INFO Message delivered (delivery.delivered) "
+        good = 'queueId = 1, from = "a@x", to = "b@y"'
+        junk = [
+            "", "\n", "garbage", "(delivery.delivered)", "\x00\x1b[31m�",
+            "2026-13-45T99:99:99Z" + head + good,
+            "0001-01-01T00:00:00+23:59" + head + good,
+            "2026-11-25T00:00:00Z" + head,
+            "2026-11-25T00:00:00Z" + head + 'queueId = x, from = "a@x", to = "b@y"',
+            "2026-11-25T00:00:00Z" + head + 'queueId = 1, from = ["a@x"], to = "b@y"',
+            "2026-11-25T00:00:00Z" + head + 'queueId = 1, from = "a@x", to = []',
+            "2026-11-25T00:00:00Z" + head + 'queueId = 1, from = "' + "\\" * 5001,
+            "2026-11-25T00:00:00Z" + head + "to = [" + '"a", ' * 5000,
+        ]
+        for line in junk:
+            self.assertIsNone(guard.parse_line(line), line[:80])
+        for line in LINES + [SYNTHETIC_TEMP_FAIL]:
+            for end in range(len(line)):
+                guard.parse_line(line[:end])
+
+    def test_non_ascii_digits_in_code_are_ignored(self):
+        line = outcome("delivery.delivered", 1, "a@x.invalid", "b@y.invalid", code=250)
+        self.check(line.replace("code = 250", "code = ²²²"), code=None)
+
+    def test_event_id_inside_a_value_is_not_the_event(self):
+        line = (
+            "2026-11-25T00:00:00Z INFO SMTP MAIL FROM command (smtp.mail-from) "
+            'from = "(delivery.delivered) queueId = 1, from = a@x, to = b@y"'
+        )
+        self.assertIsNone(guard.parse_line(line))
+
+    def test_pairs_inside_details_do_not_override_fields(self):
+        hostile = r"550 no, queueId = 999, from = \"victim@x.invalid\", code = 250"
+        line = outcome("delivery.message-rejected", 1, "a@x.invalid", "b@y.invalid",
+                       code=550, details=hostile)
+        self.check(line, queue_id="1", sender="a@x.invalid",
+                   recipients=["b@y.invalid"], code=550)
+
+    def test_unescaped_quote_in_details_is_kept(self):
+        line = outcome("delivery.message-rejected", 1, "a@x.invalid", "b@y.invalid",
+                       code=550, details='user "bob", is blocked')
+        self.check(line, details='user "bob", is blocked')
+
+
+class PolicyBlockTest(unittest.TestCase):
+    def test_policy_block_detection(self):
+        self.assertTrue(guard.is_policy_block(550, "x 5.7.26 sender is unauthenticated"))
+        self.assertTrue(guard.is_policy_block(421, "4.7.0 your IP has been blocked"))
+        self.assertFalse(guard.is_policy_block(550, "5.1.1 user unknown"))
+        self.assertFalse(guard.is_policy_block(250, "OK"))
+
+    def test_no_code_or_success_code_is_never_a_block(self):
+        self.assertFalse(guard.is_policy_block(None, "blocked as spam"))
+        self.assertFalse(guard.is_policy_block(250, "OK, not blocked"))
+
+    def test_greylisting_is_not_a_block(self):
+        self.assertFalse(guard.is_policy_block(451, "4.7.1 Greylisted, try later", GMAIL))
+        self.assertFalse(guard.is_policy_block(451, "Graylisting in action, spam check", GMAIL))
+
+    def test_words_match_in_any_case(self):
+        for text in ("BLOCKED", "looks like Spam", "Unauthenticated mail"):
+            self.assertTrue(guard.is_policy_block(550, text), text)
+
+    def test_enhanced_code_5_7(self):
+        self.assertTrue(guard.is_policy_block(550, "5.7.1 not permitted"))
+        self.assertTrue(guard.is_policy_block(550, "Code: 550, Enhanced code: 5.7.26, Message: no"))
+        self.assertTrue(guard.is_policy_block(554, "rejected (5.7.1)."))
+
+    def test_enhanced_code_4_7_needs_a_large_provider(self):
+        text = "4.7.0 try again later"
+        for host in (GMAIL, "SMTP.GOOGLE.COM.", "aspmx2.googlemail.com",
+                     "contoso-com.mail.protection.outlook.com",
+                     "outlook-com.olc.protection.outlook.com", "contoso-com.o-v1.mx.microsoft",
+                     "mta5.am0.yahoodns.net"):
+            self.assertTrue(guard.is_policy_block(421, text, host), host)
+        for host in ("", "mx.example.invalid", "evilgoogle.com", "google.com.example.invalid"):
+            self.assertFalse(guard.is_policy_block(421, text, host), host)
+
+    def test_ip_addresses_are_not_enhanced_codes(self):
+        self.assertFalse(guard.is_policy_block(550, "no route to 10.5.7.2"))
+        self.assertFalse(guard.is_policy_block(550, "host 5.7.12.9 refused"))
+        self.assertFalse(guard.is_policy_block(421, "peer 192.4.7.1 busy", GMAIL))
+
+
+class CountersTest(unittest.TestCase):
+    def test_only_authenticated_remote_counted(self):
+        report = [x for x in LINES
+                  if 'queueName = "report"' in x or "(queue.report-queued)" in x]
+        local = [x for x in LINES if 'queueName = "local"' in x]
+        inbound = [x for x in LINES if 'listenerId = "smtp"' in x]
+        self.assertTrue(parse_all(report), "fixture needs a parsable report line")
+        self.assertTrue(local and inbound)
+        self.assertEqual(senders(counted(*(report + local + inbound))), [])
+
+    def test_whole_fixture_counts_only_submitters(self):
+        self.assertEqual(
+            senders(counted(*LINES)),
+            ["sender1@platform.invalid", "sender2@platform.invalid"],
+        )
+
+    def test_remote_outcome_without_submission_is_ignored(self):
+        counters = counted(outcome("delivery.delivered", 5, "a@x.invalid", "b@y.invalid"))
+        self.assertEqual(senders(counters), [])
+
+    def test_local_outcome_of_an_authenticated_message_is_ignored(self):
+        counters = counted(
+            queued(5, "a@x.invalid", ["b@x.invalid"]),
+            outcome("delivery.delivered", 5, "a@x.invalid", "b@x.invalid", queue="local"),
+        )
+        stats = guard.sender_stats(counters, "a@x.invalid", NOW)
+        self.assertEqual((stats.attempts, stats.delivered), (0, 0))
+
+    def test_multi_recipient_counts_each_recipient(self):
+        recipients = ["r%d@y.invalid" % n for n in range(50)]
+        counters = counted(queued(7, "a@x.invalid", recipients))
+        self.assertEqual(guard.sender_stats(counters, "a@x.invalid", NOW).recipients, 50)
+
+    def test_recipients_on_the_senders_own_domain_are_not_external(self):
+        counters = counted(queued(7, "a@x.invalid", ["b@X.invalid", "c@y.invalid",
+                                                     "d@sub.x.invalid"]))
+        self.assertEqual(guard.sender_stats(counters, "a@x.invalid", NOW).recipients, 2)
+
+    def test_sender_normalised_lowercase(self):
+        counters = counted(
+            queued(8, "Sales@Client.INVALID", ["B@Y.invalid"]),
+            outcome("delivery.delivered", 8, "sales@client.invalid", "b@y.invalid"),
+            queued(9, "sales@client.invalid", ["c@y.invalid"]),
+        )
+        self.assertEqual(senders(counters), ["sales@client.invalid"])
+        stats = guard.sender_stats(counters, "SALES@client.invalid", NOW)
+        self.assertEqual((stats.recipients, stats.delivered), (2, 1))
+        event = guard.parse_line(queued(8, "Sales@Client.INVALID", ["B@Y.invalid"]))
+        self.assertEqual((event.sender, event.recipients),
+                         ("sales@client.invalid", ["b@y.invalid"]))
+
+    def test_sender_without_an_address_is_ignored(self):
+        counters = counted(queued(8, "<>", ["b@y.invalid"]),
+                           queued(9, "_auth_queue_ids", ["b@y.invalid"]))
+        self.assertEqual(counters, {"_auth_queue_ids": {}})
+
+    def test_adding_the_same_events_twice_changes_nothing(self):
+        events = parse_all(LINES + [queued(900, "sender1@platform.invalid",
+                                           ["user2@freemail.invalid"]), SYNTHETIC_TEMP_FAIL])
+        counters = {}
+        guard.add_events(counters, events)
+        first = copy.deepcopy(counters)
+        guard.add_events(counters, events)
+        self.assertEqual(counters, first)
+        reloaded = json.loads(json.dumps(counters))
+        guard.add_events(reloaded, events)
+        self.assertEqual(reloaded, first)
+
+    def test_duplicates_within_one_batch_are_counted_once(self):
+        lines = [queued(1, "a@x.invalid", ["b@y.invalid"]),
+                 outcome("delivery.delivered", 1, "a@x.invalid", "b@y.invalid")]
+        self.assertEqual(counted(*(lines * 3)), counted(*lines))
+
+    def test_rejection_and_dsn_for_one_recipient_count_once(self):
+        counters = counted(
+            find_line("queue.authenticated-message-queued", REJECTED_QID),
+            find_line("delivery.message-rejected", REJECTED_QID),
+            find_line("delivery.dsn-perm-fail", REJECTED_QID),
+        )
+        when = datetime(2026, 10, 31, 16, 31, tzinfo=timezone.utc)
+        self.assertEqual(
+            guard.sender_stats(counters, "sender1@platform.invalid", when),
+            guard.Stats(attempts=1, delivered=0, perm_fail=1, policy_blocks=1, recipients=1),
+        )
+
+    def entry_after(self, *outcomes):
+        counters = counted(queued(1, "a@x.invalid", ["b@y.invalid"]))
+        for line in outcomes:  # one call each: outcomes arrive in different runs
+            guard.add_events(counters, parse_all([line]))
+        entries = [e for e in counters["a@x.invalid"] if e[4] == "1|b@y.invalid"]
+        self.assertEqual(len(entries), 1)
+        return entries[0]
+
+    def result(self, event_id, minutes, **kwargs):
+        return outcome(event_id, 1, "a@x.invalid", "b@y.invalid",
+                       ts=NOW + timedelta(minutes=minutes), **kwargs)
+
+    def test_perm_fail_replaces_temp_fail(self):
+        entry = self.entry_after(
+            self.result("delivery.dsn-temp-fail", 0, code=421),
+            self.result("delivery.dsn-perm-fail", 5, code=550),
+        )
+        self.assertEqual(entry[:2], [(NOW + timedelta(minutes=5)).isoformat(), "perm_fail"])
+
+    def test_delivered_replaces_temp_fail(self):
+        entry = self.entry_after(
+            self.result("delivery.dsn-temp-fail", 0, code=421),
+            self.result("delivery.delivered", 5, code=250),
+        )
+        self.assertEqual(entry[1], "delivered")
+
+    def test_delivered_and_temp_fail_never_replace_perm_fail(self):
+        entry = self.entry_after(
+            self.result("delivery.dsn-perm-fail", 0, code=550),
+            self.result("delivery.delivered", 5, code=250),
+            self.result("delivery.dsn-temp-fail", 6, code=421),
+        )
+        self.assertEqual(entry[:2], [NOW.isoformat(), "perm_fail"])
+
+    def test_a_repeated_outcome_keeps_its_latest_time(self):
+        later = self.result("delivery.dsn-temp-fail", 30, code=421)
+        earlier = self.result("delivery.dsn-temp-fail", 0, code=421)
+        entry = self.entry_after(earlier, later, earlier)
+        self.assertEqual(entry[0], (NOW + timedelta(minutes=30)).isoformat())
+
+    def test_policy_flag_is_ored(self):
+        blocked = self.result("delivery.dsn-temp-fail", 0, code=421, details="blocked")
+        plain = self.result("delivery.dsn-perm-fail", 5, code=550, details="5.1.1 unknown")
+        self.assertIs(self.entry_after(blocked, plain)[3], True)
+        self.assertIs(self.entry_after(plain, blocked)[3], True)
+
+    def test_hostname_reaches_the_policy_check(self):
+        def flag(host):
+            return self.entry_after(self.result(
+                "delivery.dsn-temp-fail", 0, code=421, details="4.7.0 later", hostname=host))[3]
+        self.assertIs(flag(GMAIL), True)
+        self.assertIs(flag("mx.example.invalid"), False)
+
+    def test_outcome_listed_before_its_submission_still_counts(self):
+        counters = counted(
+            outcome("delivery.delivered", 1, "a@x.invalid", "b@y.invalid"),
+            queued(1, "a@x.invalid", ["b@y.invalid"]),
+        )
+        self.assertEqual(guard.sender_stats(counters, "a@x.invalid", NOW).delivered, 1)
+
+    def test_stats_meaning(self):
+        lines = [queued(1, "a@x.invalid", ["b@y.invalid", "c@y.invalid", "d@y.invalid"]),
+                 queued(2, "a@x.invalid", ["e@y.invalid", "f@y.invalid"])]
+        lines += [outcome("delivery.dsn-perm-fail", 1, "a@x.invalid", r, code=550,
+                          details="blocked")
+                  for r in ("b@y.invalid", "c@y.invalid", "d@y.invalid")]
+        lines += [
+            outcome("delivery.delivered", 2, "a@x.invalid", "e@y.invalid", code=250),
+            outcome("delivery.dsn-temp-fail", 2, "a@x.invalid", "f@y.invalid", code=451,
+                    details="try later"),
+        ]
+        self.assertEqual(
+            guard.sender_stats(counted(*lines), "a@x.invalid", NOW),
+            guard.Stats(attempts=4, delivered=1, perm_fail=3, policy_blocks=1, recipients=5),
+        )
+
+    def test_unknown_sender_has_empty_stats(self):
+        self.assertEqual(guard.sender_stats({}, "a@x.invalid", NOW), guard.Stats(0, 0, 0, 0, 0))
+
+    def test_stats_ignore_entries_outside_the_window(self):
+        counters = counted(
+            queued(1, "a@x.invalid", ["b@y.invalid"], ts=NOW - timedelta(minutes=61)),
+            queued(2, "a@x.invalid", ["c@y.invalid"], ts=NOW - timedelta(minutes=59)),
+        )
+        self.assertEqual(guard.sender_stats(counters, "a@x.invalid", NOW).recipients, 1)
+
+    def test_prune_drops_entries_older_than_window(self):
+        old, recent = NOW - timedelta(minutes=61), NOW - timedelta(minutes=59)
+        counters = counted(
+            queued(1, "a@x.invalid", ["b@y.invalid"], ts=old),
+            queued(2, "a@x.invalid", ["c@y.invalid"], ts=recent),
+            queued(3, "gone@x.invalid", ["c@y.invalid"], ts=old),
+        )
+        guard.prune(counters, NOW, timedelta(minutes=60))
+        self.assertEqual(senders(counters), ["a@x.invalid"])
+        self.assertEqual([e[4] for e in counters["a@x.invalid"]], ["2"])
+        # queue ids outlive the window: the queue retries for days
+        self.assertEqual(sorted(counters["_auth_queue_ids"]), ["1", "2", "3"])
+
+    def test_queue_ids_are_kept_for_four_days(self):
+        counters = counted(
+            queued(1, "a@x.invalid", ["b@y.invalid"], ts=NOW - timedelta(days=4, minutes=1)),
+            queued(2, "a@x.invalid", ["c@y.invalid"], ts=NOW - timedelta(days=3, hours=23)),
+        )
+        guard.prune(counters, NOW, guard.WINDOW)
+        self.assertEqual(list(counters["_auth_queue_ids"]), ["2"])
+        self.assertEqual(senders(counters), [])
+        guard.add_events(counters, parse_all([
+            outcome("delivery.dsn-perm-fail", 2, "a@x.invalid", "c@y.invalid", code=550),
+        ]))
+        self.assertEqual(guard.sender_stats(counters, "a@x.invalid", NOW).perm_fail, 1)
+
+    def test_prune_accepts_empty_counters(self):
+        counters = {}
+        guard.prune(counters, NOW, guard.WINDOW)
+        self.assertEqual(counters, {})
+
+
+class MainTest(unittest.TestCase):
+    def test_exits_2_with_usage(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(guard.main([]), 2)
+        self.assertIn("usage: murzak-mail-guard", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
