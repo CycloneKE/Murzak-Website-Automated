@@ -742,6 +742,7 @@ def _new_state():
         "runs": 0,
         "alerts": {},
         "exempt_hits": {},
+        "failed_pauses": {},  # address -> trigger name
         "blocklists": {},
     }
 
@@ -1150,8 +1151,9 @@ def alerts_due(state, blocklists, error, now):
 
     An open incident is told until it closes. A listing seen "clear" is forgotten,
     so that it is new if it comes back; an "unknown" answer changes nothing. A run
-    error and an exempt hit may come and go between runs, so their sent times are
-    kept: at most one mail a REMINDER for each.
+    error, an exempt hit and a failed pause may come and go between runs, so their
+    sent times are kept: at most one mail a REMINDER for each. A failed pause has
+    its own mail, as an earlier error mail may be holding back the run error.
     """
     sent = state["alerts"]
     due = []
@@ -1187,6 +1189,16 @@ def alerts_due(state, blocklists, error, now):
                 "The guard does not pause platform senders or admin accounts, and\n"
                 "cannot pause an address with no matching mailbox or with an older\n"
                 "pause record. Check it by hand.\n" % (address, trigger)))
+    for address, trigger in state["failed_pauses"].items():
+        key = "failed:%s:%s" % (address, trigger)
+        if _reminder_due(sent.get(key), now):
+            due.append(Alert(
+                key, "Mail guard: could NOT pause %s" % address,
+                "The guard tried and could NOT pause %s,\n"
+                "which crossed the %s trigger. It may still be sending.\n\n"
+                "Pause it by hand: sudo murzak-mail-guard pause %s --reason <text>\n"
+                "Log: sudo journalctl -u murzak-mail-guard\n"
+                % (address, trigger, address)))
     return due
 
 

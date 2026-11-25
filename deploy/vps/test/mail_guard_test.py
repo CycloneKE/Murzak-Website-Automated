@@ -1239,7 +1239,7 @@ LATER = NOW + timedelta(hours=2)
 
 def empty_state():
     return {"cursor": None, "counters": {}, "paused": {}, "incidents": [], "runs": 0,
-            "alerts": {}, "exempt_hits": {}, "blocklists": {}}
+            "alerts": {}, "exempt_hits": {}, "failed_pauses": {}, "blocklists": {}}
 
 
 def shown(error):
@@ -1313,6 +1313,7 @@ class StateTest(unittest.TestCase):
         state = empty_state()
         state.update(cursor=NOW.isoformat(), runs=3, counters=counted(*lines),
                      exempt_hits={"admin@murzaktech.tech": "volume"},
+                     failed_pauses={"c@client.invalid": "volume"},
                      blocklists={"zen.spamhaus.org": "clear"})
         state["paused"]["b@client.invalid"] = {
             "previous": CUSTOM, "reason": "café", "at": NOW.isoformat(),
@@ -2322,6 +2323,13 @@ class StatusTest(PauseTestCase):
         self.assertEqual(status["pausedCount"], 2)
         self.assertNotIn("@", json.dumps(status))
 
+    def test_status_says_nothing_about_failed_pauses(self):
+        error = "StalwartError: no pause for shop@client.invalid"
+        without = self.status(error=error)
+        self.state["failed_pauses"] = {self.ADDRESS: "volume"}
+        self.assertEqual(self.status(error=error), without)
+        self.assertNotIn("@", json.dumps(without))
+
     def test_status_keeps_only_known_lists_and_verdicts(self):
         status = self.status({"zen.spamhaus.org": "odd", "mail.internal.invalid": "listed"})
         self.assertEqual(status["blocklists"], {"zen.spamhaus.org": "unknown"})
@@ -2485,6 +2493,49 @@ class AlertsDueTest(AlertTestCase):
         self.assertEqual(len(self.run_alerts(timedelta(hours=3))), 1)
         self.state["exempt_hits"] = hits
         self.assertEqual(len(self.run_alerts(timedelta(hours=24))), 1)
+
+    def test_failed_pause_alerts_despite_an_earlier_error_mail(self):
+        self.assertEqual(len(self.run_alerts(error="OSError: unrelated")), 1)
+        # A pause that is refused and rolled back leaves no record and no incident.
+        self.fake.ignore_updates = True
+        with self.assertRaises(guard.GuardError):
+            self.pause()
+        self.assertEqual((self.state["paused"], self.state["incidents"]), ({}, []))
+        self.state["failed_pauses"] = {self.ADDRESS: "policy_blocks"}
+        [message] = self.run_alerts(
+            timedelta(minutes=5), error="StalwartError: kept other permissions")
+        self.assertEqual(
+            list(self.state["alerts"]),
+            ["error", "failed:%s:policy_blocks" % self.ADDRESS])
+        self.assertIn("could NOT pause " + self.ADDRESS, message["Subject"])
+        body = message.get_content()
+        self.assertIn("tried and could NOT pause " + self.ADDRESS, body)
+        self.assertIn("may still be sending", body)
+        self.assertIn("policy_blocks", body)
+        self.assertIn("murzak-mail-guard pause %s --reason" % self.ADDRESS, body)
+
+    def test_failed_pause_alerts_at_most_daily_per_sender_and_trigger(self):
+        failed = {self.ADDRESS: "volume"}
+        self.state["failed_pauses"] = failed
+        self.assertEqual(len(self.run_alerts()), 1)
+        self.assertEqual(self.run_alerts(timedelta(minutes=5)), [])
+        self.state["failed_pauses"] = {}  # not tried in this run
+        self.assertEqual(self.run_alerts(timedelta(hours=1)), [])
+        self.state["failed_pauses"] = failed
+        self.assertEqual(self.run_alerts(timedelta(hours=2)), [])
+        self.state["failed_pauses"] = {self.ADDRESS: "bounce_surge"}
+        self.assertEqual(len(self.run_alerts(timedelta(hours=3))), 1)
+        self.state["failed_pauses"] = dict(failed, **{"other@client.invalid": "volume"})
+        [message] = self.run_alerts(timedelta(hours=4))
+        self.assertIn("other@client.invalid", message["Subject"])
+        self.assertEqual(len(self.run_alerts(timedelta(hours=24))), 1)
+
+    def test_failed_pause_and_exempt_hit_do_not_share_a_sent_time(self):
+        self.state["exempt_hits"] = {self.ADDRESS: "volume"}
+        self.run_alerts()
+        self.state["failed_pauses"] = {self.ADDRESS: "volume"}
+        [message] = self.run_alerts(timedelta(minutes=5))
+        self.assertIn("could NOT pause", message["Subject"])
 
     def test_nothing_to_report_sends_nothing(self):
         self.assertEqual(self.run_alerts(blocklists=lists(zen="unknown")), [])
