@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 """murzak-mail-guard: pause mailboxes that abuse the shared sending IP.
 
-Reads Stalwart's log and keeps rolling per-sender delivery counters. Stdlib only.
+Reads Stalwart's log and keeps rolling per-sender delivery counters. A paused
+mailbox cannot send but still receives; only a person unpauses it. Stdlib only.
 """
 import base64
+import contextlib
 import copy
 import json
+import os
 import re
+import smtplib
+import ssl
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from pathlib import Path
 
 # ---- Errors ----
@@ -23,6 +32,10 @@ class GuardError(Exception):
 
 class ConfigError(GuardError):
     pass
+
+
+class ProtectedAccount(GuardError):
+    """A platform sender or admin account: alerted about, never paused."""
 
 
 # ---- Config ----
@@ -585,6 +598,19 @@ def _items(value):
     return []
 
 
+def _addresses(account, domains):
+    """An account's address and aliases, lowercase. domains = {domain id: name}."""
+    addresses = {str(account.get("emailAddress", "")).lower()}
+    for alias in _items(account.get("aliases")):
+        if isinstance(alias, str):
+            addresses.add(alias.lower())
+        elif isinstance(alias, dict) and isinstance(alias.get("name"), str):
+            name = alias["name"].lower()
+            domain = domains.get(alias.get("domainId", account.get("domainId")))
+            addresses.add(name if "@" in name else "%s@%s" % (name, domain))
+    return addresses
+
+
 class StalwartApi:
     """The few admin calls the guard needs. Errors never hold the API key."""
 
@@ -653,23 +679,22 @@ class StalwartApi:
             raise StalwartError("Stalwart %s: no list in the response" % name)
         return [item for item in found if isinstance(item, dict)]
 
+    def _domain_names(self):
+        return {d.get("id"): str(d.get("name", "")).lower()
+                for d in self._list("x:Domain/get", {"ids": None})}
+
     def find_account(self, address):
         """The account whose address or an alias is `address` (any case), or None."""
         want = address.strip().lower()
-        domains = {d.get("id"): str(d.get("name", "")).lower()
-                   for d in self._list("x:Domain/get", {"ids": None})}
+        domains = self._domain_names()
         for item in self._list("x:Account/get", {"ids": None}):
-            addresses = {str(item.get("emailAddress", "")).lower()}
-            for alias in _items(item.get("aliases")):
-                if isinstance(alias, str):
-                    addresses.add(alias.lower())
-                elif isinstance(alias, dict) and isinstance(alias.get("name"), str):
-                    name = alias["name"].lower()
-                    domain = domains.get(alias.get("domainId", item.get("domainId")))
-                    addresses.add(name if "@" in name else "%s@%s" % (name, domain))
-            if want in addresses:
+            if want in _addresses(item, domains):
                 return item
         return None
+
+    def account_addresses(self, account):
+        """Every address of an account find_account returned."""
+        return _addresses(account, self._domain_names())
 
     def set_permissions(self, account_id, value):
         """Set an account's permissions and read them back. Raises on a mismatch."""
@@ -683,6 +708,218 @@ class StalwartApi:
         now = next((i.get("permissions") for i in found if i.get("id") == account_id), None)
         if not _same_permissions(value, now):
             raise StalwartError("Stalwart kept different permissions than were set")
+
+
+# ---- State ----
+
+
+def _new_state():
+    return {
+        "cursor": None,  # timestamp of the newest log line read
+        "counters": {},
+        "paused": {},  # address -> {"previous", "reason", "at", "account_id"}
+        "incidents": [],
+        "runs": 0,
+        "alerts": {},
+        "exempt_hits": {},
+        "blocklists": {},
+    }
+
+
+def load_state(path):
+    """The saved state with any missing key filled in; the defaults if there is no file.
+
+    A file that cannot be read raises GuardError. Starting afresh would lose the
+    saved permissions of paused mailboxes.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+    except FileNotFoundError:
+        return _new_state()
+    except OSError as error:
+        problem = error.strerror or type(error).__name__
+    except ValueError:  # not JSON, or not UTF-8
+        problem = "not valid JSON"
+    else:
+        if isinstance(saved, dict):
+            return dict(_new_state(), **saved)
+        problem = "not a JSON object"
+    # Raised outside the handlers, so no traceback can show the file's content.
+    raise GuardError("cannot load %s: %s" % (path, problem))
+
+
+def save_atomic(path, obj, mode=0o600):
+    """Write obj as JSON so a reader sees the old file or the new one, never a part."""
+    path = Path(path)
+    data = (json.dumps(obj) + "\n").encode("utf-8")
+    descriptor, temp = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            os.chmod(temp, mode)  # explicit, whatever the umask
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+# ---- Mail ----
+
+SMTP_TIMEOUT = 30
+
+
+def send_mail(cfg, to, subject, body, smtp_factory=smtplib.SMTP_SSL):
+    """Send a plain-text mail from cfg.alerts_from over verified TLS.
+
+    Raises GuardError. Its message names the kind of failure only: a server's
+    reply, or an encoding error, could hold the password.
+    """
+    problem = None
+    try:
+        message = EmailMessage()
+        message["From"] = cfg.alerts_from
+        message["To"] = ", ".join(to)
+        message["Subject"] = subject
+        message["Date"] = formatdate()
+        message["Message-ID"] = make_msgid(domain=cfg.domain)
+        message["Auto-Submitted"] = "auto-generated"
+        message.set_content(body)
+        with smtp_factory(cfg.smtp_host, cfg.smtp_port, timeout=SMTP_TIMEOUT,
+                          context=ssl.create_default_context()) as smtp:
+            smtp.login(cfg.smtp_user, cfg.smtp_password)
+            smtp.send_message(message)
+    except (OSError, ValueError) as error:  # SMTP and TLS errors are OSErrors
+        problem = type(error).__name__
+        code = getattr(error, "smtp_code", None)
+        if isinstance(code, int):
+            problem += " (SMTP %d)" % code
+    if problem:
+        raise GuardError("could not send mail: " + problem)
+
+
+# ---- Pause and unpause ----
+
+PAUSE_NOTICE_SUBJECT = "Sending from your mailbox has been paused"
+# No thresholds or counts: they would tell an abuser how to stay under them.
+PAUSE_NOTICE_BODY = """\
+Hello,
+
+Sending from your mailbox has been paused because of unusual activity.
+
+Receiving still works: new mail will keep arriving in your mailbox.
+
+Please contact support@murzaktech.tech so we can check the mailbox with you and
+switch sending back on.
+"""
+
+
+def _sending_disabled(permissions):
+    """True when an account's permissions already stop it sending."""
+    disabled = permissions.get("disabledPermissions")
+    if isinstance(disabled, dict) and disabled.get(_SEND) is True:
+        return True
+    return _same_permissions(PAUSED_PERMISSIONS, permissions)
+
+
+def _send_pause_notice(cfg, address, mailer):
+    """Tell the mailbox. A failure is only logged: the pause stands."""
+    try:
+        mailer(cfg, [address], PAUSE_NOTICE_SUBJECT, PAUSE_NOTICE_BODY)
+    except Exception as error:
+        # Only a GuardError's message is known to hold no secret.
+        why = str(error) if isinstance(error, GuardError) else type(error).__name__
+        print("pause notice to %s was not sent: %s" % (address, why), file=sys.stderr)
+
+
+def pause(api, cfg, state, address, reason, now, mailer=send_mail, persist=None):
+    """Stop one mailbox sending. True when this call paused it.
+
+    False, with nothing recorded, when it is already paused or cannot send anyway.
+    Raises ProtectedAccount for a platform sender or admin account, and GuardError
+    when there is no such mailbox or the pause fails.
+
+    persist() saves the state. It is called before the permissions change, so a
+    crash cannot lose the previous ones, and again once the incident is recorded.
+    """
+    address = address.strip().lower()
+    if is_exempt(address, cfg):
+        raise ProtectedAccount("%s is a platform sender and is never paused" % address)
+    if address in state["paused"]:
+        return False
+    account = api.find_account(address)
+    if account is None:
+        raise GuardError("no mailbox found for %s" % address)
+    if (account.get("roles") or {}).get("@type") == "Admin":
+        raise ProtectedAccount("%s is an admin account and is never paused" % address)
+    if any(is_exempt(other, cfg) for other in api.account_addresses(account)):
+        raise ProtectedAccount(
+            "%s belongs to a platform sender and is never paused" % address)
+    account_id = account.get("id")
+    # One record per account: a second would save the paused value as "previous".
+    if any(record.get("account_id") == account_id for record in state["paused"].values()):
+        return False
+    previous = account.get("permissions")
+    if not (account_id and isinstance(previous, dict) and "@type" in previous):
+        raise GuardError("cannot read the permissions of %s" % address)
+    if _sending_disabled(previous):
+        return False
+
+    save = persist or (lambda: None)
+    state["paused"][address] = {
+        "previous": copy.deepcopy(previous),
+        "reason": reason,
+        "at": now.isoformat(),
+        "account_id": account_id,
+    }
+    try:
+        save()
+    except Exception:
+        del state["paused"][address]  # nothing was changed
+        raise
+    try:
+        api.set_permissions(account_id, paused_permissions(previous))
+    except Exception:
+        del state["paused"][address]
+        save()
+        raise
+    state["incidents"].append({
+        "id": uuid.uuid4().hex,
+        "type": "pause",
+        "address": address,
+        "reason": reason,
+        "opened": now.isoformat(),
+        "alerted": None,
+        "closed": None,
+    })
+    try:
+        save()
+    finally:  # the mailbox is paused now, so it is told even if saving fails
+        _send_pause_notice(cfg, address, mailer)
+    return True
+
+
+def unpause(api, state, address, actor, now):
+    """Restore the permissions saved by pause and close the incident.
+
+    Raises GuardError if the address is not paused. When restoring fails, the
+    record and the incident stay as they were.
+    """
+    address = address.strip().lower()
+    record = state["paused"].get(address)
+    if record is None:
+        raise GuardError("%s is not paused" % address)
+    api.set_permissions(record["account_id"], record["previous"])
+    del state["paused"][address]
+    for incident in state["incidents"]:
+        if (incident["type"] == "pause" and incident["address"] == address
+                and incident["closed"] is None):
+            incident["closed"] = now.isoformat()
+            incident["closed_by"] = actor
 
 
 # ---- CLI ----

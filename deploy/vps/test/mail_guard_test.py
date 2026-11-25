@@ -9,15 +9,22 @@ v0.16.27 log, with every email address replaced by a *.invalid one.
 import base64
 import contextlib
 import copy
+import functools
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import json
+import os
 import pathlib
+import smtplib
+import ssl
+import stat
 import sys
 import tempfile
 import traceback
 import unittest
+import unittest.mock
 import urllib.error
 from datetime import datetime, timedelta, timezone
 
@@ -1205,6 +1212,513 @@ class PausedPermissionsTest(unittest.TestCase):
         self.assertEqual(value["enabledPermissions"], {"jmapEmailGet": True})
         self.assertEqual(value["disabledPermissions"], {"interactAi": True, "emailSend": True})
         self.assertIn("emailSend", current["enabledPermissions"])  # input untouched
+
+
+# ---- State, mail, pause and unpause ----
+
+SMTP_PASSWORD = "fake-smtp-password-9f2a"
+CUSTOM = {"@type": "Custom", "enabledPermissions": {"jmapEmailGet": True},
+          "disabledPermissions": {"interactAi": True}}
+LATER = NOW + timedelta(hours=2)
+
+
+def empty_state():
+    return {"cursor": None, "counters": {}, "paused": {}, "incidents": [], "runs": 0,
+            "alerts": {}, "exempt_hits": {}, "blocklists": {}}
+
+
+def shown(error):
+    """Everything an error would put on a terminal or in the journal."""
+    return str(error) + repr(error) + "".join(
+        traceback.format_exception(type(error), error, error.__traceback__))
+
+
+class FakeSMTP:
+    """An smtp_factory that records connections, logins and messages."""
+
+    def __init__(self):
+        self.connections = []
+        self.logins = []
+        self.sent = []
+        self.connect_error = None
+        self.login_error = None
+        self.send_error = None
+
+    def __call__(self, host, port, **kwargs):
+        self.connections.append((host, port, kwargs))
+        if self.connect_error:
+            raise self.connect_error
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def login(self, user, password):
+        self.logins.append((user, password))
+        if self.login_error:
+            raise self.login_error
+
+    def send_message(self, message):
+        if self.send_error:
+            raise self.send_error
+        self.sent.append(message)
+        return {}
+
+
+class StateTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = pathlib.Path(directory.name)
+        self.path = self.directory / "state.json"
+
+    def names(self):
+        return sorted(entry.name for entry in self.directory.iterdir())
+
+    def test_missing_state_file_gives_the_defaults(self):
+        self.assertEqual(guard.load_state(self.path), empty_state())
+        first = guard.load_state(self.path)
+        first["paused"]["a@client.invalid"] = {}
+        first["incidents"].append({})
+        self.assertEqual(guard.load_state(self.path), empty_state())  # nothing shared
+        self.assertEqual(self.names(), [])  # loading writes nothing
+
+    def test_missing_keys_in_an_existing_file_are_filled_in(self):
+        self.path.write_text('{"cursor": "2026-11-25T12:00:00+00:00", "runs": 7}',
+                             encoding="utf-8")
+        expected = dict(empty_state(), cursor="2026-11-25T12:00:00+00:00", runs=7)
+        self.assertEqual(guard.load_state(self.path), expected)
+
+    def test_state_round_trip(self):
+        lines = (queued(1, "a@client.invalid", ["x@freemail.invalid"]),
+                 outcome("delivery.delivered", 1, "a@client.invalid", "x@freemail.invalid"))
+        state = empty_state()
+        state.update(cursor=NOW.isoformat(), runs=3, counters=counted(*lines),
+                     exempt_hits={"admin@murzaktech.tech": "volume"},
+                     blocklists={"zen.spamhaus.org": "clear"})
+        state["paused"]["b@client.invalid"] = {
+            "previous": CUSTOM, "reason": "café", "at": NOW.isoformat(),
+            "account_id": "a1"}
+        guard.save_atomic(self.path, state)
+        loaded = guard.load_state(self.path)
+        self.assertEqual(loaded, state)
+        guard.add_events(loaded["counters"], parse_all(lines))  # a re-read changes nothing
+        self.assertEqual(loaded["counters"], state["counters"])
+        self.assertEqual(self.names(), ["state.json"])
+
+    def test_damaged_state_file_raises_and_is_left_alone(self):
+        # Starting afresh would throw away the saved permissions of paused mailboxes.
+        for content in (b"", b'{"paused": {"private@client.invalid": ', b"[]", b"null",
+                        b'"private@client.invalid"', b"\xff\xfe"):
+            self.path.write_bytes(content)
+            with self.assertRaises(guard.GuardError) as caught:
+                guard.load_state(self.path)
+            self.assertIn("state.json", str(caught.exception))
+            self.assertNotIn("private", str(caught.exception))
+            self.assertEqual(self.path.read_bytes(), content)
+
+    def test_unreadable_state_is_not_treated_as_missing(self):
+        self.path.mkdir()
+        with self.assertRaises(guard.GuardError):
+            guard.load_state(self.path)
+
+    def test_save_atomic_never_leaves_partial_file(self):
+        guard.save_atomic(self.path, {"runs": 1})
+        before = self.path.read_bytes()
+        with unittest.mock.patch.object(guard.os, "replace", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                guard.save_atomic(self.path, {"runs": 2})
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.names(), ["state.json"])  # no temp file left behind
+
+    def test_save_atomic_keeps_the_old_file_when_the_object_cannot_be_written(self):
+        guard.save_atomic(self.path, {"runs": 1})
+        before = self.path.read_bytes()
+        with self.assertRaises(TypeError):
+            guard.save_atomic(self.path, {"runs": object()})
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.names(), ["state.json"])
+
+    def test_save_atomic_replaces_from_a_synced_temp_file_in_the_same_directory(self):
+        steps = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(descriptor):
+            steps.append("fsync")
+            real_fsync(descriptor)
+
+        def replace(source, target):
+            source = pathlib.Path(source)
+            steps.append(("replace", source.parent, source.name != self.path.name,
+                          pathlib.Path(target), json.loads(source.read_bytes())))
+            real_replace(source, target)
+
+        with unittest.mock.patch.object(guard.os, "fsync", fsync), \
+                unittest.mock.patch.object(guard.os, "replace", replace):
+            guard.save_atomic(self.path, {"runs": 4})
+        self.assertEqual(
+            steps, ["fsync", ("replace", self.directory, True, self.path, {"runs": 4})])
+
+    def test_save_atomic_sets_the_file_mode(self):
+        status = self.directory / "status.json"
+        real_chmod = os.chmod
+        modes = []
+
+        def chmod(path, mode):
+            modes.append(mode)
+            real_chmod(path, mode)
+
+        with unittest.mock.patch.object(guard.os, "chmod", chmod):
+            guard.save_atomic(self.path, {})
+            guard.save_atomic(status, {}, mode=0o644)
+        self.assertEqual(modes, [0o600, 0o644])
+        if os.name == "posix":  # Windows has no POSIX modes
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(status.stat().st_mode), 0o644)
+
+
+class SendMailTest(unittest.TestCase):
+    def send(self, smtp, to=("a@client.invalid",)):
+        guard.send_mail(make_config(smtp_port=2465), list(to), "Subject line",
+                        "Body text\n", smtp_factory=smtp)
+
+    def test_send_mail_logs_in_over_verified_tls(self):
+        smtp = FakeSMTP()
+        self.send(smtp, ["a@client.invalid", "b@client.invalid"])
+        [(host, port, options)] = smtp.connections
+        self.assertEqual((host, port), ("mail.platform.invalid", 2465))
+        context = options["context"]
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertGreater(options["timeout"], 0)
+        self.assertEqual(smtp.logins, [("alerts@platform.invalid", SMTP_PASSWORD)])
+        [message] = smtp.sent
+        self.assertEqual(message["From"], "alerts@murzaktech.tech")
+        self.assertEqual(message["To"], "a@client.invalid, b@client.invalid")
+        self.assertEqual(message["Subject"], "Subject line")
+        self.assertTrue(message["Date"] and message["Message-ID"])
+        self.assertEqual(message.get_content(), "Body text\n")
+        self.assertNotIn(SMTP_PASSWORD, message.as_string())
+
+    def test_send_mail_uses_smtp_over_tls_by_default(self):
+        default = inspect.signature(guard.send_mail).parameters["smtp_factory"].default
+        self.assertIs(default, smtplib.SMTP_SSL)
+
+    def test_send_mail_failure_raises_without_the_password(self):
+        echo = ("535 bad password " + SMTP_PASSWORD).encode()
+        failures = (
+            ("connect_error", ssl.SSLCertVerificationError("certificate verify failed")),
+            ("connect_error", TimeoutError("timed out")),
+            ("login_error", smtplib.SMTPAuthenticationError(535, echo)),
+            ("login_error", UnicodeEncodeError(
+                "ascii", SMTP_PASSWORD + "é", 0, 1, "ordinal not in range")),
+            ("send_error", smtplib.SMTPRecipientsRefused({"a@client.invalid": (550, echo)})),
+        )
+        for attribute, failure in failures:
+            smtp = FakeSMTP()
+            setattr(smtp, attribute, failure)
+            with self.assertRaises(guard.GuardError) as caught:
+                self.send(smtp)
+            error = caught.exception
+            self.assertIn(type(failure).__name__, str(error))
+            self.assertNotIn(SMTP_PASSWORD, shown(error))
+            self.assertIsNone(error.__context__)
+
+
+class PauseTestCase(unittest.TestCase):
+    ADDRESS = "shop@client.invalid"
+
+    def setUp(self):
+        self.fake = FakeStalwart([
+            account("a1", self.ADDRESS, aliases={"0": {"name": "sales", "domainId": "c"}}),
+            account("a2", "other@client.invalid", permissions=copy.deepcopy(CUSTOM)),
+        ])
+        self.cfg = make_config()
+        self.api = guard.StalwartApi(self.cfg, opener=self.fake)
+        self.smtp = FakeSMTP()
+        self.mailer = functools.partial(guard.send_mail, smtp_factory=self.smtp)
+        self.state = empty_state()
+
+    def pause(self, address=ADDRESS, reason="250 external recipients in 60 min",
+              now=NOW, **options):
+        options.setdefault("mailer", self.mailer)
+        return guard.pause(self.api, self.cfg, self.state, address, reason, now, **options)
+
+    def permissions(self, ident="a1"):
+        return self.fake.accounts[ident]["permissions"]
+
+    def assert_untouched(self):
+        self.assertEqual(self.state, empty_state())
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+        self.assertEqual(self.smtp.sent, [])
+
+
+class PauseTest(PauseTestCase):
+    def test_pause_saves_previous_permissions_and_notifies_mailbox(self):
+        self.assertIs(self.pause("Shop@Client.INVALID "), True)
+        self.assertEqual(self.state["paused"], {self.ADDRESS: {
+            "previous": INHERIT, "reason": "250 external recipients in 60 min",
+            "at": NOW.isoformat(), "account_id": "a1"}})
+        self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
+        [incident] = self.state["incidents"]
+        self.assertTrue(incident["id"])
+        self.assertEqual(incident, {
+            "id": incident["id"], "type": "pause", "address": self.ADDRESS,
+            "reason": "250 external recipients in 60 min", "opened": NOW.isoformat(),
+            "alerted": None, "closed": None})
+        [message] = self.smtp.sent
+        self.assertEqual(message["To"], self.ADDRESS)
+        self.assertEqual(message["Subject"], "Sending from your mailbox has been paused")
+
+    def test_pause_keeps_the_accounts_other_custom_permissions(self):
+        self.assertTrue(self.pause("other@client.invalid"))
+        self.assertEqual(self.permissions("a2"), guard.paused_permissions(CUSTOM))
+        self.assertEqual(
+            self.state["paused"]["other@client.invalid"]["previous"], CUSTOM)
+
+    def test_pause_notice_says_what_happened_without_thresholds(self):
+        self.assertEqual(guard.PAUSE_NOTICE_SUBJECT,
+                         "Sending from your mailbox has been paused")
+        self.pause(reason="12 of 30 delivery attempts failed permanently in 60 min")
+        body = " ".join(self.smtp.sent[0].get_content().split()).lower()
+        for wanted in ("sending", "paused", "unusual activity", "receiving",
+                       "still works", "support@murzaktech.tech"):
+            self.assertIn(wanted, body)
+        self.assertFalse([char for char in body if char.isdigit()], body)
+        for hidden in ("bounce", "delivery attempts", "threshold", "recipient"):
+            self.assertNotIn(hidden, body)
+
+    def test_each_incident_has_its_own_id(self):
+        self.pause()
+        self.pause("other@client.invalid")
+        first, second = self.state["incidents"]
+        self.assertNotEqual(first["id"], second["id"])
+
+    def test_already_paused_sender_is_not_paused_again(self):
+        self.assertTrue(self.pause())
+        before, requests = copy.deepcopy(self.state), len(self.fake.requests)
+        self.assertIs(self.pause("SHOP@client.invalid", reason="again", now=LATER), False)
+        self.assertEqual(self.state, before)
+        self.assertEqual(len(self.fake.requests), requests)  # known from the record alone
+        self.assertEqual(len(self.fake.calls("x:Account/set")), 1)
+        self.assertEqual(len(self.smtp.sent), 1)
+
+    def test_second_alias_of_a_paused_account_is_not_paused_again(self):
+        self.assertTrue(self.pause())
+        # Even if sending was switched back on by hand: the first record stands.
+        self.fake.accounts["a1"]["permissions"] = dict(INHERIT)
+        before = copy.deepcopy(self.state)
+        self.assertIs(self.pause("sales@client.invalid"), False)
+        self.assertEqual(self.state, before)
+        self.assertEqual(len(self.smtp.sent), 1)
+
+    def test_sending_already_disabled_without_a_record_records_nothing(self):
+        for current in (
+            guard.paused_permissions(INHERIT),
+            guard.paused_permissions(CUSTOM),
+            {"@type": "Merge", "disabledPermissions": {"emailSend": True}},
+        ):
+            self.fake.accounts["a1"]["permissions"] = current
+            self.assertIs(self.pause(persist=self.fail), False)
+            self.assert_untouched()
+
+    def test_a_paused_value_without_a_disabled_map_is_recognised(self):
+        # The live probe may find that the lever is a list of enabled permissions.
+        value = {"@type": "Replace", "enabledPermissions": {"authenticate": True}}
+        with unittest.mock.patch.object(guard, "PAUSED_PERMISSIONS", value):
+            self.fake.accounts["a1"]["permissions"] = copy.deepcopy(value)
+            self.assertIs(self.pause(), False)
+            self.assert_untouched()
+
+    def test_permissions_that_leave_sending_on_are_paused(self):
+        current = {"@type": "Custom", "disabledPermissions": {"emailSend": False}}
+        self.fake.accounts["a1"]["permissions"] = current
+        self.assertTrue(self.pause())
+        self.assertEqual(self.state["paused"][self.ADDRESS]["previous"], current)
+
+    def test_state_is_persisted_before_permissions_change(self):
+        saved = []
+
+        def persist():
+            saved.append((copy.deepcopy(self.state), copy.deepcopy(self.permissions())))
+
+        self.assertTrue(self.pause(persist=persist))
+        state, server = saved[0]
+        self.assertEqual(state["paused"][self.ADDRESS]["previous"], INHERIT)
+        self.assertEqual(server, INHERIT)  # not changed yet
+        state, server = saved[-1]  # and the incident is saved once the pause holds
+        self.assertEqual(state, self.state)
+        self.assertEqual(len(state["incidents"]), 1)
+        self.assertEqual(server, guard.paused_permissions(INHERIT))
+
+    def test_nothing_changes_when_the_state_cannot_be_saved(self):
+        def persist():
+            raise OSError("disk full")
+
+        with self.assertRaises(OSError):
+            self.pause(persist=persist)
+        self.assert_untouched()
+
+    def test_the_mailbox_is_still_told_when_the_incident_cannot_be_saved(self):
+        calls = []
+
+        def persist():
+            calls.append(None)
+            if len(calls) > 1:
+                raise OSError("disk full")
+
+        with self.assertRaises(OSError):
+            self.pause(persist=persist)
+        self.assertIn(self.ADDRESS, self.state["paused"])  # the pause holds
+        self.assertEqual(len(self.state["incidents"]), 1)
+        self.assertEqual(len(self.smtp.sent), 1)
+
+    def test_failed_permission_change_removes_the_record_and_reraises(self):
+        self.fake.ignore_updates = True
+        saved = []
+        with self.assertRaises(guard.StalwartError):
+            self.pause(persist=lambda: saved.append(copy.deepcopy(self.state)))
+        self.assertEqual(self.state, empty_state())
+        self.assertEqual(len(saved), 2)
+        self.assertIn(self.ADDRESS, saved[0]["paused"])
+        self.assertEqual(saved[1], empty_state())
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_failed_permission_change_without_persist(self):
+        self.fake.ignore_updates = True
+        with self.assertRaises(guard.StalwartError):
+            self.pause()
+        self.assertEqual(self.state, empty_state())
+
+    def test_notice_failure_does_not_fail_or_undo_the_pause(self):
+        def broken(*args):
+            raise RuntimeError("mailer broke with " + SMTP_PASSWORD)
+
+        self.smtp.login_error = smtplib.SMTPAuthenticationError(
+            535, SMTP_PASSWORD.encode())
+        for address, mailer in ((self.ADDRESS, self.mailer),
+                                ("other@client.invalid", broken)):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertTrue(self.pause(address, mailer=mailer))
+            self.assertIn(address, self.state["paused"])
+            self.assertIn("notice", err.getvalue())
+            self.assertIn(address, err.getvalue())
+            self.assertNotIn(SMTP_PASSWORD, out.getvalue() + err.getvalue())
+        self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
+        self.assertEqual(len(self.state["incidents"]), 2)
+
+    def test_state_holds_no_secrets(self):
+        self.pause()
+        text = json.dumps(self.state)
+        for secret in (API_KEY, SMTP_PASSWORD):
+            self.assertNotIn(secret, text)
+
+    def assert_protected(self, address):
+        with self.assertRaises(guard.ProtectedAccount) as caught:
+            self.pause(address, persist=self.fail)
+        self.assertIsInstance(caught.exception, guard.GuardError)
+        self.assert_untouched()
+
+    def test_exempt_address_is_protected(self):
+        self.cfg = make_config(exempt=frozenset({"news@client.invalid"}))
+        for address in sorted(PLATFORM_SENDERS) + ["News@Client.invalid"]:
+            self.assert_protected(address)
+
+    def test_account_whose_primary_address_is_exempt_is_protected(self):
+        self.fake.domains["p"] = "murzaktech.tech"
+        self.fake.accounts["a3"] = account(
+            "a3", "Admin@MurzakTech.tech", domainId="p",
+            aliases={"0": {"name": "boss", "domainId": "c"}})
+        self.assert_protected("boss@client.invalid")
+
+    def test_account_with_an_exempt_alias_is_protected(self):
+        self.fake.domains["p"] = "murzaktech.tech"
+        for aliases in ({"0": {"name": "postmaster", "domainId": "p"}},
+                        ["Alerts@murzaktech.tech"]):
+            self.fake.accounts["a1"]["aliases"] = aliases
+            self.assert_protected(self.ADDRESS)
+
+    def test_admin_account_is_protected(self):
+        self.fake.accounts["a1"]["roles"] = {"@type": "Admin"}
+        self.assert_protected(self.ADDRESS)
+        self.assert_protected("sales@client.invalid")
+
+    def test_unknown_mailbox_raises(self):
+        with self.assertRaises(guard.GuardError) as caught:
+            self.pause("nobody@client.invalid")
+        self.assertNotIsInstance(caught.exception, guard.ProtectedAccount)
+        self.assert_untouched()
+
+    def test_unreadable_permissions_are_never_saved_as_previous(self):
+        for current in (None, {}, "Inherit"):
+            self.fake.accounts["a1"]["permissions"] = current
+            with self.assertRaises(guard.GuardError):
+                self.pause()
+            self.assert_untouched()
+
+
+class UnpauseTest(PauseTestCase):
+    def unpause(self, address=PauseTestCase.ADDRESS, actor="owner"):
+        return guard.unpause(self.api, self.state, address, actor, LATER)
+
+    def test_unpause_restores_saved_permissions_exactly(self):
+        for address, ident, previous in (
+            (self.ADDRESS, "a1", INHERIT),
+            ("other@client.invalid", "a2", CUSTOM),
+        ):
+            self.pause(address)
+            self.assertNotEqual(self.permissions(ident), previous)
+            self.assertIsNone(self.unpause(address.upper() + " "))
+            self.assertEqual(self.permissions(ident), previous)
+            self.assertEqual(self.fake.calls("x:Account/set")[-1],
+                             {"update": {ident: {"permissions": previous}}})
+            self.assertNotIn(address, self.state["paused"])
+        for incident in self.state["incidents"]:
+            self.assertEqual(incident["closed"], LATER.isoformat())
+            self.assertEqual(incident["closed_by"], "owner")
+        self.assertEqual(len(self.smtp.sent), 2)  # the two pause notices only
+
+    def test_unpause_works_from_a_reloaded_state(self):
+        self.pause("other@client.invalid")
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "state.json"
+            guard.save_atomic(path, self.state)
+            self.state = guard.load_state(path)
+        self.unpause("other@client.invalid")
+        self.assertEqual(self.permissions("a2"), CUSTOM)
+        self.assertEqual(self.state["paused"], {})
+
+    def test_unpause_unknown_address_raises(self):
+        self.pause()
+        before = copy.deepcopy(self.state)
+        with self.assertRaises(guard.GuardError):
+            self.unpause("other@client.invalid")
+        self.assertEqual(self.state, before)
+        self.assertEqual(len(self.fake.calls("x:Account/set")), 1)
+
+    def test_failed_unpause_keeps_the_record_and_the_open_incident(self):
+        self.pause()
+        before = copy.deepcopy(self.state)
+        self.fake.ignore_updates = True
+        with self.assertRaises(guard.StalwartError):
+            self.unpause()
+        self.assertEqual(self.state, before)
+
+    def test_unpause_closes_only_the_open_incident_of_that_address(self):
+        self.pause()
+        self.unpause(actor="first")
+        self.pause(now=LATER)
+        self.pause("other@client.invalid")
+        self.unpause(actor="second")
+        first, second, other = self.state["incidents"]
+        self.assertEqual(first["closed_by"], "first")
+        self.assertEqual(second["closed_by"], "second")
+        self.assertIsNone(other["closed"])
+        self.assertNotIn("closed_by", other)
 
 
 class MainTest(unittest.TestCase):
