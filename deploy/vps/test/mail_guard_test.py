@@ -21,6 +21,7 @@ import smtplib
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2630,6 +2631,639 @@ class MainTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(guard.main([]), 2)
         self.assertIn("usage: murzak-mail-guard", err.getvalue())
+
+
+# ---- Run, docker log reader and CLI ----
+
+RUN_NOW = datetime(2026, 11, 25, 16, 0, 0, tzinfo=timezone.utc)  # after every fixture line
+BURST = "burst@client.invalid"
+GMAIL_BLOCKED = ("Code: 550, Enhanced code: 5.7.26, Message: This mail has been blocked "
+                 "because the sender is unauthenticated")
+STALWART_PS = "coolify-stalwart-x9k2 stalwartlabs/stalwart:v0.16.27\n"
+PAUSED_VALUE = {"@type": "Custom", "disabledPermissions": {"emailSend": True}}
+
+
+def burst_lines(sender=BURST, first_qid=7000, count=3, end=RUN_NOW - timedelta(minutes=5)):
+    """count Gmail 5.7.26 rejections of authenticated mail, one message each."""
+    lines = []
+    for n in range(count):
+        qid = str(first_qid + n)
+        ts = end - timedelta(minutes=count - n)
+        recipient = "user%d@freemail.invalid" % n
+        lines.append(queued(qid, sender, [recipient], ts))
+        lines.append(outcome("delivery.message-rejected", qid, sender, recipient, ts,
+                             code=550, details=GMAIL_BLOCKED))
+    return lines
+
+
+def blast_lines(sender, count, qid="8000", ts=RUN_NOW - timedelta(minutes=5)):
+    """One message from sender to count external recipients."""
+    return [queued(qid, sender, ["r%d@freemail.invalid" % n for n in range(count)], ts)]
+
+
+def iso(ts):
+    return ts.astimezone(timezone.utc).isoformat()
+
+
+def ehlo_line(ts):
+    return ('%s INFO SMTP EHLO command (smtp.ehlo) listenerId = "smtp", '
+            'domain = "mx.example.invalid"' % stamp(ts))
+
+
+class FakeDocker:
+    """A subprocess.run for `docker ps` and `docker logs`."""
+
+    def __init__(self, ps=STALWART_PS):
+        self.ps = ps
+        self.stdout = ""
+        self.stderr = ""
+        self.returncode = 0
+        self.error = None
+        self.calls = []
+        self.on_call = None
+
+    def __call__(self, args, **kwargs):
+        self.calls.append((list(args), kwargs))
+        if self.on_call:
+            self.on_call(args)
+        if self.error:
+            raise self.error
+        if args[1] == "ps":
+            out, err = self.ps, ""
+        else:
+            out, err = self.stdout, self.stderr
+        return subprocess.CompletedProcess(
+            args, self.returncode, out.encode("utf-8"), err.encode("utf-8"))
+
+    def logs_calls(self):
+        return [args for args, _ in self.calls if args[1] == "logs"]
+
+    def since(self):
+        args = self.logs_calls()[-1]
+        return datetime.fromisoformat(args[args.index("--since") + 1])
+
+
+class RunTestCase(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = pathlib.Path(directory.name)
+        self.state_path = self.directory / "state.json"
+        self.status_path = self.directory / "status.json"
+        self.fake = FakeStalwart([
+            account("b1", BURST),
+            account("adm", "admin@murzaktech.tech"),
+            account("o1", "other@client.invalid"),
+        ])
+        self.cfg = make_config(state_dir=self.directory)
+        self.api = guard.StalwartApi(self.cfg, opener=self.fake)
+        self.docker = FakeDocker()
+        self.dns = FakeDns()
+        self.mail = []
+        self.mail_error = None
+        self.stderr = io.StringIO()
+
+    def mailer(self, cfg, to, subject, body):
+        if self.mail_error:
+            raise self.mail_error
+        self.mail.append((list(to), subject, body))
+
+    def run_guard(self, lines=(), now=RUN_NOW, stderr_lines=()):
+        self.docker.stdout = "".join(line + "\n" for line in lines)
+        self.docker.stderr = "".join(line + "\n" for line in stderr_lines)
+        with contextlib.redirect_stderr(self.stderr):
+            return guard.run(self.cfg, self.state_path, self.status_path, now,
+                             self.api, self.docker, self.dns, self.mailer)
+
+    def saved(self):
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def save(self, state):
+        guard.save_atomic(self.state_path, state)
+
+    def status(self):
+        text = self.status_path.read_text(encoding="utf-8")
+        self.assertNotIn("@", text)
+        return json.loads(text)
+
+    def notices(self):
+        return [m for m in self.mail if m[1] == guard.PAUSE_NOTICE_SUBJECT]
+
+    def admin_mail(self):
+        return [m for m in self.mail if m[0] == self.cfg.admin_emails]
+
+
+class RunTest(RunTestCase):
+    def test_run_pauses_sender_from_fixture_burst(self):
+        self.assertEqual(self.run_guard(LINES + burst_lines()), 0)
+        self.assertEqual(self.fake.accounts["b1"]["permissions"], PAUSED_VALUE)
+        record = self.saved()["paused"][BURST]
+        self.assertTrue(record["confirmed"])
+        self.assertIn("blocked by policy", record["reason"])
+        self.assertEqual(self.notices(), [([BURST], guard.PAUSE_NOTICE_SUBJECT,
+                                           guard.PAUSE_NOTICE_BODY)])
+        [alert] = self.admin_mail()
+        self.assertIn("sending paused for %s" % BURST, alert[1])
+        self.assertEqual(len(self.mail), 2)
+        status = self.status()
+        self.assertEqual((status["state"], status["pausedCount"]), ("warn", 1))
+
+    def test_burst_on_stderr_is_read(self):  # R36
+        self.assertEqual(self.run_guard([], stderr_lines=burst_lines()), 0)
+        self.assertIn(BURST, self.saved()["paused"])
+
+    def test_second_run_does_not_pause_or_alert_again(self):
+        self.run_guard(burst_lines())
+        sent = len(self.mail)
+        self.assertEqual(self.run_guard(burst_lines()), 0)
+        self.assertEqual(len(self.mail), sent)
+        self.assertEqual(len(self.fake.calls("x:Account/set")), 1)
+
+    def test_exempt_admin_burst_alerts_without_pause(self):
+        self.assertEqual(self.run_guard(burst_lines("admin@murzaktech.tech")), 0)
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+        self.assertEqual(self.saved()["paused"], {})
+        self.assertEqual(self.saved()["exempt_hits"],
+                         {"admin@murzaktech.tech": "policy_blocks"})
+        [alert] = self.mail
+        self.assertEqual(alert[0], self.cfg.admin_emails)
+        self.assertIn("was not paused", alert[1])
+
+    def test_exempt_hits_are_replaced_each_run(self):
+        self.run_guard(burst_lines("admin@murzaktech.tech"))
+        self.run_guard([], now=RUN_NOW + timedelta(hours=2))
+        self.assertEqual(self.saved()["exempt_hits"], {})
+
+    def test_alerts_from_is_never_paused(self):  # R56
+        self.cfg = make_config(state_dir=self.directory, alerts_from="Guard@Platform.invalid")
+        self.fake.accounts["g1"] = account("g1", "guard@platform.invalid")
+        self.assertTrue(guard.is_exempt("guard@platform.invalid", self.cfg))
+        self.assertEqual(self.run_guard(burst_lines("guard@platform.invalid")), 0)
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+        self.assertEqual(self.saved()["exempt_hits"],
+                         {"guard@platform.invalid": "policy_blocks"})
+
+    def test_sender_with_no_mailbox_is_alerted_not_failed(self):  # R25
+        self.assertEqual(self.run_guard(burst_lines("ghost@client.invalid")), 0)
+        state = self.saved()
+        self.assertEqual(state["exempt_hits"], {"ghost@client.invalid": "policy_blocks"})
+        self.assertEqual(state["failed_pauses"], {})
+        self.assertEqual(self.status()["state"], "ok")
+
+    def test_admin_role_account_is_alerted_not_paused(self):  # R25, R19
+        self.fake.accounts["b1"]["roles"] = {"@type": "Admin"}
+        self.assertEqual(self.run_guard(burst_lines()), 0)
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+        self.assertEqual(self.saved()["exempt_hits"], {BURST: "policy_blocks"})
+
+    def test_find_account_only_for_senders_that_could_cross_a_trigger(self):  # R29
+        lines = blast_lines(BURST, 5) + blast_lines("other@client.invalid", 59, qid="8001")
+        self.assertEqual(self.run_guard(lines), 0)
+        self.assertEqual(self.fake.calls("x:Account/get"), [])
+
+    def test_young_mailbox_volume_pauses_using_created_at(self):  # R40
+        self.fake.accounts["b1"]["createdAt"] = (
+            (RUN_NOW - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertEqual(self.run_guard(blast_lines(BURST, 60)), 0)
+        self.assertIn("new mailbox", self.saved()["paused"][BURST]["reason"])
+
+    def test_old_mailbox_under_volume_is_not_paused(self):
+        self.assertEqual(self.run_guard(blast_lines(BURST, 60)), 0)
+        self.assertEqual(self.saved()["paused"], {})
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+
+    def test_volume_trigger_pauses(self):
+        self.assertEqual(self.run_guard(blast_lines(BURST, 200)), 0)
+        self.assertIn(BURST, self.saved()["paused"])
+
+
+class CursorTest(RunTestCase):
+    def test_cursor_advances_to_newest_line(self):  # R27: any line, not only events
+        newest = RUN_NOW - timedelta(seconds=30)
+        self.assertEqual(self.run_guard(burst_lines() + [ehlo_line(newest)]), 0)
+        self.assertEqual(self.saved()["cursor"], iso(newest))
+        self.run_guard([])
+        self.assertEqual(self.docker.since(), newest)
+        self.assertEqual(self.saved()["cursor"], iso(newest))  # unchanged without lines
+
+    def test_first_run_reads_last_60_minutes(self):
+        self.run_guard([])
+        self.assertEqual(self.docker.since(), RUN_NOW - timedelta(minutes=60))
+        self.assertIsNone(self.saved()["cursor"])
+
+    def test_cursor_older_than_log_reads_all_available(self):
+        state = guard.load_state(self.state_path)
+        state["cursor"] = iso(datetime(2026, 10, 1, tzinfo=timezone.utc))
+        state["runs"] = 1
+        self.save(state)
+        lines = LINES + burst_lines()
+        self.assertEqual(self.run_guard(lines), 0)
+        self.assertEqual(self.docker.since(), datetime(2026, 10, 1, tzinfo=timezone.utc))
+        self.assertIn(BURST, self.saved()["paused"])
+        newest = max(datetime.fromisoformat(line[:20]) for line in lines)
+        self.assertEqual(self.saved()["cursor"], iso(newest))
+
+    def test_cursor_in_the_future_is_not_trusted(self):
+        state = guard.load_state(self.state_path)
+        state["cursor"] = iso(RUN_NOW + timedelta(days=1))
+        self.save(state)
+        self.run_guard([])
+        self.assertEqual(self.docker.since(), RUN_NOW - timedelta(minutes=60))
+
+    def test_cursor_never_passes_now(self):
+        self.run_guard([ehlo_line(RUN_NOW + timedelta(hours=1))])
+        self.assertEqual(self.saved()["cursor"], iso(RUN_NOW))
+
+
+class LogReaderTest(unittest.TestCase):
+    def test_container_found_by_image_not_name(self):  # R28
+        docker = FakeDocker(
+            "stalwart-mail someone/stalwart:1\n"
+            "coolify-x9k2 stalwartlabs/stalwart:v0.16.27\n"
+            "lookalike stalwartlabs/stalwart-fake:1\n")
+        self.assertEqual(guard.find_stalwart_container(docker), "coolify-x9k2")
+        [(args, kwargs)] = docker.calls
+        self.assertEqual(args, ["docker", "ps", "--format", "{{.Names}} {{.Image}}"])
+        self.assertNotIn("--filter", args)
+        self.assertTrue(kwargs.get("timeout"))
+        for image in ("stalwartlabs/stalwart", "stalwartlabs/stalwart@sha256:" + "a" * 64,
+                      "docker.io/stalwartlabs/stalwart:latest",
+                      "stalwartlabs/stalwart:v0.16@sha256:" + "b" * 64):
+            self.assertEqual(guard.find_stalwart_container(FakeDocker("c1 %s\n" % image)),
+                             "c1", image)
+
+    def test_no_or_two_stalwart_containers_raise(self):
+        for ps in ("", "web nginx:1\n",
+                   "a stalwartlabs/stalwart:1\nb stalwartlabs/stalwart:2\n"):
+            with self.assertRaises(guard.GuardError, msg=ps):
+                guard.find_stalwart_container(FakeDocker(ps))
+
+    def test_read_log_merges_stderr(self):  # R36: Stalwart logs to stderr
+        docker = FakeDocker()
+        docker.stdout = "out line"
+        docker.stderr = "err one\nerr two\n"
+        since = datetime(2026, 11, 25, 11, 0, 5, 123456, tzinfo=timezone.utc)
+        self.assertEqual(guard.read_log("c1", since, docker),
+                         ["out line", "err one", "err two"])
+        [(args, kwargs)] = docker.calls
+        self.assertEqual(args[:2], ["docker", "logs"])
+        self.assertEqual(args[-1], "c1")
+        self.assertEqual(datetime.fromisoformat(args[args.index("--since") + 1]),
+                         since.replace(microsecond=0))
+        self.assertTrue(kwargs.get("timeout"))
+        self.assertEqual(kwargs.get("stderr"), subprocess.PIPE)
+
+    def test_read_log_splits_on_newline_only(self):  # R38
+        docker = FakeDocker()
+        docker.stderr = "one two\x0cthree\x1c\x85four\r\nfive\n\n"
+        self.assertEqual(guard.read_log("c1", NOW, docker),
+                         ["one two\x0cthree\x1c\x85four", "five"])
+
+    def test_docker_failures_raise_guard_error(self):
+        for error in (subprocess.TimeoutExpired(["docker"], 5), FileNotFoundError(2, "nope")):
+            docker = FakeDocker()
+            docker.error = error
+            with self.assertRaises(guard.GuardError):
+                guard.read_log("c1", NOW, docker)
+        docker = FakeDocker()
+        docker.returncode = 1
+        with self.assertRaises(guard.GuardError):
+            guard.find_stalwart_container(docker)
+
+
+class RunFailureTest(RunTestCase):
+    def old_cursor(self, runs=1):
+        state = guard.load_state(self.state_path)
+        state["cursor"] = iso(RUN_NOW - timedelta(minutes=20))
+        state["runs"] = runs
+        self.save(state)
+        return state["cursor"]
+
+    def test_api_failure_keeps_cursor_and_fails_status(self):
+        cursor = self.old_cursor()
+        self.fake.fail_with = (500, "boom")
+        self.assertEqual(self.run_guard(burst_lines()), 1)
+        state = self.saved()
+        self.assertEqual(state["cursor"], cursor)
+        self.assertIn(BURST, state["counters"])  # counted, so a re-read changes nothing
+        self.assertEqual(state["failed_pauses"], {BURST: "policy_blocks"})  # R57
+        status = self.status()
+        self.assertEqual(status["state"], "fail")
+        self.assertEqual(status["reason"], "guard run failed: StalwartError")  # R53
+        subjects = [m[1] for m in self.admin_mail()]
+        self.assertIn("Mail guard: a run failed", subjects)
+        self.assertIn("Mail guard: could NOT pause %s" % BURST, subjects)
+        [error_mail] = [m for m in self.admin_mail() if m[1] == "Mail guard: a run failed"]
+        self.assertIn("StalwartError: Stalwart API: HTTP 500", error_mail[2])
+        self.assertIn("StalwartError", self.stderr.getvalue())
+
+    def test_one_failed_sender_does_not_stop_the_others(self):  # R24, R50
+        self.fake.accounts["bad"] = account("bad", "aaa@client.invalid", permissions={})
+        lines = burst_lines("aaa@client.invalid", first_qid=6000) + burst_lines()
+        cursor = self.old_cursor()
+        self.assertEqual(self.run_guard(lines), 1)
+        state = self.saved()
+        self.assertTrue(state["paused"][BURST]["confirmed"])
+        self.assertEqual(state["failed_pauses"], {"aaa@client.invalid": "policy_blocks"})
+        self.assertEqual(state["cursor"], cursor)
+        self.assertEqual(self.status()["state"], "fail")
+
+    def test_state_is_saved_when_pause_raised_after_changing_the_account(self):  # R50
+        real = self.fake.answer
+        updated = []
+
+        def answer(name, args):
+            result = real(name, args)
+            if name == "x:Account/set":
+                updated.append(name)
+            return {} if updated else result
+
+        self.fake.answer = answer
+        self.assertEqual(self.run_guard(burst_lines()), 1)
+        state = self.saved()
+        self.assertFalse(state["paused"][BURST]["confirmed"])
+        self.assertTrue([i for i in state["incidents"] if i["closed"] is None])
+
+    def test_alert_failure_still_saves_cursor_and_fails(self):  # R26
+        self.old_cursor()
+        self.mail_error = guard.GuardError("could not send mail: ConnectionRefusedError")
+        newest = burst_lines()[-1][:20]
+        self.assertEqual(self.run_guard(burst_lines()), 1)
+        state = self.saved()
+        self.assertEqual(state["cursor"], iso(datetime.fromisoformat(newest)))
+        self.assertIn(BURST, state["paused"])
+        self.assertEqual(self.status()["reason"], "guard run failed: GuardError")
+
+    def test_log_failure_keeps_cursor_and_still_alerts(self):
+        cursor = self.old_cursor()
+        self.docker.error = subprocess.TimeoutExpired(["docker"], 120)
+        self.assertEqual(self.run_guard(burst_lines()), 1)
+        self.assertEqual(self.saved()["cursor"], cursor)
+        self.assertEqual(self.saved()["runs"], 2)
+        self.assertEqual(self.status()["reason"], "guard run failed: GuardError")
+        self.assertIn("Mail guard: a run failed", [m[1] for m in self.admin_mail()])
+
+    def test_failed_run_keeps_last_blocklist_results(self):  # R54
+        state = guard.load_state(self.state_path)
+        state["runs"] = 1
+        state["blocklists"] = lists(zen="listed")
+        self.save(state)
+        self.docker.error = FileNotFoundError(2, "no docker")
+        self.assertEqual(self.run_guard([]), 1)
+        status = self.status()
+        self.assertEqual(status["blocklists"]["zen.spamhaus.org"], "listed")
+        self.assertIn("listed on zen.spamhaus.org", status["reason"])
+        self.assertEqual(self.dns.queries, [])
+
+    def test_unexpected_error_fails_without_leaking_secrets(self):
+        self.docker.error = ValueError("odd %s %s" % (API_KEY, SMTP_PASSWORD))
+        self.assertEqual(self.run_guard([]), 1)
+        self.assertEqual(self.status()["reason"], "guard run failed: ValueError")
+        for secret in (API_KEY, SMTP_PASSWORD):
+            self.assertNotIn(secret, self.stderr.getvalue())
+            self.assertNotIn(secret, json.dumps(self.mail))
+            self.assertNotIn(secret, self.state_path.read_text(encoding="utf-8"))
+        self.assertIn("ValueError", self.stderr.getvalue())
+
+    def test_unreadable_state_fails_without_overwriting_it(self):
+        self.state_path.write_text("not json", encoding="utf-8")
+        self.assertEqual(self.run_guard(burst_lines()), 1)
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), "not json")
+        self.assertEqual(self.status()["reason"], "guard run failed: GuardError")
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+
+    def test_file_modes(self):
+        if os.name != "posix":
+            self.skipTest("POSIX modes")
+        self.run_guard([])
+        self.assertEqual(stat.S_IMODE(os.stat(self.state_path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(self.status_path).st_mode), 0o644)
+
+
+class RunBlocklistTest(RunTestCase):
+    def test_blocklists_only_every_sixth_run(self):
+        self.dns.table = {IP_QUERIES["zen.spamhaus.org"]: ["127.0.0.2"]}
+        counts = []
+        for n in range(7):
+            self.assertEqual(self.run_guard([], now=RUN_NOW + timedelta(minutes=5 * n)), 0)
+            counts.append(len(self.dns.queries))
+            self.assertEqual(self.status()["blocklists"]["zen.spamhaus.org"], "listed")
+        self.assertEqual(counts, [5, 5, 5, 5, 5, 5, 10])
+        self.assertEqual(self.saved()["runs"], 7)
+        listed = [m for m in self.admin_mail() if "listed on zen" in m[1]]
+        self.assertEqual(len(listed), 1)
+
+
+class RetryTest(RunTestCase):
+    def unconfirmed(self, address, ident="b1"):
+        state = guard.load_state(self.state_path)
+        state["paused"][address] = {"previous": dict(INHERIT), "reason": "first reason",
+                                    "at": iso(RUN_NOW - timedelta(hours=1)),
+                                    "account_id": ident, "confirmed": False}
+        self.save(state)
+
+    def test_unconfirmed_record_is_retried_by_account_id(self):  # R46, R48
+        self.unconfirmed("sales@client.invalid")  # an alias no longer on b1
+        self.assertEqual(self.run_guard([]), 0)
+        self.assertEqual(self.fake.accounts["b1"]["permissions"], PAUSED_VALUE)
+        record = self.saved()["paused"]["sales@client.invalid"]
+        self.assertTrue(record["confirmed"])
+        self.assertEqual(record["previous"], INHERIT)
+        self.assertEqual([m[0] for m in self.notices()], [[BURST]])  # the account's own address
+
+    def test_unconfirmed_record_of_a_deleted_account_is_closed(self):
+        self.unconfirmed("gone@client.invalid", ident="zz")
+        self.assertEqual(self.run_guard([]), 0)
+        state = self.saved()
+        self.assertEqual(state["paused"], {})
+        self.assertFalse([i for i in state["incidents"] if i["closed"] is None])
+
+    def test_record_left_unconfirmed_has_an_open_incident(self):  # R46
+        self.unconfirmed(BURST)
+        self.fake.fail_with = (503, "down")
+        self.assertEqual(self.run_guard([]), 1)
+        state = self.saved()
+        self.assertFalse(state["paused"][BURST]["confirmed"])
+        [incident] = [i for i in state["incidents"] if i["closed"] is None]
+        self.assertEqual(incident["address"], BURST)
+        self.assertIn("Mail guard: pause NOT confirmed for %s" % BURST,
+                      [m[1] for m in self.admin_mail()])
+
+    def test_unconfirmed_record_of_an_admin_account_is_not_retried(self):  # R19
+        self.fake.accounts["b1"]["roles"] = {"@type": "Admin"}
+        self.unconfirmed("sales@client.invalid")
+        self.assertEqual(self.run_guard([]), 0)
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+        self.assertFalse(self.saved()["paused"]["sales@client.invalid"]["confirmed"])
+
+    def test_one_attempt_per_account_per_run(self):
+        self.unconfirmed(BURST)
+        real = self.fake.answer
+        updated = []
+
+        def answer(name, args):  # every answer after the first update is lost
+            result = real(name, args)
+            if name == "x:Account/set":
+                updated.append(name)
+            return {} if updated else result
+
+        self.fake.answer = answer
+        self.assertEqual(self.run_guard(burst_lines()), 1)
+        [error_mail] = [m for m in self.admin_mail() if m[1] == "Mail guard: a run failed"]
+        self.assertNotIn("more)", error_mail[2])  # the retry pass did not try it again
+
+    def test_record_for_another_account_is_alerted(self):  # R47
+        self.fake.accounts["old1"] = account("old1", "renamed@client.invalid")
+        state = guard.load_state(self.state_path)
+        state["paused"][BURST] = {"previous": dict(INHERIT), "reason": "r",
+                                  "at": iso(RUN_NOW), "account_id": "old1",
+                                  "confirmed": True}
+        self.save(state)
+        self.assertEqual(self.run_guard(burst_lines()), 0)
+        self.assertEqual(self.saved()["exempt_hits"], {BURST: "policy_blocks"})
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+
+
+class FakeFcntl:
+    LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+    def __init__(self, busy=False):
+        self.busy = busy
+        self.calls = []
+
+    def flock(self, descriptor, operation):
+        self.calls.append(operation)
+        if self.busy:
+            raise BlockingIOError(11, "busy")
+
+
+class LockTest(RunTestCase):
+    def test_run_holds_the_state_lock(self):  # R23
+        fake = FakeFcntl()
+        seen = []
+        self.docker.on_call = lambda args: seen.append(list(fake.calls))
+        with unittest.mock.patch.object(guard, "fcntl", fake):
+            self.assertEqual(self.run_guard([]), 0)
+        self.assertTrue(seen)
+        self.assertTrue(all(calls == [6] for calls in seen))
+        self.assertTrue((self.directory / ".lock").exists())
+
+    def test_busy_lock_fails_the_run(self):
+        state = guard.load_state(self.state_path)
+        state["cursor"] = "kept"
+        self.save(state)
+        with unittest.mock.patch.object(guard, "fcntl", FakeFcntl(busy=True)), \
+                unittest.mock.patch.object(guard, "LOCK_TIMEOUT", 0):
+            self.assertEqual(self.run_guard(burst_lines()), 1)
+        self.assertEqual(self.saved()["cursor"], "kept")
+        self.assertEqual(self.docker.calls, [])
+        self.assertEqual(self.status()["reason"], "guard run failed: GuardError")
+
+
+class CliTestCase(RunTestCase):
+    def setUp(self):
+        super().setUp()
+        self.env_path = self.directory / "mail-guard.env"
+        self.env_path.write_text(env_text(STATE_DIR=str(self.directory)), encoding="utf-8")
+        self.out = io.StringIO()
+        self.err = io.StringIO()
+        for patch in (
+            unittest.mock.patch.object(
+                guard, "StalwartApi", functools.partial(guard.StalwartApi, opener=self.fake)),
+            unittest.mock.patch.object(guard, "send_mail", self.mailer),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def main(self, *argv, env=None):
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err), \
+                unittest.mock.patch.dict(os.environ, env or {}):
+            return guard.main(list(argv) + ["--config", str(self.env_path)])
+
+    def paused_record(self):
+        state = guard.load_state(self.state_path)
+        self.assertTrue(guard.pause(self.api, self.cfg, state, BURST, "a reason", NOW,
+                                    mailer=self.mailer))
+        self.save(state)
+        self.mail.clear()
+
+
+class CliTest(CliTestCase):
+    def test_cli_unpause_records_actor(self):
+        self.paused_record()
+        self.assertEqual(self.main("unpause", BURST,
+                                   env={"SUDO_USER": "alice", "USER": "root"}), 0)
+        state = self.saved()
+        self.assertEqual(state["paused"], {})
+        self.assertEqual(state["incidents"][0]["closed_by"], "alice")
+        self.assertEqual(self.fake.accounts["b1"]["permissions"], INHERIT)
+
+    def test_cli_unpause_falls_back_to_user(self):
+        self.paused_record()
+        with unittest.mock.patch.dict(os.environ, {"USER": "bob"}):
+            os.environ.pop("SUDO_USER", None)
+            self.assertEqual(self.main("unpause", BURST), 0)
+        self.assertEqual(self.saved()["incidents"][0]["closed_by"], "bob")
+
+    def test_cli_unpause_of_unpaused_address_exits_1(self):
+        self.assertEqual(self.main("unpause", BURST), 1)
+        self.assertIn("is not paused", self.err.getvalue())
+
+    def test_cli_usage_error_exits_2(self):
+        for argv in ([], ["bogus"], ["pause", BURST], ["unpause"], ["run", "extra"],
+                     ["pause", "--reason", "x"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(guard.main(argv), 2, argv)
+            self.assertIn("usage: murzak-mail-guard", err.getvalue())
+
+    def test_cli_pause(self):
+        self.assertEqual(self.main("pause", "Burst@Client.invalid", "--reason", "manual check"), 0)
+        record = self.saved()["paused"][BURST]
+        self.assertEqual((record["reason"], record["confirmed"]), ("manual check", True))
+        self.assertEqual([m[0] for m in self.notices()], [[BURST]])
+
+    def test_cli_pause_of_a_platform_sender_exits_1(self):
+        self.assertEqual(self.main("pause", "admin@murzaktech.tech", "--reason", "x"), 1)
+        self.assertIn("never paused", self.err.getvalue())
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+
+    def test_cli_status_prints_state_with_addresses_and_no_secrets(self):
+        self.paused_record()
+        self.assertEqual(self.main("status"), 0)
+        self.assertIn(BURST, json.loads(self.out.getvalue())["paused"])
+        for secret in SECRETS:
+            self.assertNotIn(secret, self.out.getvalue())
+
+    def test_cli_config_error_exits_1(self):
+        self.env_path.write_text(env_text(SMTP_PASSWORD=None), encoding="utf-8")
+        for argv in (("status",), ("unpause", BURST), ("pause", BURST, "--reason", "x")):
+            self.assertEqual(self.main(*argv), 1, argv)
+        self.assertIn("SMTP_PASSWORD", self.err.getvalue())
+
+    def test_cli_run_config_error_writes_fail_status_to_default_dir(self):
+        self.env_path.write_text(env_text(SMTP_PORT="abc"), encoding="utf-8")
+        with unittest.mock.patch.object(guard, "DEFAULT_STATE_DIR", self.directory):
+            self.assertEqual(self.main("run"), 1)
+        self.assertEqual(self.status()["reason"], "guard run failed: ConfigError")
+        self.assertFalse(self.state_path.exists())
+        self.assertIn("SMTP_PORT", self.err.getvalue())
+
+    def test_cli_run(self):
+        recent = datetime.now(timezone.utc) - timedelta(minutes=1)  # main reads the clock
+        self.docker.stderr = "".join(line + "\n" for line in burst_lines(end=recent))
+        with unittest.mock.patch.object(guard.subprocess, "run", self.docker), \
+                unittest.mock.patch.object(guard.socket, "gethostbyname_ex", self.dns):
+            self.assertEqual(self.main("run"), 0)
+        self.assertIn(BURST, self.saved()["paused"])
+        self.assertEqual(self.status()["pausedCount"], 1)
+
+    def test_cli_pause_and_unpause_take_the_lock(self):  # R23
+        fake = FakeFcntl()
+        with unittest.mock.patch.object(guard, "fcntl", fake):
+            self.assertEqual(self.main("pause", BURST, "--reason", "x"), 0)
+            self.assertEqual(self.main("unpause", BURST), 0)
+        self.assertEqual(fake.calls, [6, 6])
 
 
 if __name__ == "__main__":
