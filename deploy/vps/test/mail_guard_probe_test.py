@@ -38,7 +38,7 @@ class World:
     """
 
     def __init__(self, accepted=("Inherit", "Custom"), blocks=None, rate_limit="honoured",
-                 alias_mode="map"):
+                 alias_mode="map", refuse_quotas=False, refuse_create=False):
         self.accounts = {"x1": {"id": "x1", "name": "customer", "domainId": "c",
                                 "emailAddress": "customer@client.invalid", "aliases": {},
                                 "roles": {"@type": "User"}, "permissions": {"@type": "Inherit"}}}
@@ -50,7 +50,9 @@ class World:
         # "honoured" | "ignored" | "refused" | "dropped" (accepted, not kept)
         # | "delayed" (over the limit: accepted, delivered DELAY seconds later) | "held"
         self.rate_limit = rate_limit
-        self.alias_mode = alias_mode  # "map": accepts an aliases map | "reject"
+        self.alias_mode = alias_mode  # "map": any aliases map | "set": {address: true} | "reject"
+        self.refuse_quotas = refuse_quotas
+        self.refuse_create = refuse_create
         self.create_id_override = {}  # account name -> id the create answers with
         self.clock = Clock()
         self.login_failures = 0
@@ -91,6 +93,21 @@ class World:
     def account_set(self, args):
         result = {}
         for key, obj in args.get("create", {}).items():
+            # As live Stalwart v0.16.27 answered on 2026-11-25.
+            if obj.get("@type") != "User":
+                result.setdefault("notCreated", {})[key] = {
+                    "type": "invalidPatch", "properties": [""],
+                    "description": "Missing or invalid '@type' property in object"}
+                continue
+            if self.refuse_quotas and "quotas" in obj:
+                result.setdefault("notCreated", {})[key] = {
+                    "type": "invalidProperties", "properties": ["quotas"],
+                    "description": "Invalid quota type"}
+                continue
+            if self.refuse_create:
+                result.setdefault("notCreated", {})[key] = {
+                    "type": "forbidden", "description": "attempt with " + ",".join(sorted(obj))}
+                continue
             if obj["name"] in self.create_id_override:
                 result.setdefault("created", {})[key] = {"id": self.create_id_override[obj["name"]]}
                 continue
@@ -114,8 +131,10 @@ class World:
                            + (" " + API_KEY if self.echo_key_in_errors else "")}
             elif "outboundRateLimit" in patch and self.rate_limit == "refused":
                 refused = {"type": "invalidProperties", "properties": ["outboundRateLimit"]}
-            elif "aliases" in patch and (self.alias_mode == "reject"
-                                         or not isinstance(patch["aliases"], dict)):
+            elif "aliases" in patch and (
+                    self.alias_mode == "reject" or not isinstance(patch["aliases"], dict)
+                    or (self.alias_mode == "set"
+                        and not all(v is True for v in patch["aliases"].values()))):
                 refused = {"type": "invalidProperties", "properties": ["aliases"]}
             elif any(k not in ("permissions", "outboundRateLimit", "aliases") for k in patch):
                 refused = {"type": "invalidProperties", "properties": sorted(patch)}
@@ -738,6 +757,46 @@ class FallbackKeptTest(unittest.TestCase):
         self.assertEqual(report["cap"]["messages"], [])  # no more logins after the limit
         self.assertEqual(code, 0)
         self.assertEqual(list(world.accounts), ["x1"])
+
+
+class CreateShapeTest(unittest.TestCase):
+    """Live run 2026-11-26: a create without a top-level "@type" is refused."""
+
+    def test_accounts_are_created_with_a_top_level_user_type(self):
+        world = World()
+        code, report, _ = run_probe(world)
+        self.assertEqual(code, 0, report["notes"])
+        made = [args["create"]["k1"] for args in sets(world) if "create" in args]
+        self.assertEqual([m.get("@type") for m in made], ["User", "User"])
+
+    def test_refused_quotas_fall_back_to_a_create_without_them(self):
+        world = World(refuse_quotas=True)
+        code, report, _ = run_probe(world)
+        self.assertEqual(code, 0, report["notes"])
+        attempts = report["createAttempts"][probe.PROBE]
+        self.assertIn("Invalid quota type", attempts[0]["error"])
+        self.assertIsNone(attempts[-1]["error"])
+        self.assertNotIn("quotas", world.accounts.get("p1", {}))
+
+    def test_every_create_error_is_in_the_note(self):
+        world = World(refuse_create=True)
+        code, report, _ = run_probe(world)
+        self.assertEqual(code, 1)
+        note = next(n for n in report["notes"] if n.startswith("could not create"))
+        attempts = report["createAttempts"][probe.PROBE]
+        self.assertGreaterEqual(len(attempts), 3)
+        for attempt in attempts:
+            self.assertIn(attempt["shape"], note)
+            self.assertIn(attempt["error"], note)
+        self.assertEqual(len({a["error"] for a in attempts}), len(attempts))  # distinct texts
+        self.assertNotIn(API_KEY, json.dumps(report))
+        for secret in generated_passwords(world):
+            self.assertNotIn(secret, json.dumps(report))
+
+    def test_alias_set_of_addresses_shape(self):
+        world = World(alias_mode="set")
+        code, report, _ = run_probe(world)
+        self.assertEqual(report["aliasShape"], {"%s@%s" % (probe.ALIAS, DOMAIN): True})
 
 
 class ConfigTest(unittest.TestCase):

@@ -548,7 +548,7 @@ class Probe:
         self.sent_by = {}     # name -> authenticated messages accepted from it
         self.dropped = []     # names whose given id turned out to be another account
         self.report = {"pauseValue": None, "blockedAt": None, "aliasShape": None,
-                       "aliasAttempts": [], "authFailures": 0, "cap": {"stored": None, "enforced": None, "messages": []},
+                       "aliasAttempts": [], "createAttempts": {}, "authFailures": 0, "cap": {"stored": None, "enforced": None, "messages": []},
                        "candidates": [], "baseline": None, "notes": [], "leftBehind": [],
                        "refused": None, "stopped": None}
 
@@ -621,14 +621,23 @@ class Probe:
         return True
 
     def create(self, name):
+        """Create one probe account. Live facts (v0.16.27): an account object needs
+        a top-level "@type" ("User" on live accounts, else invalidPatch "Missing or
+        invalid '@type'"); a Password credential is {"@type", "secret"} as on live
+        accounts. The quotas shape is unproven (live accounts have {}), so later
+        shapes leave it out. Every attempt and its server error is reported."""
         password = secrets.token_urlsafe(24)
         self.vault.add(password, user=address(name))
         self.vault.add(password, user=name)
-        base = {"name": name, "domainId": self.domain_id,
-                "credentials": {"0": {"@type": "Password", "secret": password}},
-                "quotas": {"maxDiskQuota": QUOTA_BYTES}}
-        error = None
-        for label, obj in (("plain", base), ("with User role", dict(base, roles={"@type": "User"}))):
+        base = {"@type": "User", "name": name, "domainId": self.domain_id,
+                "credentials": {"0": {"@type": "Password", "secret": password}}}
+        shapes = (
+            ("User with quota", dict(base, quotas={"maxDiskQuota": QUOTA_BYTES})),
+            ("User", base),
+            ("User with User role", dict(base, roles={"@type": "User"})),
+        )
+        attempts = self.report["createAttempts"].setdefault(name, [])
+        for label, obj in shapes:
             with self.interrupts.held():
                 reply = self.api.call("x:Account/set", {"create": {"k1": obj}})
                 created = ((reply.result or {}).get("created") or {}).get("k1")
@@ -638,12 +647,16 @@ class Probe:
                 elif reply.uncertain or (reply.result is not None and refused is None):
                     self.unanswered.append(name)
             if name in self.ids:
+                attempts.append({"shape": label, "error": None})
                 self.note("created %s (%s shape)" % (address(name), label))
                 return True
-            error = reply.error or describe_set_error(refused, self.vault)
+            error = reply.error or (describe_set_error(refused, self.vault) if refused is not None
+                                    else "no id and no error in the answer")
+            attempts.append({"shape": label, "error": error})
             if name in self.unanswered:
-                break
-        self.note("could not create %s: %s" % (address(name), error))
+                break  # it may exist: never create it twice
+        self.note("could not create %s: %s" % (address(name), "; ".join(
+            "%s: %s" % (a["shape"], a["error"]) for a in attempts)))
         return False
 
     def check_created(self, name):
@@ -679,6 +692,8 @@ class Probe:
             ("map with enabled", {"aliases": {"0": dict(entry, enabled=True)}}),
             ("list of {name, domainId}", {"aliases": [dict(entry)]}),
             ("list of addresses", {"aliases": [address(ALIAS)]}),
+            # Live sets are maps of key -> true (Domain subjectAlternativeNames, roleIds).
+            ("set of addresses", {"aliases": {address(ALIAS): True}}),
         )
         for label, patch in shapes:
             attempt = {"shape": label, "patch": patch, "error": self.update_own(PROBE, patch)}
