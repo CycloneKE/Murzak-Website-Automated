@@ -157,6 +157,79 @@ jobs:
             fi
           fi
 
+          # ---- 6. Mail guard ----------------------------------------------
+          # The guard on the box pauses mailboxes that abuse the shared sending
+          # IP and publishes a status file with no addresses or secrets. The
+          # file is untrusted here: jq reduces it to a few cleaned, length-capped
+          # fields (no newlines, "@", "%", "#" or backticks) before bash reads it.
+          # `|| true`: the runner's bash exits on error, and curl's own "000"
+          # already reports a connection failure.
+          mg_code=$(curl -sS -o /tmp/mailguard.json -w '%{http_code}' --max-time 25 --max-filesize 65536 "https://$APEX/.well-known/murzak-mail-guard.json" 2>/dev/null) || true
+          mg_code=${mg_code:-000}
+          mg_filter='
+            def clean($n): tostring | gsub("[^A-Za-z0-9 .,;:_()+-]"; " ") | .[0:$n];
+            if type == "object" and (.checkedAt | type) == "string" and (.state | type) == "string"
+               and (.pausedCount | type) == "number" and (.blocklists | type) == "object"
+            then
+              "checkedAt\t" + (.checkedAt | clean(40)),
+              "state\t" + (.state | clean(10)),
+              "paused\t" + (.pausedCount | clean(10)),
+              "reason\t" + (.reason // "no reason given" | clean(200)),
+              (.blocklists | to_entries | .[0:20] | .[]
+               | select(.value == "listed" or .value == "unknown")
+               | .value + "\t" + (.key | clean(60)))
+            else error("unexpected shape") end'
+          if [ "$mg_code" = "404" ]; then
+            echo "::warning::mail guard status is not deployed yet (HTTP 404); the mail guard is not being checked"
+          elif [ "$mg_code" != "200" ]; then
+            fail "mail guard status returned HTTP $mg_code"
+          elif head -c 200 /tmp/mailguard.json 2>/dev/null | grep -qi '<!doctype html' && grep -qF "$BODY_MARKER" /tmp/mailguard.json; then
+            # Until nginx has the status location, the app answers this URL
+            # with its own page and HTTP 200: the same "not deployed" as a 404.
+            echo "::warning::mail guard status is not deployed yet (the app page answered); the mail guard is not being checked"
+          elif ! mg_report=$(jq -r "$mg_filter" /tmp/mailguard.json 2>/dev/null) || [ -z "$mg_report" ]; then
+            fail "mail guard status is unreadable (not JSON, or fields missing)"
+          else
+            mg_checked='' mg_state='' mg_paused='' mg_reason='' mg_bad=''
+            mg_fail() { mg_bad=1; fail "$@"; }
+            while IFS=$'\t' read -r key value; do
+              case "$key" in
+                checkedAt) mg_checked=$value ;;
+                state) mg_state=$value ;;
+                paused) mg_paused=$value ;;
+                reason) mg_reason=$value ;;
+                listed) mg_fail "mail guard: our sending IP or domain is listed on $value" ;;
+                unknown) echo "::warning::mail guard: blocklist $value gave no usable answer (unknown)" ;;
+              esac
+            done <<< "$mg_report"
+
+            # Freshness first: an old file saying "ok" proves nothing. The shape
+            # is checked because `date -d` would also accept words like "now".
+            mg_stamp='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|\+00:00)$'
+            if [[ "$mg_checked" =~ $mg_stamp ]] && mg_then=$(date -d "$mg_checked" +%s 2>/dev/null); then
+              mg_age=$(( $(date +%s) - mg_then ))
+              if [ "$mg_age" -gt 1200 ]; then
+                mg_fail "mail guard has stopped running (last check $(( mg_age / 60 )) minutes ago, at $mg_checked)"
+              elif [ "$mg_age" -lt -1200 ]; then
+                mg_fail "mail guard status is dated in the future ($mg_checked); its age cannot be judged"
+              fi
+            else
+              mg_fail "mail guard status has no readable checkedAt time"
+            fi
+
+            case "$mg_state" in
+              ok|warn) ;;
+              fail) mg_fail "mail guard reports a failure: $mg_reason" ;;
+              *) mg_fail "mail guard status has an unrecognised state" ;;
+            esac
+            if [ "$mg_paused" != "0" ]; then
+              echo "::warning::mail guard: $mg_paused mailbox(es) paused from sending"
+            fi
+            if [ -z "$mg_bad" ]; then
+              echo "ok: mail guard state $mg_state, checked at $mg_checked"
+            fi
+          fi
+
           # ---- verdict ----------------------------------------------------
           if [ -s /tmp/failures.txt ]; then
             {
