@@ -1355,7 +1355,7 @@ LATER = NOW + timedelta(hours=2)
 def empty_state():
     return {"cursor": None, "counters": {}, "paused": {}, "incidents": [], "runs": 0,
             "alerts": {}, "exempt_hits": {}, "failed_pauses": {}, "blocklists": {},
-            "unpaused": {}}
+            "unpaused": {}, "mail_held_until": None}
 
 
 def shown(error):
@@ -1560,6 +1560,54 @@ class SendMailTest(unittest.TestCase):
             self.assertIsNone(error.__context__)
 
 
+class SendMailsTest(unittest.TestCase):  # F3
+    def mails(self, count):
+        return [guard.Mail(["a%d@client.invalid" % n], "Subject %d" % n, "Body\n")
+                for n in range(count)]
+
+    def test_one_connection_and_one_sign_in_for_a_batch(self):
+        smtp = FakeSMTP()
+        self.assertEqual(guard.send_mails(make_config(), self.mails(3), smtp_factory=smtp),
+                         [None, None, None])
+        self.assertEqual((len(smtp.connections), len(smtp.logins), len(smtp.sent)), (1, 1, 3))
+        self.assertEqual([m["To"] for m in smtp.sent],
+                         ["a0@client.invalid", "a1@client.invalid", "a2@client.invalid"])
+
+    def test_refused_sign_in_stops_the_batch(self):
+        smtp = FakeSMTP()
+        smtp.login_error = smtplib.SMTPAuthenticationError(535, SMTP_PASSWORD.encode())
+        with self.assertRaises(guard.MailAuthError) as caught:
+            guard.send_mails(make_config(), self.mails(3), smtp_factory=smtp)
+        self.assertIsInstance(caught.exception, guard.GuardError)
+        self.assertIn("SMTPAuthenticationError", str(caught.exception))
+        self.assertNotIn(SMTP_PASSWORD, shown(caught.exception))
+        self.assertIsNone(caught.exception.__context__)
+        self.assertEqual((len(smtp.logins), smtp.sent), (1, []))
+
+    def test_other_connection_failure_is_not_a_refused_sign_in(self):
+        smtp = FakeSMTP()
+        smtp.connect_error = TimeoutError("timed out")
+        with self.assertRaises(guard.GuardError) as caught:
+            guard.send_mails(make_config(), self.mails(2), smtp_factory=smtp)
+        self.assertNotIsInstance(caught.exception, guard.MailAuthError)
+
+    def test_one_refused_message_does_not_stop_the_others(self):
+        smtp = FakeSMTP()
+        real = smtp.send_message
+
+        def send_message(message):
+            if message["To"] == "a1@client.invalid":
+                raise smtplib.SMTPRecipientsRefused({"a1@client.invalid": (550, b"no")})
+            return real(message)
+
+        smtp.send_message = send_message
+        results = guard.send_mails(make_config(), self.mails(3), smtp_factory=smtp)
+        self.assertIsNone(results[0])
+        self.assertIn("SMTPRecipientsRefused", results[1])
+        self.assertIsNone(results[2])
+        self.assertEqual(len(smtp.logins), 1)
+
+
 class PauseTestCase(unittest.TestCase):
     ADDRESS = "shop@client.invalid"
 
@@ -1571,7 +1619,7 @@ class PauseTestCase(unittest.TestCase):
         self.cfg = make_config()
         self.api = guard.StalwartApi(self.cfg, opener=self.fake)
         self.smtp = FakeSMTP()
-        self.mailer = functools.partial(guard.send_mail, smtp_factory=self.smtp)
+        self.mailer = functools.partial(guard.send_mails, smtp_factory=self.smtp)
         self.state = empty_state()
 
     def pause(self, address=ADDRESS, reason="250 external recipients in 60 min",
@@ -1743,6 +1791,7 @@ class PauseTest(PauseTestCase):
             535, SMTP_PASSWORD.encode())
         for address, mailer in ((self.ADDRESS, self.mailer),
                                 ("other@client.invalid", broken)):
+            self.state["mail_held_until"] = None  # so the broken mailer is tried too
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 self.assertTrue(self.pause(address, mailer=mailer))
@@ -1752,6 +1801,20 @@ class PauseTest(PauseTestCase):
             self.assertNotIn(SMTP_PASSWORD, out.getvalue() + err.getvalue())
         self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
         self.assertEqual(len(self.state["incidents"]), 2)
+
+    def test_refused_notice_sign_in_holds_back_mail_and_later_notices_obey_it(self):  # F3
+        self.smtp.login_error = smtplib.SMTPAuthenticationError(535, b"no")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(self.pause())
+        self.assertEqual(self.state["mail_held_until"], (NOW + timedelta(hours=1)).isoformat())
+        self.smtp.login_error = None
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertTrue(self.pause("other@client.invalid",
+                                       now=NOW + timedelta(minutes=30)))
+        self.assertEqual(len(self.smtp.logins), 1)  # no second sign-in in the hour
+        self.assertIn("held back", err.getvalue())
+        self.assertIn("other@client.invalid", self.state["paused"])
 
     def test_state_holds_no_secrets(self):
         self.pause()
@@ -2631,7 +2694,7 @@ class AlertTestCase(PauseTestCase):
         before = len(self.admin.sent)
         guard.send_alerts(
             self.cfg, self.state, due, now,
-            mailer=functools.partial(guard.send_mail, smtp_factory=self.admin))
+            mailer=functools.partial(guard.send_mails, smtp_factory=self.admin))
         sent = self.admin.sent[before:]
         self.assertEqual(len(sent), len(due))
         return sent
@@ -2826,10 +2889,10 @@ class SendAlertsTest(AlertTestCase):
         self.assertTrue(due[0].key.startswith("incident:"))
         tried = []
 
-        def mailer(cfg, to, subject, body):
-            tried.append((to, subject))
-            if subject == due[0].subject:  # the incident's
-                raise guard.GuardError("could not send mail: TimeoutError")
+        def mailer(cfg, mails):
+            tried.extend((m.to, m.subject) for m in mails)
+            return ["TimeoutError" if m.subject == due[0].subject else None  # the incident
+                    for m in mails]
 
         with self.assertRaises(guard.GuardError) as caught:
             guard.send_alerts(self.cfg, self.state, due, NOW, mailer=mailer)
@@ -2845,7 +2908,7 @@ class SendAlertsTest(AlertTestCase):
     def test_send_failure_message_holds_no_secret(self):
         due = self.alerts()
 
-        def mailer(cfg, to, subject, body):
+        def mailer(cfg, mails):
             raise RuntimeError("login %s %s" % (SMTP_PASSWORD, API_KEY))
 
         with self.assertRaises(guard.GuardError) as caught:
@@ -2864,9 +2927,36 @@ class SendAlertsTest(AlertTestCase):
         [message] = self.run_alerts()
         self.assertIn("odd name@client.invalid", message["Subject"])
 
-    def test_send_mail_is_the_default_mailer(self):
-        default = inspect.signature(guard.send_alerts).parameters["mailer"].default
-        self.assertIs(default, guard.send_mail)
+    def test_send_mails_is_the_default_mailer(self):
+        for function in (guard.send_alerts, guard.pause, guard.retry_pause, guard.run):
+            default = inspect.signature(function).parameters["mailer"].default
+            self.assertIs(default, guard.send_mails, function.__name__)
+
+    def test_a_batch_uses_one_connection_and_one_sign_in(self):  # F3
+        self.alerts()
+        self.assertEqual(len(self.run_alerts(blocklists=lists(zen="listed"))), 3)
+        self.assertEqual((len(self.admin.connections), len(self.admin.logins)), (1, 1))
+
+    def test_refused_sign_in_holds_back_all_mail_for_an_hour(self):  # F3
+        due = self.alerts()
+        self.admin.login_error = smtplib.SMTPAuthenticationError(535, SMTP_PASSWORD.encode())
+        mailer = functools.partial(guard.send_mails, smtp_factory=self.admin)
+        with self.assertRaises(guard.GuardError) as caught:
+            guard.send_alerts(self.cfg, self.state, due, NOW, mailer=mailer)
+        self.assertIn("3 of 3", str(caught.exception))
+        self.assertNotIn(SMTP_PASSWORD, shown(caught.exception))
+        self.assertEqual(len(self.admin.logins), 1)  # the batch stopped at the sign-in
+        self.assertEqual(self.state["alerts"], {})  # still due
+        self.assertEqual(self.state["mail_held_until"], (NOW + timedelta(hours=1)).isoformat())
+        self.admin.login_error = None
+        for later in (timedelta(minutes=5), timedelta(minutes=59)):
+            with self.assertRaises(guard.GuardError) as caught:
+                guard.send_alerts(self.cfg, self.state, due, NOW + later, mailer=mailer)
+            self.assertIn("held back", str(caught.exception))
+        self.assertEqual(len(self.admin.connections), 1)  # no attempt while held back
+        guard.send_alerts(self.cfg, self.state, due, NOW + timedelta(hours=1), mailer=mailer)
+        self.assertEqual(len(self.admin.sent), 3)
+        self.assertEqual(len(self.state["alerts"]), 3)
 
 
 class MainTest(unittest.TestCase):
@@ -2966,12 +3056,15 @@ class RunTestCase(unittest.TestCase):
         self.dns = FakeDns()
         self.mail = []
         self.mail_error = None
+        self.mailer_calls = 0
         self.stderr = io.StringIO()
 
-    def mailer(self, cfg, to, subject, body):
+    def mailer(self, cfg, mails):
+        self.mailer_calls += 1
         if self.mail_error:
             raise self.mail_error
-        self.mail.append((list(to), subject, body))
+        self.mail.extend((list(m.to), m.subject, m.body) for m in mails)
+        return [None] * len(mails)
 
     def run_guard(self, lines=(), now=RUN_NOW, stderr_lines=()):
         self.docker.stdout = "".join(line + "\n" for line in lines)
@@ -3296,6 +3389,25 @@ class RunFailureTest(RunTestCase):
         self.assertIn(BURST, state["paused"])
         self.assertEqual(self.status()["reason"], "guard run failed: GuardError")
 
+    def test_refused_sign_in_fails_runs_and_sends_nothing_for_an_hour(self):  # F3
+        self.mail_error = guard.MailAuthError(
+            "could not send mail: SMTPAuthenticationError (SMTP 535)")
+        self.assertEqual(self.run_guard(burst_lines()), 1)
+        self.assertEqual(self.mailer_calls, 1)  # the pause notice; then nothing more
+        self.assertIn(BURST, self.saved()["paused"])
+        self.assertEqual(self.saved()["mail_held_until"],
+                         (RUN_NOW + timedelta(hours=1)).isoformat())
+        self.assertEqual(self.status()["state"], "fail")
+        self.mail_error = None
+        for minutes in (5, 55):
+            self.assertEqual(self.run_guard([], now=RUN_NOW + timedelta(minutes=minutes)), 1)
+            self.assertEqual(self.status()["state"], "fail")
+        self.assertEqual(self.mailer_calls, 1)
+        self.assertEqual(self.run_guard([], now=RUN_NOW + timedelta(minutes=61)), 0)
+        self.assertEqual(self.mailer_calls, 2)  # one batch: the alert still due
+        self.assertEqual([m[1] for m in self.admin_mail()],
+                         ["Mail guard: sending paused for %s" % BURST])
+
     def test_log_failure_keeps_cursor_and_still_alerts(self):
         cursor = self.old_cursor()
         self.docker.error = subprocess.TimeoutExpired(["docker"], 120)
@@ -3472,7 +3584,7 @@ class CliTestCase(RunTestCase):
         for patch in (
             unittest.mock.patch.object(
                 guard, "StalwartApi", functools.partial(guard.StalwartApi, opener=self.fake)),
-            unittest.mock.patch.object(guard, "send_mail", self.mailer),
+            unittest.mock.patch.object(guard, "send_mails", self.mailer),
         ):
             patch.start()
             self.addCleanup(patch.stop)

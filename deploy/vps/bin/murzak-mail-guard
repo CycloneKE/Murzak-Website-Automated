@@ -810,6 +810,9 @@ def _new_state():
         # address -> when a person unpaused its account: mail queued up to then
         # never counts again (see sender_stats). Kept for UNPAUSE_MEMORY.
         "unpaused": {},
+        # After the SMTP server refuses the guard's sign-in, no mail is sent until
+        # then (ISO time), so failed sign-ins cannot get this server's IP banned.
+        "mail_held_until": None,
     }
 
 
@@ -858,35 +861,97 @@ def save_atomic(path, obj, mode=0o600):
 # ---- Mail ----
 
 SMTP_TIMEOUT = 30
+# How long no mail at all is sent after the SMTP server refused the sign-in.
+# Stalwart bans an IP after repeated failed sign-ins, and that IP is this server's.
+MAIL_HOLD = timedelta(hours=1)
+
+
+class MailAuthError(GuardError):
+    """The SMTP server refused the guard's sign-in."""
+
+
+@dataclass
+class Mail:
+    to: "list[str]"
+    subject: str
+    body: str
+
+
+def _mail_problem(error):
+    """The kind of a mail failure: a server's reply could hold the password."""
+    problem = type(error).__name__
+    code = getattr(error, "smtp_code", None)
+    if isinstance(code, int):
+        problem += " (SMTP %d)" % code
+    return problem
+
+
+def _message(cfg, mail):
+    message = EmailMessage()
+    message["From"] = cfg.alerts_from
+    message["To"] = ", ".join(mail.to)
+    message["Subject"] = mail.subject
+    message["Date"] = formatdate()
+    message["Message-ID"] = make_msgid(domain=cfg.domain)
+    message["Auto-Submitted"] = "auto-generated"
+    message.set_content(mail.body)
+    return message
+
+
+def send_mails(cfg, mails, smtp_factory=smtplib.SMTP_SSL):
+    """Send plain-text mails from cfg.alerts_from over one verified TLS
+    connection and one sign-in.
+
+    Returns, for each mail, None when it was sent or the kind of failure. Raises
+    MailAuthError when the server refuses the sign-in (nothing is sent), and
+    GuardError when no connection or sign-in could be made. Messages name the
+    kind of failure only.
+    """
+    mails = list(mails)
+    if not mails:
+        return []
+    results = []
+    problem = None
+    refused = False
+    try:
+        with smtp_factory(cfg.smtp_host, cfg.smtp_port, timeout=SMTP_TIMEOUT,
+                          context=ssl.create_default_context()) as smtp:
+            try:
+                smtp.login(cfg.smtp_user, cfg.smtp_password)
+            except smtplib.SMTPAuthenticationError:
+                refused = True
+                raise
+            for mail in mails:
+                try:
+                    smtp.send_message(_message(cfg, mail))
+                except (OSError, ValueError) as error:  # SMTP and TLS errors are OSErrors
+                    results.append(_mail_problem(error))
+                else:
+                    results.append(None)
+    except (OSError, ValueError) as error:
+        if len(results) < len(mails):  # a failure closing a finished batch is no matter
+            problem = _mail_problem(error)
+    # Raised outside the handlers, so no chained traceback can show a secret.
+    if problem:
+        raise (MailAuthError if refused else GuardError)("could not send mail: " + problem)
+    return results
 
 
 def send_mail(cfg, to, subject, body, smtp_factory=smtplib.SMTP_SSL):
-    """Send a plain-text mail from cfg.alerts_from over verified TLS.
-
-    Raises GuardError. Its message names the kind of failure only: a server's
-    reply, or an encoding error, could hold the password.
-    """
-    problem = None
-    try:
-        message = EmailMessage()
-        message["From"] = cfg.alerts_from
-        message["To"] = ", ".join(to)
-        message["Subject"] = subject
-        message["Date"] = formatdate()
-        message["Message-ID"] = make_msgid(domain=cfg.domain)
-        message["Auto-Submitted"] = "auto-generated"
-        message.set_content(body)
-        with smtp_factory(cfg.smtp_host, cfg.smtp_port, timeout=SMTP_TIMEOUT,
-                          context=ssl.create_default_context()) as smtp:
-            smtp.login(cfg.smtp_user, cfg.smtp_password)
-            smtp.send_message(message)
-    except (OSError, ValueError) as error:  # SMTP and TLS errors are OSErrors
-        problem = type(error).__name__
-        code = getattr(error, "smtp_code", None)
-        if isinstance(code, int):
-            problem += " (SMTP %d)" % code
+    """Send one mail on its own connection. Raises GuardError (see send_mails)."""
+    [problem] = send_mails(cfg, [Mail(list(to), subject, body)], smtp_factory)
     if problem:
         raise GuardError("could not send mail: " + problem)
+
+
+def _mail_held(state, now):
+    """Until when mail is held back after a refused sign-in, or None."""
+    until = _aware(state.get("mail_held_until"))
+    return until if until is not None and now < until else None
+
+
+def _hold_mail(state, now):
+    state["mail_held_until"] = (now + MAIL_HOLD).isoformat()
 
 
 # ---- Pause and unpause ----
@@ -914,14 +979,28 @@ def _sending_disabled(permissions):
     return _same_permissions(PAUSED_PERMISSIONS, permissions)
 
 
-def _send_pause_notice(cfg, address, mailer):
-    """Tell the mailbox. A failure is only logged: the pause stands."""
-    try:
-        mailer(cfg, [address], PAUSE_NOTICE_SUBJECT, PAUSE_NOTICE_BODY)
-    except Exception as error:
-        # Only a GuardError's message is known to hold no secret.
-        why = str(error) if isinstance(error, GuardError) else type(error).__name__
-        print("pause notice to %s was not sent: %s" % (address, why), file=sys.stderr)
+def _send_pause_notice(cfg, state, address, mailer, now):
+    """Tell the mailbox, on a connection of its own. A failure is only logged:
+    the pause stands. While mail is held back nothing is tried; a refused
+    sign-in holds it back."""
+    held = _mail_held(state, now)
+    if held is not None:
+        why = ("mail is held back until %s after the SMTP server refused the sign-in"
+               % held.isoformat())
+    else:
+        try:
+            [problem] = mailer(cfg, [Mail([address], PAUSE_NOTICE_SUBJECT, PAUSE_NOTICE_BODY)])
+        except MailAuthError as error:
+            _hold_mail(state, now)
+            why = "%s; no mail is sent for an hour" % error
+        except Exception as error:
+            # Only a GuardError's message is known to hold no secret.
+            why = str(error) if isinstance(error, GuardError) else type(error).__name__
+        else:
+            if problem is None:
+                return
+            why = "could not send mail: %s" % problem
+    print("pause notice to %s was not sent: %s" % (address, why), file=sys.stderr)
 
 
 def _open_incidents(state, address):
@@ -986,7 +1065,7 @@ def _confirm_previous(api, account_id, previous):
     return True
 
 
-def pause(api, cfg, state, address, reason, now, mailer=send_mail, persist=None):
+def pause(api, cfg, state, address, reason, now, mailer=send_mails, persist=None):
     """Stop one mailbox sending. True when this call paused it.
 
     False when it is already paused or cannot send anyway. A record whose change
@@ -1075,7 +1154,7 @@ def _protect(api, cfg, account, address):
             "%s belongs to a platform sender and is never paused" % address)
 
 
-def retry_pause(api, cfg, state, address, now, mailer=send_mail, persist=None):
+def retry_pause(api, cfg, state, address, now, mailer=send_mails, persist=None):
     """Apply an unconfirmed pause record again, through its account id.
 
     True when the pause is now confirmed. A record already confirmed is left
@@ -1125,7 +1204,7 @@ def _apply_pause(api, cfg, state, key, record, now, mailer, save, notify):
         save()
     finally:  # the mailbox is paused now, so it is told even if saving fails
         if notify:
-            _send_pause_notice(cfg, notify, mailer)
+            _send_pause_notice(cfg, state, notify, mailer, now)
 
 
 def unpause(api, state, address, actor, now):
@@ -1362,32 +1441,53 @@ def _redact(cfg, text):
     return text
 
 
-def send_alerts(cfg, state, alerts, now, mailer=send_mail):
-    """Mail each alert to the admins and record it once the mailer succeeds.
+def send_alerts(cfg, state, alerts, now, mailer=send_mails):
+    """Mail the alerts to the admins in one batch (one sign-in), and record each
+    once it is sent.
 
-    An alert that could not be sent stays due. All are tried; then GuardError is
-    raised if any failed.
+    An alert that could not be sent stays due, and GuardError is raised. A
+    refused sign-in holds back all mail for MAIL_HOLD; while it is held back
+    nothing is tried and GuardError is raised on every call, even with no alert
+    due, so each run in that hour fails where the watchdog can see it.
     """
-    failed = 0
-    reasons = set()
-    for alert in alerts:
-        try:
-            mailer(cfg, cfg.admin_emails,
-                   _redact(cfg, alert.subject), _redact(cfg, alert.body))
-        except Exception as error:
-            failed += 1
-            # Only a GuardError's message is known to hold no secret.
-            reasons.add(str(error) if isinstance(error, GuardError)
-                        else type(error).__name__)
+    alerts = list(alerts)
+    held = _mail_held(state, now)
+    if held is not None:
+        raise GuardError(
+            "%d of %d alerts were not sent: mail is held back until %s after the SMTP "
+            "server refused the sign-in" % (len(alerts), len(alerts), held.isoformat()))
+    if not alerts:
+        return
+    mails = [Mail(list(cfg.admin_emails), _redact(cfg, alert.subject),
+                  _redact(cfg, alert.body)) for alert in alerts]
+    results, reason = None, None
+    try:
+        results = mailer(cfg, mails)
+    except MailAuthError as error:
+        _hold_mail(state, now)
+        reason = "%s; no mail is sent for an hour" % error
+    except Exception as error:
+        # Only a GuardError's message is known to hold no secret.
+        reason = str(error) if isinstance(error, GuardError) else type(error).__name__
+    if reason is None and not (isinstance(results, list) and len(results) == len(mails)):
+        results, reason = None, "the mailer gave no result for each mail"
+    # Raised outside the handlers, so no chained traceback can show a secret.
+    if results is None:
+        raise GuardError("%d of %d alerts were not sent: %s" % (
+            len(alerts), len(alerts), reason))
+    failed = set()
+    for alert, problem in zip(alerts, results):
+        if problem is not None:
+            failed.add("could not send mail: %s" % problem)
             continue
         state["alerts"][alert.key] = now.isoformat()
         for incident in state["incidents"]:
             if alert.key == "incident:%s" % incident["id"] and incident["alerted"] is None:
                 incident["alerted"] = now.isoformat()
-    # Raised outside the handler, so no chained traceback can show a secret.
-    if failed:
+    count = sum(problem is not None for problem in results)
+    if count:
         raise GuardError("%d of %d alerts were not sent: %s" % (
-            failed, len(alerts), "; ".join(sorted(reasons))))
+            count, len(alerts), "; ".join(sorted(failed))))
 
 
 # ---- Docker log ----
@@ -1650,7 +1750,7 @@ def _retry_unconfirmed(cfg, state, api, now, mailer, persist, tried):
 
 
 def run(cfg, state_path, status_path, now, api, runner=subprocess.run,
-        resolve=socket.gethostbyname_ex, mailer=send_mail):
+        resolve=socket.gethostbyname_ex, mailer=send_mails):
     """One guard run. 0 if all went well; 1 otherwise, with a "fail" status.
 
     A failure in one step does not stop the later ones. The cursor moves on only
@@ -1785,7 +1885,7 @@ def _command_run(config_path, now):
     directory = Path(cfg.state_dir)
     return run(cfg, directory / "state.json", directory / "status.json", now,
                StalwartApi(cfg), runner=subprocess.run, resolve=socket.gethostbyname_ex,
-               mailer=send_mail)
+               mailer=send_mails)
 
 
 def _command(args, now):
@@ -1800,7 +1900,7 @@ def _command(args, now):
         state = load_state(state_path)
         address = args.address.strip().lower()
         if args.command == "pause":
-            done = pause(api, cfg, state, address, args.reason, now, mailer=send_mail,
+            done = pause(api, cfg, state, address, args.reason, now, mailer=send_mails,
                          persist=lambda: save_atomic(state_path, state))
             save_atomic(state_path, state)
             print("paused %s" % address if done else
