@@ -71,9 +71,19 @@ jobs:
       - name: Check DNS, HTTP, content and TLS
         id: probe
         shell: bash
+        env:
+          # Repository variable. Set it to "true" once the mail guard is
+          # installed: from then on a missing status file fails the run.
+          MAIL_GUARD_REQUIRED: ${{ vars.MAIL_GUARD_REQUIRED }}
         run: |
           set -uo pipefail
-          fail() { echo "FAIL: $*" >> /tmp/failures.txt; echo "::error::$*"; }
+          # GitHub runs this with `bash -e`. Every check reports through fail()
+          # and the verdict below ends the step, so an unguarded command that
+          # fails (a grep with no match, a pipeline under pipefail) must not end
+          # the step before the summary is written and the later checks run.
+          set +e
+          failures=0
+          fail() { failures=$((failures + 1)); echo "FAIL: $*" >> /tmp/failures.txt; echo "::error::$*"; }
           : > /tmp/failures.txt
 
           # ---- 1. DNS: the apex must still point at the VPS ----------------
@@ -147,8 +157,10 @@ jobs:
                 | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
           if [ -z "$end" ]; then
             fail "could not read the TLS certificate for $APEX"
+          elif ! end_s=$(date -d "$end" +%s 2>/dev/null) || [ -z "$end_s" ]; then
+            fail "could not read the TLS certificate expiry date for $APEX ($end)"
           else
-            days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
+            days=$(( ( end_s - $(date +%s) ) / 86400 ))
             echo "cert expires in $days day(s) ($end)"
             if [ "$days" -lt "$CERT_MIN_DAYS" ]; then
               fail "TLS certificate for $APEX expires in $days day(s) -- automatic renewal is not working"
@@ -162,9 +174,11 @@ jobs:
           # IP and publishes a status file with no addresses or secrets. The
           # file is untrusted here: jq reduces it to a few cleaned, length-capped
           # fields (no newlines, "@", "%", "#" or backticks) before bash reads it.
-          # `|| true`: the runner's bash exits on error, and curl's own "000"
-          # already reports a connection failure.
-          mg_code=$(curl -sS -o /tmp/mailguard.json -w '%{http_code}' --max-time 25 --max-filesize 65536 "https://$APEX/.well-known/murzak-mail-guard.json" 2>/dev/null) || true
+          # curl's own "000" already reports a connection failure.
+          # Until the repository variable MAIL_GUARD_REQUIRED is "true", a status
+          # that is not deployed (404, or the app's own page) is only a warning;
+          # after that it is a failure.
+          mg_code=$(curl -sS -o /tmp/mailguard.json -w '%{http_code}' --max-time 25 --max-filesize 65536 "https://$APEX/.well-known/murzak-mail-guard.json" 2>/dev/null)
           mg_code=${mg_code:-000}
           mg_filter='
             def clean($n): tostring | gsub("[^A-Za-z0-9 .,;:_()+-]"; " ") | .[0:$n];
@@ -179,14 +193,22 @@ jobs:
                | select(.value == "listed" or .value == "unknown")
                | .value + "\t" + (.key | clean(60)))
             else error("unexpected shape") end'
+          mg_required=${MAIL_GUARD_REQUIRED:-}
+          mg_missing() {
+            if [ "$mg_required" = "true" ]; then
+              fail "mail guard status is missing ($1) although MAIL_GUARD_REQUIRED is true"
+            else
+              echo "::warning::mail guard status is not deployed yet ($1); the mail guard is not being checked"
+            fi
+          }
           if [ "$mg_code" = "404" ]; then
-            echo "::warning::mail guard status is not deployed yet (HTTP 404); the mail guard is not being checked"
+            mg_missing "HTTP 404"
           elif [ "$mg_code" != "200" ]; then
             fail "mail guard status returned HTTP $mg_code"
           elif head -c 200 /tmp/mailguard.json 2>/dev/null | grep -qi '<!doctype html' && grep -qF "$BODY_MARKER" /tmp/mailguard.json; then
             # Until nginx has the status location, the app answers this URL
             # with its own page and HTTP 200: the same "not deployed" as a 404.
-            echo "::warning::mail guard status is not deployed yet (the app page answered); the mail guard is not being checked"
+            mg_missing "the app page answered"
           elif ! mg_report=$(jq -r "$mg_filter" /tmp/mailguard.json 2>/dev/null) || [ -z "$mg_report" ]; then
             fail "mail guard status is unreadable (not JSON, or fields missing)"
           else
@@ -231,7 +253,7 @@ jobs:
           fi
 
           # ---- verdict ----------------------------------------------------
-          if [ -s /tmp/failures.txt ]; then
+          if [ "$failures" -gt 0 ] || [ -s /tmp/failures.txt ]; then
             {
               echo "summary<<WATCHDOG_EOF"
               cat /tmp/failures.txt
