@@ -546,12 +546,14 @@ def decide(stats, created_at, cfg, now):
 JMAP_USING = ["urn:ietf:params:jmap:core"]
 HTTP_TIMEOUT = 20
 
-# UNVERIFIED: the brief's first candidate, not yet confirmed live. Run
-# murzak-mail-guard-probe (owner, on the VPS) and set this to its report's
-# "pauseValue" before the guard is deployed. It must turn off emailSend only:
-# the mailbox still signs in and receives.
-PAUSED_PERMISSIONS = {"@type": "Custom", "disabledPermissions": {"emailSend": True}}
+# Verified live 2026-11-26 (murzak-mail-guard-probe on Stalwart v0.16.27):
+# submission is then refused (550 5.7.1) while IMAP sign-in and inbound delivery
+# keep working, and {"@type": "Inherit"} restores sending. The server accepts
+# "Merge" and "Replace" permissions and rejects "Custom".
+PAUSED_PERMISSIONS = {"@type": "Merge", "enabledPermissions": {},
+                      "disabledPermissions": {"emailSend": True}}
 _SEND = "emailSend"
+_KEPT_TYPES = ("Merge", "Replace")  # whose other entries a pause keeps
 
 
 class StalwartError(GuardError):
@@ -561,15 +563,17 @@ class StalwartError(GuardError):
 def paused_permissions(current):
     """The permissions value that pauses a mailbox whose permissions are `current`.
 
-    Custom permissions of the paused value's kind are kept, with emailSend moved
-    to the disabled map; anything else (Inherit, unknown) gives PAUSED_PERMISSIONS.
+    "Merge" and "Replace" permissions keep their other entries, with emailSend
+    moved from the enabled map to the disabled one. Anything else (Inherit, a
+    "Custom" the server would refuse, unknown) gives PAUSED_PERMISSIONS. Only
+    shapes the server accepts come out.
     """
-    if not (isinstance(current, dict) and current.get("@type") == PAUSED_PERMISSIONS["@type"]):
+    if not (isinstance(current, dict) and current.get("@type") in _KEPT_TYPES):
         return copy.deepcopy(PAUSED_PERMISSIONS)
     value = copy.deepcopy(current)
     enabled = value.get("enabledPermissions")
-    if isinstance(enabled, dict):
-        enabled.pop(_SEND, None)
+    value["enabledPermissions"] = dict(enabled) if isinstance(enabled, dict) else {}
+    value["enabledPermissions"].pop(_SEND, None)
     disabled = value.get("disabledPermissions")
     value["disabledPermissions"] = dict(disabled) if isinstance(disabled, dict) else {}
     value["disabledPermissions"][_SEND] = True
@@ -748,7 +752,8 @@ def _new_state():
     return {
         "cursor": None,  # timestamp of the newest log line read
         "counters": {},
-        # address -> {"previous", "reason", "at", "account_id", "confirmed"}
+        # address -> {"previous", "reason", "at", "account_id", "confirmed",
+        #             "created_at" (the account's createdAt, if it had one)}
         "paused": {},
         "incidents": [],
         "runs": 0,
@@ -898,6 +903,22 @@ def _drop_record(state, address, closed_by, now):
         incident["closed_by"] = closed_by
 
 
+def _is_original(record, account):
+    """True when `account` is the one a pause record was made for.
+
+    Stalwart may give a deleted account's id to a new one, so a record also holds
+    the account's createdAt; a record made before that was stored matches by id.
+    """
+    if account is None or account.get("id") != record["account_id"]:
+        return False
+    return "created_at" not in record or record["created_at"] == account.get("createdAt")
+
+
+def _original_exists(api, record):
+    """True while the account a record was made for still exists."""
+    return _is_original(record, api.get_account(record["account_id"]))
+
+
 def _confirm_previous(api, account_id, previous):
     """True only once the account is seen to hold `previous`, restoring it if needed."""
     try:
@@ -936,16 +957,25 @@ def pause(api, cfg, state, address, reason, now, mailer=send_mail, persist=None)
     if account is not None and not account.get("id"):
         raise GuardError("cannot read the account of %s" % address)
     record = state["paused"].get(address)
-    if record is not None and (account is None or account["id"] != record["account_id"]):
-        # Stale only if its account is gone. While that exists, dropping the record
-        # would lose the permissions that bring it back.
-        if api.get_account(record["account_id"]) is not None:
+    if record is not None and not _is_original(record, account):
+        # Stale only if its account is gone (or its id now names a newer account).
+        # While it exists, dropping the record would lose the permissions that
+        # bring it back.
+        if _original_exists(api, record):
             return False
         _drop_record(state, address, GUARD_ACTOR, now)
         save()
     if account is None:
         raise GuardError("no mailbox found for %s" % address)
     account_id = account["id"]
+
+    # A record under this id made for an older account that had it: that one is gone.
+    stale = [other for other, held in state["paused"].items()
+             if held["account_id"] == account_id and not _is_original(held, account)]
+    for other in stale:
+        _drop_record(state, other, GUARD_ACTOR, now)
+    if stale:
+        save()
 
     # One record per account, whichever of its addresses it was made under: a second
     # would save the paused value as "previous".
@@ -972,6 +1002,8 @@ def pause(api, cfg, state, address, reason, now, mailer=send_mail, persist=None)
             "account_id": account_id,
             "confirmed": False,
         }
+        if isinstance(account.get("createdAt"), str):
+            record["created_at"] = account["createdAt"]
     try:
         save()
     except BaseException:
@@ -995,7 +1027,8 @@ def retry_pause(api, cfg, state, address, now, mailer=send_mail, persist=None):
     """Apply an unconfirmed pause record again, through its account id.
 
     True when the pause is now confirmed. A record already confirmed is left
-    alone (False); one whose account no longer exists is closed (False). Unlike
+    alone (False); one whose account no longer exists, or whose id now names a
+    newer account, is closed (False) and that account is never touched. Unlike
     pause, this works after the address has left the account: the notice then
     goes to the account's own address. Raises like pause.
     """
@@ -1004,7 +1037,7 @@ def retry_pause(api, cfg, state, address, now, mailer=send_mail, persist=None):
         return False
     save = persist or (lambda: None)
     account = api.get_account(record["account_id"])
-    if account is None:
+    if not _is_original(record, account):
         _drop_record(state, address, GUARD_ACTOR, now)
         save()
         return False
@@ -1047,6 +1080,7 @@ def unpause(api, state, address, actor, now):
     """Restore the permissions saved by pause and close the incident.
 
     An account that no longer exists has nothing to restore: its record is cleared.
+    So is one whose id now names a newer account, which is never touched.
     Raises GuardError if the address is not paused. When the account cannot be
     looked up or restored, the record and the incident stay as they were.
     """
@@ -1054,7 +1088,7 @@ def unpause(api, state, address, actor, now):
     record = state["paused"].get(address)
     if record is None:
         raise GuardError("%s is not paused" % address)
-    if api.get_account(record["account_id"]) is not None:
+    if _original_exists(api, record):
         api.set_permissions(record["account_id"], record["previous"])
     _drop_record(state, address, actor, now)
 

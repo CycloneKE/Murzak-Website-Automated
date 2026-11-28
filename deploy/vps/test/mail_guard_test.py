@@ -1095,6 +1095,16 @@ class StalwartApiTest(unittest.TestCase):
         self.assertIsNone(api.find_account("info@client.invalid"))  # alias is on the other domain
         self.assertIsNone(api.find_account("nobody@client.invalid"))
 
+    def test_find_account_matches_the_live_alias_shape(self):  # R59
+        fake = FakeStalwart([
+            account("a1", "owner@client.invalid", aliases={"0": {
+                "enabled": True, "name": "guardalias", "domainId": "c", "description": None}},
+                **{"@type": "User"}),
+        ])
+        api = self.api(fake)
+        self.assertEqual(api.find_account("GuardAlias@client.invalid")["id"], "a1")
+        self.assertIsNone(api.find_account("guardalias@platform.invalid"))
+
     def test_find_account_accepts_alias_list_and_address_strings(self):
         fake = FakeStalwart([
             account("a1", "one@client.invalid", aliases=[{"name": "two", "domainId": "c"}]),
@@ -1149,7 +1159,7 @@ class StalwartApiTest(unittest.TestCase):
             return result
 
         fake.answer = answer
-        value = {"@type": "Custom", "disabledPermissions": {"emailSend": True}}
+        value = {"@type": "Merge", "disabledPermissions": {"emailSend": True}}
         self.api(fake).set_permissions("a1", value)  # does not raise
 
     def test_api_key_never_in_error_message(self):
@@ -1230,10 +1240,39 @@ class PausedPermissionsTest(unittest.TestCase):
         self.assertIn("emailSend", current["enabledPermissions"])  # input untouched
 
 
+    def test_paused_value_is_the_live_verified_merge_value(self):  # R58
+        self.assertEqual(guard.PAUSED_PERMISSIONS, {
+            "@type": "Merge", "enabledPermissions": {},
+            "disabledPermissions": {"emailSend": True}})
+
+    def test_only_shapes_the_server_accepts(self):  # R58: "Custom" is rejected
+        for current in (INHERIT, {"@type": "Custom", "disabledPermissions": {"x": True}},
+                        {"@type": "Merge"}, {"@type": "Replace"}, {}, None, "Inherit",
+                        {"@type": "Merge", "enabledPermissions": [], "disabledPermissions": 3}):
+            value = guard.paused_permissions(current)
+            self.assertIn(value["@type"], ("Merge", "Replace"), current)
+            self.assertEqual(value["disabledPermissions"].get("emailSend"), True, current)
+            self.assertIsInstance(value["enabledPermissions"], dict, current)
+            self.assertNotIn("emailSend", value["enabledPermissions"], current)
+
+    def test_custom_current_gives_the_paused_value(self):
+        current = {"@type": "Custom", "enabledPermissions": {"jmapEmailGet": True}}
+        self.assertEqual(guard.paused_permissions(current), guard.PAUSED_PERMISSIONS)
+
+    def test_replace_moves_email_send_to_disabled(self):  # R58
+        current = {"@type": "Replace",
+                   "enabledPermissions": {"emailSend": True, "authenticate": True},
+                   "disabledPermissions": {}}
+        self.assertEqual(guard.paused_permissions(current), {
+            "@type": "Replace", "enabledPermissions": {"authenticate": True},
+            "disabledPermissions": {"emailSend": True}})
+        self.assertIn("emailSend", current["enabledPermissions"])  # input untouched
+
+
 # ---- State, mail, pause and unpause ----
 
 SMTP_PASSWORD = "fake-smtp-password-9f2a"
-CUSTOM = {"@type": "Custom", "enabledPermissions": {"jmapEmailGet": True},
+CUSTOM = {"@type": "Merge", "enabledPermissions": {"jmapEmailGet": True},
           "disabledPermissions": {"interactAi": True}}
 LATER = NOW + timedelta(hours=2)
 
@@ -1478,7 +1517,8 @@ class PauseTest(PauseTestCase):
         self.assertIs(self.pause("Shop@Client.INVALID "), True)
         self.assertEqual(self.state["paused"], {self.ADDRESS: {
             "previous": INHERIT, "reason": "250 external recipients in 60 min",
-            "at": NOW.isoformat(), "account_id": "a1", "confirmed": True}})
+            "at": NOW.isoformat(), "account_id": "a1", "confirmed": True,
+            "created_at": "2026-11-01T10:00:00Z"}})
         self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
         [incident] = self.state["incidents"]
         self.assertTrue(incident["id"])
@@ -1549,8 +1589,16 @@ class PauseTest(PauseTestCase):
             self.assertIs(self.pause(), False)
             self.assert_untouched()
 
+    def test_live_merge_pause_value_counts_as_already_disabled(self):  # R58
+        for value in (copy.deepcopy(guard.PAUSED_PERMISSIONS),
+                      {"@type": "Merge", "enabledPermissions": {"jmapEmailGet": True},
+                       "disabledPermissions": {"emailSend": True, "interactAi": True}}):
+            self.fake.accounts["a1"]["permissions"] = value
+            self.assertIs(self.pause(), False)
+            self.assert_untouched()
+
     def test_permissions_that_leave_sending_on_are_paused(self):
-        current = {"@type": "Custom", "disabledPermissions": {"emailSend": False}}
+        current = {"@type": "Merge", "disabledPermissions": {"emailSend": False}}
         self.fake.accounts["a1"]["permissions"] = current
         self.assertTrue(self.pause())
         self.assertEqual(self.state["paused"][self.ADDRESS]["previous"], current)
@@ -1849,7 +1897,8 @@ class FailedPauseTest(RecoveryTestCase):
     def assert_kept(self, saved):
         self.assertEqual(self.state["paused"], {self.ADDRESS: {
             "previous": INHERIT, "reason": "250 external recipients in 60 min",
-            "at": NOW.isoformat(), "account_id": "a1", "confirmed": False}})
+            "at": NOW.isoformat(), "account_id": "a1", "confirmed": False,
+            "created_at": "2026-11-01T10:00:00Z"}})
         [incident] = self.state["incidents"]
         self.assertEqual(incident, {
             "id": incident["id"], "type": "pause", "address": self.ADDRESS,
@@ -1898,7 +1947,9 @@ class FailedPauseTest(RecoveryTestCase):
 
 class UnconfirmedRecordTest(RecoveryTestCase):
     def assert_confirmed(self, previous):
-        record = self.state["paused"][self.ADDRESS]
+        record = dict(self.state["paused"][self.ADDRESS])
+        # absent on a record made before createdAt was stored (R61)
+        self.assertIn(record.pop("created_at", None), (None, "2026-11-01T10:00:00Z"))
         self.assertEqual(record, {
             "previous": previous, "reason": "first reason", "at": NOW.isoformat(),
             "account_id": "a1", "confirmed": True})
@@ -2146,6 +2197,79 @@ class StaleRecordTest(RecoveryTestCase):
             with self.assertRaises(guard.StalwartError):
                 self.pause(now=LATER)
             self.assertEqual(self.state, before)
+
+
+class ReusedIdTest(RecoveryTestCase):
+    """R61: a record's account id may come back for a different, newer account."""
+
+    ORIGINAL = "2026-11-01T10:00:00Z"  # the createdAt account() gives
+    NEWER = "2026-11-20T09:00:00Z"
+
+    def reuse_id(self, address=PauseTestCase.ADDRESS):
+        """a1 was deleted and its id given to a new customer's mailbox."""
+        self.fake.accounts["a1"] = account("a1", address, createdAt=self.NEWER,
+                                           permissions=copy.deepcopy(CUSTOM))
+
+    def record(self, confirmed, address=PauseTestCase.ADDRESS, created_at=ORIGINAL):
+        self.state["paused"][address] = {
+            "previous": dict(INHERIT), "reason": "first reason", "at": NOW.isoformat(),
+            "account_id": "a1", "confirmed": confirmed, "created_at": created_at}
+        guard._ensure_incident(self.state, address, "first reason", NOW)
+
+    def test_new_record_stores_created_at(self):
+        self.assertTrue(self.pause())
+        self.assertEqual(self.state["paused"][self.ADDRESS]["created_at"], self.ORIGINAL)
+
+    def test_retry_never_touches_an_account_that_reused_the_id(self):
+        self.record(confirmed=False, address="sales@client.invalid")
+        self.reuse_id("newcustomer@client.invalid")
+        self.assertIs(guard.retry_pause(self.api, self.cfg, self.state,
+                                        "sales@client.invalid", NOW, mailer=self.mailer), False)
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+        self.assertEqual(self.permissions(), CUSTOM)
+        self.assertEqual(self.state["paused"], {})
+        self.assertEqual(self.open_incidents(), [])
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_retry_of_an_old_record_without_created_at_still_applies(self):
+        self.unconfirmed()
+        self.assertIs(guard.retry_pause(self.api, self.cfg, self.state, self.ADDRESS, NOW,
+                                        mailer=self.mailer), True)
+        self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
+
+    def test_pause_treats_a_reused_id_record_as_gone(self):
+        self.record(confirmed=True)
+        self.reuse_id()  # same address, same id, newer mailbox
+        self.assertIs(self.pause(), True)
+        record = self.state["paused"][self.ADDRESS]
+        self.assertEqual(record["previous"], CUSTOM)  # the new account's own permissions
+        self.assertEqual(record["created_at"], self.NEWER)
+        self.assertEqual(self.permissions(), guard.paused_permissions(CUSTOM))
+        [incident] = self.open_incidents()
+        self.assertEqual(incident["reason"], "250 external recipients in 60 min")
+
+    def test_unconfirmed_record_is_not_reapplied_to_a_reused_id(self):
+        self.record(confirmed=False, address="sales@client.invalid")
+        self.reuse_id()
+        self.assertIs(self.pause(), True)
+        self.assertNotIn("sales@client.invalid", self.state["paused"])
+        self.assertEqual(self.state["paused"][self.ADDRESS]["previous"], CUSTOM)
+
+    def test_moved_address_record_whose_id_was_reused_is_closed(self):
+        self.record(confirmed=True)
+        self.reuse_id("newcustomer@client.invalid")
+        self.fake.accounts["a7"] = account("a7", self.ADDRESS)
+        self.assertIs(self.pause(), True)  # the address's current holder is paused
+        self.assertEqual(self.state["paused"][self.ADDRESS]["account_id"], "a7")
+        self.assertEqual(self.permissions(), CUSTOM)  # a1 untouched
+
+    def test_unpause_never_restores_onto_a_reused_id(self):
+        self.record(confirmed=True)
+        self.reuse_id("newcustomer@client.invalid")
+        guard.unpause(self.api, self.state, self.ADDRESS, "alice", NOW)
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+        self.assertEqual(self.permissions(), CUSTOM)
+        self.assertEqual(self.state["paused"], {})
 
 
 REVERSED_IP = "78.217.124.187"  # 187.124.217.78
@@ -2640,7 +2764,8 @@ BURST = "burst@client.invalid"
 GMAIL_BLOCKED = ("Code: 550, Enhanced code: 5.7.26, Message: This mail has been blocked "
                  "because the sender is unauthenticated")
 STALWART_PS = "coolify-stalwart-x9k2 stalwartlabs/stalwart:v0.16.27\n"
-PAUSED_VALUE = {"@type": "Custom", "disabledPermissions": {"emailSend": True}}
+PAUSED_VALUE = {"@type": "Merge", "enabledPermissions": {},
+                "disabledPermissions": {"emailSend": True}}
 
 
 def burst_lines(sender=BURST, first_qid=7000, count=3, end=RUN_NOW - timedelta(minutes=5)):
