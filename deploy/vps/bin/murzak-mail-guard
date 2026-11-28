@@ -935,11 +935,14 @@ def _is_original(record, account):
     """True when `account` is the one a pause record was made for.
 
     Stalwart may give a deleted account's id to a new one, so a record also holds
-    the account's createdAt; a record made before that was stored matches by id.
+    the account's createdAt. Only a readable createdAt at a different instant
+    shows a different account: one written differently (".000Z", "+00:00"), or
+    missing or unreadable on either side, matches by id.
     """
     if account is None or account.get("id") != record["account_id"]:
         return False
-    return "created_at" not in record or record["created_at"] == account.get("createdAt")
+    saved, found = _aware(record.get("created_at")), _aware(account.get("createdAt"))
+    return saved is None or found is None or saved == found
 
 
 def _original_exists(api, record):
@@ -1107,18 +1110,21 @@ def _apply_pause(api, cfg, state, key, record, now, mailer, save, notify):
 def unpause(api, state, address, actor, now):
     """Restore the permissions saved by pause and close the incident.
 
-    An account that no longer exists has nothing to restore: its record is cleared.
-    So is one whose id now names a newer account, which is never touched.
-    Raises GuardError if the address is not paused. When the account cannot be
-    looked up or restored, the record and the incident stay as they were.
+    True when the permissions were restored. False when there was nothing to
+    restore: the account no longer exists, or its id now names a newer account
+    (never touched); the record is cleared all the same. Raises GuardError if
+    the address is not paused. When the account cannot be looked up or restored,
+    the record and the incident stay as they were.
     """
     address = address.strip().lower()
     record = state["paused"].get(address)
     if record is None:
         raise GuardError("%s is not paused" % address)
-    if _original_exists(api, record):
+    restored = _original_exists(api, record)
+    if restored:
         api.set_permissions(record["account_id"], record["previous"])
     _drop_record(state, address, actor, now)
+    return restored
 
 
 # ---- Blocklists ----
@@ -1759,8 +1765,14 @@ def _command(args, now):
                   "%s was not paused: it is already paused or cannot send" % address)
         else:
             actor = os.environ.get("SUDO_USER") or os.environ.get("USER") or "unknown"
-            unpause(api, state, address, actor, now)
+            restored = unpause(api, state, address, actor, now)
             save_atomic(state_path, state)
+            if not restored:
+                print("murzak-mail-guard: %s: permissions NOT restored. Its mailbox no "
+                      "longer exists, or its id now belongs to a different mailbox; the "
+                      "pause record was cleared. Check the address in the Stalwart web "
+                      "admin." % address, file=sys.stderr)
+                return 1
             print("unpaused %s (by %s)" % (address, actor))
     return 0
 

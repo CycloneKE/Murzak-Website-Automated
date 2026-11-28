@@ -1783,7 +1783,7 @@ class UnpauseTest(PauseTestCase):
         ):
             self.pause(address)
             self.assertNotEqual(self.permissions(ident), previous)
-            self.assertIsNone(self.unpause(address.upper() + " "))
+            self.assertIs(self.unpause(address.upper() + " "), True)
             self.assertEqual(self.permissions(ident), previous)
             self.assertEqual(self.fake.calls("x:Account/set")[-1],
                              {"update": {ident: {"permissions": previous}}})
@@ -2215,8 +2215,8 @@ class StaleRecordTest(RecoveryTestCase):
     def test_unpause_of_a_deleted_account_clears_the_record(self):
         self.pause()
         del self.fake.accounts["a1"]
-        self.assertIsNone(
-            guard.unpause(self.api, self.state, self.ADDRESS, "owner", LATER))
+        self.assertIs(
+            guard.unpause(self.api, self.state, self.ADDRESS, "owner", LATER), False)
         self.assertEqual(self.state["paused"], {})
         [incident] = self.state["incidents"]
         self.assertEqual(incident["closed"], LATER.isoformat())
@@ -2311,10 +2311,54 @@ class ReusedIdTest(RecoveryTestCase):
     def test_unpause_never_restores_onto_a_reused_id(self):
         self.record(confirmed=True)
         self.reuse_id("newcustomer@client.invalid")
-        guard.unpause(self.api, self.state, self.ADDRESS, "alice", NOW)
+        self.assertIs(guard.unpause(self.api, self.state, self.ADDRESS, "alice", NOW), False)
         self.assertEqual(self.fake.calls("x:Account/set"), [])
         self.assertEqual(self.permissions(), CUSTOM)
         self.assertEqual(self.state["paused"], {})
+
+    def test_unpause_of_a_deleted_account_says_nothing_was_restored(self):  # F2
+        self.record(confirmed=True)
+        del self.fake.accounts["a1"]
+        self.assertIs(guard.unpause(self.api, self.state, self.ADDRESS, "alice", NOW), False)
+        self.assertEqual(self.state["paused"], {})
+        self.assertEqual(self.open_incidents(), [])
+
+    # F2: createdAt is compared as an instant; a missing or unreadable one is no
+    # evidence of a different account.
+    SAME_INSTANTS = ("2026-11-01T10:00:00.000Z", "2026-11-01T10:00:00+00:00",
+                     "2026-11-01T13:00:00+03:00", "2026-11-01T10:00:00")
+
+    def test_same_instant_written_differently_is_the_same_account(self):
+        for written in self.SAME_INSTANTS:
+            self.state = empty_state()
+            self.fake.accounts["a1"]["createdAt"] = written
+            self.fake.accounts["a1"]["permissions"] = guard.paused_permissions(INHERIT)
+            self.record(confirmed=True)
+            self.assertIs(self.pause(), False, written)  # still paused: not forgotten
+            self.assertIn(self.ADDRESS, self.state["paused"])
+            self.assertIs(guard.unpause(self.api, self.state, self.ADDRESS, "alice", NOW),
+                          True, written)
+            self.assertEqual(self.permissions(), INHERIT)
+
+    def test_missing_or_unreadable_created_at_is_the_same_account(self):
+        for saved, found in ((self.ORIGINAL, None), (self.ORIGINAL, "yesterday"),
+                             (self.ORIGINAL, 12345), ("garbled", self.NEWER),
+                             (None, self.NEWER)):
+            self.state = empty_state()
+            self.fake.accounts["a1"] = account("a1", self.ADDRESS, createdAt=found,
+                                               permissions=guard.paused_permissions(INHERIT))
+            self.record(confirmed=True, created_at=saved)
+            self.assertIs(self.pause(), False, (saved, found))
+            self.assertIs(guard.unpause(self.api, self.state, self.ADDRESS, "alice", NOW),
+                          True, (saved, found))
+            self.assertEqual(self.permissions(), INHERIT)
+
+    def test_retry_applies_when_created_at_is_written_differently(self):
+        self.fake.accounts["a1"]["createdAt"] = self.SAME_INSTANTS[0]
+        self.record(confirmed=False)
+        self.assertIs(guard.retry_pause(self.api, self.cfg, self.state, self.ADDRESS, NOW,
+                                        mailer=self.mailer), True)
+        self.assertEqual(self.permissions(), guard.paused_permissions(INHERIT))
 
 
 REVERSED_IP = "78.217.124.187"  # 187.124.217.78
@@ -3374,6 +3418,20 @@ class CliTest(CliTestCase):
             os.environ.pop("SUDO_USER", None)
             self.assertEqual(self.main("unpause", BURST), 0)
         self.assertEqual(self.saved()["incidents"][0]["closed_by"], "bob")
+
+    def test_cli_unpause_that_restores_nothing_says_so_and_exits_1(self):  # F2
+        for change in ("delete", "reuse"):
+            self.paused_record()
+            if change == "delete":
+                del self.fake.accounts["b1"]
+            else:
+                self.fake.accounts["b1"]["createdAt"] = "2026-11-20T09:00:00Z"
+            self.out, self.err = io.StringIO(), io.StringIO()
+            self.assertEqual(self.main("unpause", BURST), 1, change)
+            self.assertNotIn("unpaused", self.out.getvalue() + self.err.getvalue())
+            self.assertIn("NOT restored", self.err.getvalue())
+            self.assertEqual(self.saved()["paused"], {})
+            self.fake.accounts["b1"] = account("b1", BURST)
 
     def test_cli_unpause_of_unpaused_address_exits_1(self):
         self.assertEqual(self.main("unpause", BURST), 1)
