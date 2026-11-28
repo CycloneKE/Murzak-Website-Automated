@@ -1,0 +1,26 @@
+[Unit]
+Description=Pause mailboxes that abuse the shared mail sending IP
+Documentation=https://github.com/CycloneKE/murzaktech.com/blob/master/deploy/vps/README.md
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=oneshot
+# flock -n: a second run started under this lock fails at once instead of
+# overlapping. The script also takes its own lock in the state directory, which
+# covers run, pause and unpause typed by hand.
+ExecStart=/usr/bin/flock -n /run/murzak-mail-guard.lock /usr/local/bin/murzak-mail-guard run
+
+# Every docker, API, DNS and SMTP call has its own timeout; this only ends a run
+# that is truly hung.
+TimeoutStartSec=900
+
+# A failed run exits 1 and must show as failed. It is also reported in
+# status.json, and the next timer tick tries again.
+
+# Needs root: reads /etc/murzak/mail-guard.env (0600), writes
+# /var/lib/murzak/mail-guard and reads the Stalwart log over the docker socket.
+User=root
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true

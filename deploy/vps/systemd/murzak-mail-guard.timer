@@ -1,0 +1,16 @@
+[Unit]
+Description=Run the mail guard every 5 minutes
+Documentation=https://github.com/CycloneKE/murzaktech.com/blob/master/deploy/vps/README.md
+
+[Timer]
+# 5 minutes after the previous run was started, which is how fast an abusive
+# mailbox is meant to be stopped. OnBootSec restarts the cycle after a reboot.
+# Persistent= only acts on OnCalendar= timers; no catch-up run is needed, because
+# each run reads the log from where the last one stopped.
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
