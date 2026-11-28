@@ -428,6 +428,8 @@ def is_policy_block(code, details, hostname=""):
 # (key = "queue_id|recipient"), so reading a log line twice counts it once.
 # An ambiguous policy rejection adds only a "policy_only" marker for its message
 # (key = "queue_id|*"); the per-recipient failures come from the DSN lines.
+# "auth_queued" and marker entries carry a sixth item: the sorted recipient
+# domains of their line, which is where a marker's blocked domains come from.
 
 WINDOW = timedelta(minutes=60)
 AUTH_ID_RETENTION = timedelta(days=4)  # the queue retries for 3 days
@@ -444,6 +446,24 @@ class Stats:
     perm_fail: int
     policy_blocks: int  # messages with at least one policy-blocked recipient
     recipients: int  # external recipients submitted
+    policy_domains: int = 0  # distinct recipient domains of the blocked messages
+
+
+def _domains(recipients):
+    return sorted({r.rpartition("@")[2] for r in recipients if "@" in r})
+
+
+def _blocked_domains(counters, sender, entry):
+    """The recipient domains of a policy-flagged entry: its recipient's, or for a
+    marker those of its own line, else of its submission."""
+    queue_id, _, recipient = entry[4].partition("|")
+    if recipient != "*":
+        return {recipient.rpartition("@")[2]}
+    if len(entry) > 5 and entry[5]:
+        return set(entry[5])
+    submitted = next((e for e in counters.get(sender, [])
+                      if e[1] == "auth_queued" and e[4] == queue_id), None)
+    return set(submitted[5]) if submitted is not None and len(submitted) > 5 else set()
 
 
 def add_events(counters, events):
@@ -455,11 +475,13 @@ def add_events(counters, events):
         for entry in entries
     }
 
-    def record(event, kind, key, n_recipients, policy):
+    def record(event, kind, key, n_recipients, policy, domains=None):
         stamp = event.ts.isoformat()
         entry = known.get((event.sender, key))
         if entry is None:
             entry = [stamp, kind, n_recipients, policy, key]
+            if domains is not None:
+                entry.append(domains)
             known[event.sender, key] = entry
             counters.setdefault(event.sender, []).append(entry)
         elif kind != "auth_queued":
@@ -477,7 +499,8 @@ def add_events(counters, events):
             auth_ids.setdefault(event.queue_id, event.ts.isoformat())
             own_domain = event.sender.rpartition("@")[2]
             external = sum(r.rpartition("@")[2] != own_domain for r in event.recipients)
-            record(event, event.kind, event.queue_id, external, False)
+            record(event, event.kind, event.queue_id, external, False,
+                   _domains(event.recipients))
         elif event.queue_name == "remote" and event.queue_id in auth_ids:
             policy = event.kind != "delivered" and is_policy_block(
                 event.code, event.details, event.hostname)
@@ -486,7 +509,8 @@ def add_events(counters, events):
                     key = "%s|%s" % (event.queue_id, recipient)
                     record(event, event.kind, key, 1, policy)
             elif policy:
-                record(event, _POLICY_ONLY, "%s|*" % event.queue_id, 0, True)
+                record(event, _POLICY_ONLY, "%s|*" % event.queue_id, 0, True,
+                       _domains(event.recipients))
 
 
 def prune(counters, now, window):
@@ -518,9 +542,10 @@ def sender_stats(counters, sender, now, unpaused_at=None):
     count, nor do outcomes whose queue time is unknown: a person unpaused the
     sender after that mail, and the queue may keep retrying it for days.
     """
+    sender = sender.lower()
     delivered = perm_fail = recipients = 0
-    blocked_messages = set()
-    for entry in counters.get(sender.lower(), []):
+    blocked_messages, blocked_domains = set(), set()
+    for entry in counters.get(sender, []):
         stamp, kind, n_recipients, policy, key = entry[:5]
         if datetime.fromisoformat(stamp) < now - WINDOW:
             continue
@@ -535,12 +560,14 @@ def sender_stats(counters, sender, now, unpaused_at=None):
         perm_fail += kind == "perm_fail"
         if policy:
             blocked_messages.add(key.partition("|")[0])
+            blocked_domains |= _blocked_domains(counters, sender, entry)
     return Stats(
         attempts=delivered + perm_fail,
         delivered=delivered,
         perm_fail=perm_fail,
         policy_blocks=len(blocked_messages),
         recipients=recipients,
+        policy_domains=len(blocked_domains),
     )
 
 
@@ -553,16 +580,30 @@ class Trigger:
     detail: str  # counts only: no addresses
 
 
-def decide(stats, created_at, cfg, now):
+# Blocks from one receiving domain may be that receiver's own quirk (or a forged
+# reply from a server anyone can run), so the policy trigger needs two.
+POLICY_DOMAINS = 2
+# This many senders over the policy trigger in one run, or the IP on a blocklist,
+# means the shared IP is blocked: the policy trigger then pauses nobody.
+IP_BLOCK_SENDERS = 3
+
+
+def crosses_policy(stats, cfg):
+    """True when a sender's Stats cross the policy-block trigger."""
+    return stats.policy_blocks >= cfg.policy_blocks and stats.policy_domains >= POLICY_DOMAINS
+
+
+def decide(stats, created_at, cfg, now, policy=True):
     """The first trigger one sender's Stats cross, or None.
 
     created_at is when the mailbox was made (aware), or None if unknown, which
-    counts as not young.
+    counts as not young. policy=False leaves out the policy-block trigger.
     """
-    if stats.policy_blocks >= cfg.policy_blocks:
+    if policy and crosses_policy(stats, cfg):
         return Trigger(
             "policy_blocks",
-            "%d messages blocked by policy in 60 min" % stats.policy_blocks)
+            "%d messages to %d recipient domains blocked by policy in 60 min"
+            % (stats.policy_blocks, stats.policy_domains))
     # bounce_min is at least 1, so attempts is not 0 when the division is reached.
     if (stats.perm_fail >= cfg.bounce_min
             and stats.perm_fail / stats.attempts >= cfg.bounce_rate):
@@ -813,6 +854,9 @@ def _new_state():
         # After the SMTP server refuses the guard's sign-in, no mail is sent until
         # then (ISO time), so failed sign-ins cannot get this server's IP banned.
         "mail_held_until": None,
+        # Senders over the policy trigger while the shared IP looks blocked: none
+        # is paused for it; one alert names them (replaced each run).
+        "ip_blocked": [],
     }
 
 
@@ -1370,6 +1414,10 @@ def _incident_alert(key, incident, record):
         "Mail guard%s: %s" % (
             "" if incident["alerted"] is None else " reminder", subject),
         "%s\n\nReason: %s\nSince: %s\n\n"
+        "Mail this sender had already queued is NOT stopped by the pause: it is\n"
+        "still being delivered (and retried for days). Check the Stalwart queue for\n"
+        "this sender and delete it from the queue now (runbook: deploy/vps/README.md,\n"
+        "\"Mail guard\", \"Unpausing a mailbox\").\n\n"
         "Paused mailboxes: sudo murzak-mail-guard status\n"
         "After checking this one: sudo murzak-mail-guard unpause %s\n"
         % (what, incident["reason"], incident["opened"], address))
@@ -1409,6 +1457,22 @@ def alerts_due(state, blocklists, error, now):
                 "The blocklist %s lists our sending IP or domain.\n"
                 "Mail may be refused until it is removed. Find the sender at fault,\n"
                 "then ask the list to remove the entry.\n" % name))
+    blocked = [s for s in state.get("ip_blocked") or [] if isinstance(s, str)]
+    if blocked and _reminder_due(sent.get("ip_blocked"), now):
+        listed = [name for name in IP_LISTS if blocklists.get(name) == "listed"]
+        why = ("our sending IP is listed on %s" % ", ".join(listed) if listed else
+               "%d senders crossed the policy-block limit in the same run" % len(blocked))
+        due.append(Alert(
+            "ip_blocked",
+            "Mail guard%s: the server IP appears to be blocked" % (
+                "" if sent.get("ip_blocked") is None else " reminder"),
+            "Receivers are refusing mail for policy reasons and the cause looks like\n"
+            "the shared sending IP, not one mailbox: %s.\n\n"
+            "The guard paused nobody for policy blocks (other limits still pause).\n"
+            "Senders over the policy-block limit:\n%s\n\n"
+            "Check the blocklists and recent bulk mail. If one sender is at fault,\n"
+            "pause it by hand: sudo murzak-mail-guard pause ADDRESS --reason <text>\n"
+            % (why, "\n".join("  " + s for s in blocked))))
     for address, trigger in state["exempt_hits"].items():
         key = "exempt:%s:%s" % (address, trigger)
         if _reminder_due(sent.get(key), now):
@@ -1690,10 +1754,19 @@ def _handle_senders(cfg, state, api, now, mailer, persist):
     counters = state["counters"]
     exempt_hits, failed = {}, {}
     errors, tried = [], set()
-    for sender in sorted(key for key in counters if key != _AUTH_IDS):
-        stats = sender_stats(counters, sender, now,
-                             unpaused_at=_aware(state["unpaused"].get(sender)))
-        trigger = decide(stats, None, cfg, now)
+    every = {sender: sender_stats(counters, sender, now,
+                                  unpaused_at=_aware(state["unpaused"].get(sender)))
+             for sender in sorted(key for key in counters if key != _AUTH_IDS)}
+    # Many senders blocked at once, or the IP listed, is the shared IP being
+    # blocked: pausing them would not help, and would stop legitimate mail.
+    over = [s for s, stats in every.items()
+            if crosses_policy(stats, cfg) and not is_exempt(s, cfg)]
+    lists = state["blocklists"] if isinstance(state["blocklists"], dict) else {}
+    ip_listed = any(lists.get(name) == "listed" for name in IP_LISTS)
+    ip_blocked = bool(over) and (len(over) >= IP_BLOCK_SENDERS or ip_listed)
+    state["ip_blocked"] = over if ip_blocked else []
+    for sender, stats in every.items():
+        trigger = decide(stats, None, cfg, now, policy=not ip_blocked)
         maybe_young = cfg.young_days > 0 and stats.recipients >= cfg.young_volume_per_hour
         if trigger is None and not maybe_young:
             continue  # cannot cross a trigger: no lookup
@@ -1709,7 +1782,8 @@ def _handle_senders(cfg, state, api, now, mailer, persist):
                 if trigger is not None:
                     exempt_hits[sender] = name  # nothing to pause
                 continue
-            trigger = decide(stats, _aware(account.get("createdAt")), cfg, now)
+            trigger = decide(stats, _aware(account.get("createdAt")), cfg, now,
+                             policy=not ip_blocked)
             if trigger is None:
                 continue
             name = trigger.name

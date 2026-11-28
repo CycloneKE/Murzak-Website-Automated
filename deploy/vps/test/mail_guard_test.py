@@ -376,6 +376,22 @@ class PolicyBlockTest(unittest.TestCase):
 
 
 class CountersTest(unittest.TestCase):
+    def test_policy_domains_are_the_domains_of_blocked_recipients(self):  # F6a
+        lines = []
+        for qid, recipient in ((1, "a@one.invalid"), (2, "b@one.invalid"), (3, "c@ONE.invalid")):
+            lines += [queued(qid, "s@x.invalid", [recipient]),
+                      outcome("delivery.message-rejected", qid, "s@x.invalid", recipient,
+                              code=550, details="rejected as spam")]
+        lines += [queued(4, "s@x.invalid", ["d@two.invalid"]),
+                  outcome("delivery.delivered", 4, "s@x.invalid", "d@two.invalid")]
+        stats = guard.sender_stats(counted(*lines), "s@x.invalid", NOW)
+        self.assertEqual((stats.policy_blocks, stats.policy_domains), (3, 1))
+        lines += [queued(5, "s@x.invalid", ["e@two.invalid"]),
+                  outcome("delivery.message-rejected", 5, "s@x.invalid", "e@two.invalid",
+                          code=550, details="rejected as spam")]
+        stats = guard.sender_stats(counted(*lines), "s@x.invalid", NOW)
+        self.assertEqual((stats.policy_blocks, stats.policy_domains), (4, 2))
+
     def test_messages_queued_up_to_an_unpause_never_count(self):  # F1
         unpaused = NOW
         old, new = NOW - timedelta(minutes=10), NOW + timedelta(minutes=1)
@@ -487,7 +503,8 @@ class CountersTest(unittest.TestCase):
         when = datetime(2026, 10, 31, 16, 31, tzinfo=timezone.utc)
         self.assertEqual(
             guard.sender_stats(counters, "sender1@platform.invalid", when),
-            guard.Stats(attempts=1, delivered=0, perm_fail=1, policy_blocks=1, recipients=1),
+            guard.Stats(attempts=1, delivered=0, perm_fail=1, policy_blocks=1, recipients=1,
+                        policy_domains=1),
         )
 
     def entry_after(self, *outcomes):
@@ -563,7 +580,8 @@ class CountersTest(unittest.TestCase):
         ]
         self.assertEqual(
             guard.sender_stats(counted(*lines), "a@x.invalid", NOW),
-            guard.Stats(attempts=4, delivered=1, perm_fail=3, policy_blocks=1, recipients=5),
+            guard.Stats(attempts=4, delivered=1, perm_fail=3, policy_blocks=1, recipients=5,
+                        policy_domains=1),
         )
 
     def test_unknown_sender_has_empty_stats(self):
@@ -642,7 +660,8 @@ class AmbiguousRejectionTest(unittest.TestCase):
             self.assertEqual((marker[0], marker[2], marker[3]), (NOW.isoformat(), 0, True))
             self.assertEqual(
                 self.stats(counters),
-                guard.Stats(attempts=0, delivered=0, perm_fail=0, policy_blocks=1, recipients=2),
+                guard.Stats(attempts=0, delivered=0, perm_fail=0, policy_blocks=1, recipients=2,
+                            policy_domains=2),
             )
 
     def test_other_rejection_records_nothing(self):
@@ -659,7 +678,8 @@ class AmbiguousRejectionTest(unittest.TestCase):
                           details="blocked") for r in self.BOTH]
         self.assertEqual(
             self.stats(counted(*lines)),
-            guard.Stats(attempts=2, delivered=0, perm_fail=2, policy_blocks=1, recipients=2),
+            guard.Stats(attempts=2, delivered=0, perm_fail=2, policy_blocks=1, recipients=2,
+                        policy_domains=2),
         )
 
     def test_a_delivered_recipient_is_not_overwritten(self):
@@ -698,6 +718,20 @@ class AmbiguousRejectionTest(unittest.TestCase):
             self.assertEqual(self.keys(counters), ["1", "1|b@y.invalid"])
             entry = [e for e in counters["a@x.invalid"] if e[4] == "1|b@y.invalid"][0]
             self.assertEqual(entry[1:4], [kind, 1, True])
+
+    def test_marker_counts_the_domains_its_line_carries(self):  # F6a
+        counters = counted(self.submitted, rejected_without_scalar(self.BOTH))
+        self.assertEqual(self.stats(counters).policy_domains, 2)
+
+    def test_marker_without_domains_takes_them_from_its_submission(self):  # F6a
+        counters = counted(self.submitted, rejected_without_scalar(self.BOTH))
+        for entry in counters["a@x.invalid"]:
+            del entry[5:]  # as saved before domains were kept
+        self.assertEqual(self.stats(counters).policy_domains, 0)  # nothing to go on
+        counters = counted(self.submitted, rejected_without_scalar(self.BOTH))
+        [marker] = [e for e in counters["a@x.invalid"] if e[4] == "1|*"]
+        del marker[5:]
+        self.assertEqual(self.stats(counters).policy_domains, 2)
 
     def test_scalar_to_makes_a_rejection_unambiguous(self):
         line = rejected_without_scalar(self.BOTH).replace(
@@ -969,9 +1003,10 @@ class ExemptTest(unittest.TestCase):
         self.assertTrue(guard.is_exempt("other@client.invalid", cfg))
 
 
-def stats(attempts=0, perm_fail=0, policy_blocks=0, recipients=0):
+def stats(attempts=0, perm_fail=0, policy_blocks=0, recipients=0, policy_domains=2):
     return guard.Stats(attempts=attempts, delivered=attempts - perm_fail, perm_fail=perm_fail,
-                       policy_blocks=policy_blocks, recipients=recipients)
+                       policy_blocks=policy_blocks, recipients=recipients,
+                       policy_domains=policy_domains)
 
 
 class DecideTest(unittest.TestCase):
@@ -992,6 +1027,18 @@ class DecideTest(unittest.TestCase):
 
     def test_three_policy_blocks_fire(self):
         self.assertEqual(self.fired(stats(policy_blocks=3)), "policy_blocks")
+
+    def test_policy_blocks_from_one_recipient_domain_do_not_fire(self):  # F6a
+        self.assertIsNone(self.fired(stats(policy_blocks=30, policy_domains=1)))
+        self.assertIsNone(self.fired(stats(policy_blocks=30, policy_domains=0)))
+        self.assertEqual(self.fired(stats(policy_blocks=3, policy_domains=5)), "policy_blocks")
+
+    def test_policy_trigger_can_be_left_out(self):  # F6b
+        seen = stats(policy_blocks=5, recipients=200)
+        self.assertEqual(guard.decide(seen, self.OLD, make_config(), NOW, policy=False).name,
+                         "volume")
+        self.assertIsNone(guard.decide(stats(policy_blocks=5), self.OLD, make_config(), NOW,
+                                       policy=False))
 
     def test_bounce_rate_at_the_limit_fires(self):
         self.assertEqual(self.fired(stats(attempts=40, perm_fail=10)), "bounce_surge")
@@ -1054,8 +1101,8 @@ class DecideTest(unittest.TestCase):
         cfg = make_config()
         young = self.days_old(1)
         cases = [
-            (stats(policy_blocks=4), self.OLD,
-             "4 messages blocked by policy in 60 min"),
+            (stats(policy_blocks=4, policy_domains=3), self.OLD,
+             "4 messages to 3 recipient domains blocked by policy in 60 min"),
             (stats(attempts=30, perm_fail=12), self.OLD,
              "12 of 30 delivery attempts failed permanently in 60 min"),
             (stats(recipients=75), young,
@@ -1355,7 +1402,7 @@ LATER = NOW + timedelta(hours=2)
 def empty_state():
     return {"cursor": None, "counters": {}, "paused": {}, "incidents": [], "runs": 0,
             "alerts": {}, "exempt_hits": {}, "failed_pauses": {}, "blocklists": {},
-            "unpaused": {}, "mail_held_until": None}
+            "unpaused": {}, "mail_held_until": None, "ip_blocked": []}
 
 
 def shown(error):
@@ -2721,6 +2768,11 @@ class AlertsDueTest(AlertTestCase):
             body = message.get_content()
             self.assertIn(PAUSE_REASON, body)
             self.assertIn("murzak-mail-guard unpause " + self.ADDRESS, body)
+            # F7: what the pause does not stop, and what to do about it now.
+            self.assertIn("already queued", body)
+            self.assertIn("still being delivered", body)
+            self.assertIn("delete it from the queue now", body)
+            self.assertIn("Unpausing a mailbox", body)
         self.assertNotIn("reminder", first["Subject"])
         self.assertIn("reminder", reminder["Subject"])
 
@@ -2984,7 +3036,7 @@ def burst_lines(sender=BURST, first_qid=7000, count=3, end=RUN_NOW - timedelta(m
     for n in range(count):
         qid = str(first_qid + n)
         ts = end - timedelta(minutes=count - n)
-        recipient = "user%d@freemail.invalid" % n
+        recipient = "user%d@freemail%d.invalid" % (n, n % 2)  # two recipient domains
         lines.append(queued(qid, sender, [recipient], ts))
         lines.append(outcome("delivery.message-rejected", qid, sender, recipient, ts,
                              code=550, details=GMAIL_BLOCKED))
@@ -3194,7 +3246,7 @@ class UnpauseMarkerTest(RunTestCase):  # F1
         lines = []
         for n in range(3):
             qid = str(7000 + n)
-            for recipient in ("user%d@freemail.invalid" % n, "late%d@other.invalid" % n):
+            for recipient in ("user%d@freemail%d.invalid" % (n, n % 2), "late%d@other.invalid" % n):
                 lines.append(outcome("delivery.dsn-perm-fail", qid, BURST, recipient, ts,
                                      code=550, details=GMAIL_BLOCKED))
         return lines
@@ -3230,6 +3282,92 @@ class UnpauseMarkerTest(RunTestCase):  # F1
         self.assertIn(BURST, self.saved()["unpaused"])
         self.run_guard([], now=self.UNPAUSED + timedelta(days=4, minutes=1))
         self.assertEqual(self.saved()["unpaused"], {})
+
+
+class PolicyTriggerScopeTest(RunTestCase):  # F6
+    SENDERS = ("s1@client.invalid", "s2@client.invalid", "s3@client.invalid")
+
+    def setUp(self):
+        super().setUp()
+        for n, sender in enumerate(self.SENDERS):
+            self.fake.accounts["s%d" % n] = account("s%d" % n, sender)
+
+    def bursts(self, senders, end=RUN_NOW - timedelta(minutes=5)):
+        lines = []
+        for n, sender in enumerate(senders):
+            lines += burst_lines(sender, first_qid=7000 + 10 * n, end=end)
+        return lines
+
+    def ip_alerts(self):
+        return [m for m in self.admin_mail() if "IP appears to be blocked" in m[1]]
+
+    def test_one_recipient_domain_does_not_pause(self):
+        lines = []
+        for n in range(5):
+            qid, recipient = str(7000 + n), "user%d@onlyone.invalid" % n
+            lines += [queued(qid, BURST, [recipient], RUN_NOW - timedelta(minutes=9 - n)),
+                      outcome("delivery.message-rejected", qid, BURST, recipient,
+                              RUN_NOW - timedelta(minutes=9 - n), code=550,
+                              details=GMAIL_BLOCKED)]
+        self.assertEqual(self.run_guard(lines), 0)
+        self.assertEqual(self.saved()["paused"], {})
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+
+    def test_two_senders_over_the_policy_trigger_are_both_paused(self):
+        self.assertEqual(self.run_guard(self.bursts(self.SENDERS[:2])), 0)
+        self.assertEqual(sorted(self.saved()["paused"]), list(self.SENDERS[:2]))
+        self.assertEqual(self.ip_alerts(), [])
+
+    def test_three_senders_mean_the_ip_is_blocked_and_nobody_is_paused(self):
+        lines = self.bursts(self.SENDERS) + burst_lines("admin@murzaktech.tech", 7100)
+        self.assertEqual(self.run_guard(lines), 0)
+        state = self.saved()
+        self.assertEqual(state["paused"], {})
+        self.assertEqual(self.fake.calls("x:Account/set"), [])
+        self.assertEqual(state["ip_blocked"], list(self.SENDERS))
+        self.assertEqual(state["exempt_hits"], {})
+        [alert] = self.ip_alerts()
+        for sender in self.SENDERS:
+            self.assertIn(sender, alert[2])
+        self.assertIn("paused nobody", alert[2])
+        self.assertEqual(len(self.mail), 1)
+        self.assertNotIn("@", self.status_path.read_text(encoding="utf-8"))
+        # One alert, then a daily reminder.
+        self.run_guard(lines, now=RUN_NOW + timedelta(minutes=5))
+        self.assertEqual(len(self.ip_alerts()), 1)
+        later = RUN_NOW + timedelta(hours=24)
+        self.run_guard(self.bursts(self.SENDERS, end=later - timedelta(minutes=5)), now=later)
+        self.assertEqual(len(self.ip_alerts()), 2)
+        self.assertIn("reminder", self.ip_alerts()[1][1])
+
+    def test_a_listed_ip_means_nobody_is_paused_for_policy_blocks(self):
+        state = guard.load_state(self.state_path)
+        state["runs"] = 1  # no blocklist check this run: the last results stand
+        state["blocklists"] = lists(zen="listed")
+        self.save(state)
+        self.assertEqual(self.run_guard(burst_lines()), 0)
+        self.assertEqual(self.status()["state"], "fail")  # listed
+        self.assertEqual(self.saved()["paused"], {})
+        [alert] = self.ip_alerts()
+        self.assertIn(BURST, alert[2])
+        self.assertIn("zen.spamhaus.org", alert[2])
+
+    def test_a_listed_domain_alone_changes_nothing(self):
+        state = guard.load_state(self.state_path)
+        state["runs"] = 1
+        state["blocklists"] = lists(dbl="listed")
+        self.save(state)
+        self.run_guard(burst_lines())
+        self.assertIn(BURST, self.saved()["paused"])
+        self.assertEqual(self.ip_alerts(), [])
+
+    def test_other_triggers_still_pause_while_the_ip_is_blocked(self):
+        lines = self.bursts(self.SENDERS) + blast_lines(self.SENDERS[0], 200, qid="8000")
+        self.assertEqual(self.run_guard(lines), 0)
+        self.assertEqual(list(self.saved()["paused"]), [self.SENDERS[0]])
+        self.assertIn("external recipients", self.saved()["paused"][self.SENDERS[0]]["reason"])
+        [alert] = self.ip_alerts()
+        self.assertIn(self.SENDERS[0], alert[2])
 
 
 class CursorTest(RunTestCase):
