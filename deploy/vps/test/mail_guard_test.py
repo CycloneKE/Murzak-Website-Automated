@@ -942,6 +942,22 @@ class LoadConfigTest(unittest.TestCase):
         self.assertIn("line 7", str(error))
         self.assert_hidden(error, "hunter2", "secret words", "misplaced-secret", *SECRETS)
 
+    def test_runbook_template_is_accepted(self):  # F5: the README's settings template
+        readme = BIN.parent / "README.md"
+        if not readme.exists():  # on the VPS only bin/ and test/ are copied
+            self.skipTest("deploy/vps/README.md not present")
+        text = readme.read_text(encoding="utf-8").replace("\r\n", "\n")
+        start = text.index("cat > /etc/murzak/mail-guard.env' <<'EOF'\n")
+        template = text[start:].split("\n", 1)[1].split("\nEOF\n", 1)[0]
+        keys = [line.partition("=")[0] for line in template.split("\n")]
+        self.assertIn("ADMIN_EMAILS", keys)
+        self.assertTrue(all(line.endswith("=") for line in template.split("\n")))
+        filled = "\n".join(
+            "%s=%s" % (key, REQUIRED_ENV.get(key, "")) for key in keys) + "\n"
+        cfg = load_env(filled)  # every template key is known; empty means default
+        self.assertEqual(cfg.admin_emails, ["ops@platform.invalid"])
+        self.assertEqual(cfg.policy_blocks, 3)
+
     def test_missing_file_raises_config_error(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(guard.ConfigError):

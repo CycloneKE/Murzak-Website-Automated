@@ -47,8 +47,11 @@ These would make it a failure even if it technically works:
 
 - **Pausing a legitimate small business during normal use.** Thresholds sit well
   above what an SMB mailbox sends.
-- **Ever auto-pausing a platform sender.** admin@, alerts@ and postmaster@ on
-  murzaktech.tech, and Stalwart's own DMARC/TLS report senders, are alert-only.
+- **Ever auto-pausing a platform sender.** Every address at exactly
+  murzaktech.tech (admin@, alerts@, postmaster@ and any other; amended
+  2026-11-28), any account holding one of them as an alias, and Stalwart's own
+  DMARC/TLS report senders, are alert-only. Subdomains such as
+  test.murzaktech.tech are customers' and are not exempt.
 - **Alert storms.** One alert per incident, plus a daily reminder while it is
   unresolved.
 - **Putting client addresses in anything public.** The public status file holds
@@ -156,13 +159,19 @@ alert-only.
 
    | Trigger | Default |
    |---|---|
-   | Policy blocks | ≥ 3 in 60 min |
+   | Policy blocks | ≥ 3 blocked messages in 60 min **and** blocked recipients in ≥ 2 distinct recipient domains (amended 2026-11-28). Not applied when 3 or more non-exempt senders cross it in one run, or an IP blocklist last read "listed": that is the shared IP being blocked, so nobody is paused for it and one alert (daily reminder) names the senders |
    | Bounce surge | ≥ 10 permanent failures **and** ≥ 25 % of attempts, in 60 min |
    | Volume | ≥ 200 external recipients in 60 min (chosen to sit above a 100/h cap; no such cap is applied today, so this is the only hourly volume limit for mailboxes 14 days or older) |
    | Young-mailbox volume | Mailbox under 14 days old (`createdAt`): ≥ 60 recipients in 60 min |
 
    An exempt (platform) sender that crosses a trigger is **alerted, never
-   paused**.
+   paused**. Exempt: the platform senders above, every address whose domain is
+   exactly `GUARD_DOMAIN` (murzaktech.tech), anything in `EXEMPT_SENDERS`, and
+   accounts holding any of these or the Admin role.
+
+   After a person unpauses a mailbox, mail queued at or before the unpause never
+   counts toward a trigger again (the queue keeps retrying it for days), so the
+   unpause is not undone by the next run.
 4. **Pause.**
    1. Save the mailbox's current `permissions`.
    2. Set `emailSend` off for that account through `x:Account/set`.

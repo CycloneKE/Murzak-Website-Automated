@@ -185,8 +185,10 @@ async function provision(job, opts = {}) {
     await store.mergeMailSetup(client, orderName, { stalwartDomainId: d.id });
     const quotaBytes = plan.quotaGb * 1024 ** 3;
     const names = [...new Set([...mailboxes, POSTMASTER])];
-    // No send cap is set here: a Stalwart account has no such property. Abuse is
-    // handled outside the provisioner (see "Mail guard" in deploy/vps/README.md).
+    // No send cap is set here: a Stalwart account has no such property, so nothing
+    // limits how much a new mailbox sends. The mail guard (deploy/vps/README.md,
+    // "Mail guard") only pauses a mailbox after it crosses an abuse limit, and only
+    // once it is installed on the server; mail already queued still goes out.
     for (const localPart of names) {
       await stalwart.ensureAccount({ domainId: d.id, localPart, quotaBytes });
     }

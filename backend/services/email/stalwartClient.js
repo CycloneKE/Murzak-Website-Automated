@@ -16,13 +16,14 @@ const crypto = require("crypto");
  * API_SHAPES: every JMAP method name, argument builder and response parser this
  * module uses. Nothing outside this table knows the wire format.
  *
- * UNVERIFIED-LIVE: confirm against the real server in the Task 15 dry run.
- * Entries marked VERIFIED-LIVE were confirmed on the real server and differ.
+ * Each entry is marked. UNVERIFIED-LIVE: written from documentation and
+ * self-made samples, not yet checked against the real server (confirm in the
+ * Task 15 dry run). VERIFIED-LIVE <date>: checked against the real server; the
+ * entry was changed where the server differed from the original guess.
  * Stalwart 0.16+ removed the REST management API; management is JMAP at
  * POST {STALWART_URL}/jmap with server-object methods prefixed "x:".
- * The argument and response shapes below follow standard JMAP /get and /set
- * semantics and the field names in the Task 3 brief. Stalwart's docs could not be
- * fetched, so none of it is confirmed. accountId is omitted, and so are the
+ * The unverified shapes follow standard JMAP /get and /set semantics and the
+ * field names in the Task 3 brief; Stalwart's docs could not be fetched. accountId is omitted, and so are the
  * exact "x:Domain/get" properties. If any of that differs, only this table changes.
  * Samples these shapes are based on: backend/test/fixtures/stalwart/.
  * ------------------------------------------------------------------------- */

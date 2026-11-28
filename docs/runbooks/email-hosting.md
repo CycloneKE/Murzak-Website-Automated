@@ -191,7 +191,8 @@ and self-made samples, not from the real servers.
       Fix this before the dry run.
       Still to confirm: that `x:Domain/get` returns the domain `description` (the
       `murzak-order:<order>` marker); how a Password credential patch behaves when
-      setting a password; the DKIM record call.
+      setting a password. Once the DKIM read above is fixed, check the new read
+      against the live server too.
 - [ ] **Hostinger DNS zone shapes** for the `webmail` CNAME: GET
       `/api/dns/v1/zones/<zone>` response and the PUT body (`mailDns.js`
       `DNS_SHAPES`). Confirm the CNAME really appears and nothing else changed.

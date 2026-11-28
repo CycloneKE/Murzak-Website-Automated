@@ -600,7 +600,10 @@ never on the live Stalwart:
 Every mailbox sends from one IP, so one hacked or bulk-mailing mailbox can get
 everyone's mail blocklisted. `bin/murzak-mail-guard` runs every 5 minutes, reads
 the Stalwart container's log, and pauses a mailbox that crosses a limit (spam or
-policy blocks, a bounce surge, too many outside recipients). It emails
+policy blocks from at least two receiving domains, a bounce surge, too many
+outside recipients). When several mailboxes are blocked at once, or the IP is on
+a blocklist, the block is the shared IP's, so it pauses nobody for policy blocks
+and sends one alert naming the senders instead. It emails
 `ADMIN_EMAILS`, checks the blocklists every 30 minutes, and writes a public status
 file. Design:
 [`docs/superpowers/specs/2026-11-25-shared-ip-mail-guard-design.md`](../../docs/superpowers/specs/2026-11-25-shared-ip-mail-guard-design.md).
@@ -827,7 +830,11 @@ sudo murzak-mail-guard status
 
 Expected: `set` for `STALWART_URL`, `STALWART_API_KEY`, `ADMIN_EMAILS`,
 `SMTP_HOST`, `SMTP_USER` and `SMTP_PASSWORD`; `600 root`; and `status` prints a
-block of JSON with `"paused": {}` rather than `missing ... in ...`.
+block of JSON with `"paused": {}` rather than an error line (`missing ... in ...`,
+`unknown setting ...`, `remove "export " ...`, `line N is not a KEY=value
+setting`, or `ADMIN_EMAILS must be plain addresses ...`). An error names the key
+or line to fix, never the value: fix that line with `sed` as above (for
+`ADMIN_EMAILS`, write the plain addresses separated by commas, no names).
 
 #### 5. Read-only checks (all must pass)
 
@@ -921,6 +928,71 @@ EOF
 ```
 
 1. Run the send check. Expected: `SENT`.
+   Then, before going on, three checks the guard depends on (they must be done
+   before the timer is enabled):
+
+   a. **A signed-in mailbox cannot send as another address.** The guard counts
+      mail by its envelope sender (`MAIL FROM`); if a mailbox could send as any
+      address, it could hide its abuse under someone else's name. This block signs
+      in as `guardprobe` once (same password prompt), sends one message to a
+      quoted recipient (check c), then tries a different `MAIL FROM`:
+
+      ```bash
+      python3 - <<'EOF'
+      import getpass, smtplib, ssl
+      from email.message import EmailMessage
+      me = "guardprobe@test.murzaktech.tech"
+      other = "not-guardprobe@test.murzaktech.tech"
+      quoted = '"guard quote"@example.com'
+      def message(sender, to):
+          m = EmailMessage()
+          m["From"], m["To"], m["Subject"] = sender, to, "mail guard sender check"
+          m.set_content("sender check")
+          return m.as_bytes()
+      password = getpass.getpass("Password for " + me + ": ")
+      with smtplib.SMTP_SSL("stalwart.cloud.murzaktech.tech", 465, timeout=30,
+                            context=ssl.create_default_context()) as smtp:
+          smtp.login(me, password)
+          for label, sender, to in (("QUOTED RECIPIENT", me, quoted),
+                                    ("OTHER SENDER", other, me)):
+              try:
+                  smtp.sendmail(sender, [to], message(sender, to))
+                  print(label + ": ACCEPTED")
+              except (smtplib.SMTPException, OSError) as error:
+                  print(label + ": REFUSED:", error)
+      EOF
+      ```
+
+      Expected: `QUOTED RECIPIENT: ACCEPTED` and `OTHER SENDER: REFUSED:` (a 5xx
+      saying the sender is not allowed). **If `OTHER SENDER: ACCEPTED`, STOP and
+      report it**: do not enable the timer. (`example.com` accepts no mail, so the
+      quoted message bounces back to `guardprobe`; nothing leaves the server.)
+      If `QUOTED RECIPIENT` is refused, report the error and go on.
+
+   b. **The guard can find Stalwart.** It looks for the one running container
+      of the image `stalwartlabs/stalwart`:
+
+      ```bash
+      sudo docker ps --format '{{.Names}} {{.Image}}'
+      ```
+
+      Expected: exactly one line whose second word is `stalwartlabs/stalwart`
+      with a tag (for example `stalwartlabs/stalwart:v0.16.27`; a leading
+      `docker.io/` is fine). If Stalwart shows as an image id (`sha256:...` or
+      bare hex), under another name, or on two lines, STOP and report the line:
+      every guard run would fail.
+
+   c. **How the log writes quotes.** Show the log line of the quoted message:
+
+      ```bash
+      C=$(sudo docker ps --format '{{.Names}} {{.Image}}' | awk '$2 ~ /stalwartlabs\/stalwart/ {print $1}')
+      sudo docker logs --since 15m "$C" 2>&1 | grep 'queue.authenticated-message-queued' | grep -F 'guard quote' | tail -n 1
+      ```
+
+      Expected: one line in which the recipient reads `\"guard quote\"@example.com`
+      (each quote mark has a backslash before it). If the quote marks appear
+      without backslashes, or no line is shown, report the line (it holds only
+      the throwaway addresses) and go on.
 2. Pause it:
 
    ```bash
@@ -955,7 +1027,8 @@ EOF
    ```
 
    Expected: `unpaused guardprobe@test.murzaktech.tech (by ubuntu)`, `"paused":
-   {}`, and the incident now has a `closed` time and `closed_by`.
+   {}`, the incident now has a `closed` time and `closed_by`, and `unpaused`
+   lists the address (and its alias) with the time.
 7. Run the send check again (`SENT`), and send from webmail (works).
 8. `sudo murzak-mail-guard run; echo "exit $?"`, expected `exit 0` and
    `"pausedCount": 0` in `status.json`.
@@ -1077,6 +1150,28 @@ remove the copied files:
 rm -rf ~/mail-guard
 ```
 
+#### 9. Make the watchdog require the mail guard
+
+Until now the off-box watchdog only warns when the status file is missing. Now
+that it is served, make a missing file a failure, then run the watchdog once by
+hand. This is also the first real run of its status filter. On your computer
+(Windows PowerShell, in the repository folder; this needs the watchdog change to
+be on the default branch, so do it after this branch is merged):
+
+```powershell
+gh variable set MAIL_GUARD_REQUIRED --body true
+gh workflow run uptime-watchdog.yml
+Start-Sleep -Seconds 15
+$run = gh run list --workflow uptime-watchdog.yml --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId'
+gh run watch $run
+gh run view $run --log | Select-String "mail guard"
+```
+
+Expected: the run succeeds and the log has `ok: mail guard state ok, checked at
+...` (or `state warn` while a mailbox is paused). If it says `unreadable`,
+`missing` or `has stopped running`, report the line: the status filter or the
+nginx location is not working.
+
 ### Reading the status
 
 The public file (anyone can read it; it never holds an address):
@@ -1107,6 +1202,19 @@ In the `status` output:
   matching mailbox, or an older pause record). Look by hand.
 - `failed_pauses`: the guard tried to pause and could not. Look at the log, then
   pause by hand.
+- `ip_blocked`: senders over the policy-block limit at a time when the shared IP
+  looked blocked (3 or more of them at once, or the IP listed). None of them was
+  paused for it; the alert "the server IP appears to be blocked" names them.
+  Check the blocklists and recent bulk mail, and pause a sender by hand if it is
+  at fault.
+- `unpaused`: when each address was last unpaused. Mail it queued up to then
+  never counts toward a limit again; the entry is dropped after 4 days.
+- `mail_held_until`: set when the SMTP server refused the guard's sign-in
+  (wrong or expired `SMTP_PASSWORD`). Until then no mail at all is sent (no
+  alerts, no pause notices), so failed sign-ins cannot get this server's IP
+  banned, and every run ends in `fail` ("mail is held back"). Replace the app
+  password (step 4); mail resumes at the first run after that time, at most an
+  hour later. Alerts not sent meanwhile are sent then.
 
 `pause` and `unpause` change `state.json` at once; the public file catches up at
 the next run.
@@ -1118,20 +1226,27 @@ the next run.
    password, remove its app passwords, and check for forwarding or filter rules
    you did not make. If it was a bulk mailing, agree with the customer that it
    stops.
-3. Delete any of its unwanted mail still queued in the Stalwart web admin. A pause
-   stops new sending; the guard does not touch the queue.
-4. **Wait until at least 60 minutes after the pause.** The guard judges the last
-   60 minutes, and unpausing does not clear that history: unpause sooner and the
-   next run can pause the mailbox again. If it is paused again later than that,
-   queued mail is still failing, or the abuse has not stopped.
-5. Unpause, replacing `ADDRESS` with the address exactly as listed under
+3. **Delete its unwanted mail still queued, now,** in the Stalwart web admin
+   (the queue, filtered by this sender). A pause stops new sending only: mail
+   already queued is still delivered and retried for days, and the guard does
+   not touch the queue. The pause alert says this too.
+4. Unpause, replacing `ADDRESS` with the address exactly as listed under
    `paused` (another alias of the same mailbox answers "is not paused"):
 
    ```bash
    sudo murzak-mail-guard unpause ADDRESS
    ```
 
-   It puts back the permissions the mailbox had before and records who ran it.
+   It puts back the permissions the mailbox had before, records who ran it, and
+   records the time for every address of the mailbox: mail queued up to that
+   time never counts toward a limit again, so the next run does not pause it
+   again for what you just looked at. If it is paused again later, it sent new
+   mail that crossed a limit.
+
+   If it prints `permissions NOT restored` (exit 1) instead of `unpaused ...`,
+   the mailbox no longer exists, or its id now belongs to a different mailbox.
+   The pause record is cleared, but nothing was switched back on: check the
+   address in the Stalwart web admin.
 
 To pause a mailbox by hand, with your own words after `--reason`:
 
@@ -1141,7 +1256,10 @@ sudo murzak-mail-guard pause ADDRESS --reason "why"
 
 ### Turning it off or removing it
 
-1. Stop new runs: `sudo systemctl disable --now murzak-mail-guard.timer`. Check
+1. Stop new runs: `sudo systemctl disable --now murzak-mail-guard.timer`. If
+   step 9 was done, also run `gh variable set MAIL_GUARD_REQUIRED --body false`
+   on your computer, or the watchdog fails once the status is 20 minutes old
+   (with the timer off it does so anyway: `checkedAt` stops moving). Check
    `systemctl is-active murzak-mail-guard.service`; if it says `activating`, wait
    for that run to finish. Stopping here is enough to switch the guard off. Paused
    mailboxes stay paused, and `checkedAt` stops moving.

@@ -17,16 +17,16 @@
 - **Config:** `/etc/murzak/mail-guard.env`, root, mode 600. **This one file holds the Stalwart credentials** (`STALWART_URL`, `STALWART_API_KEY`, `STALWART_AUTH`, `STALWART_API_USER`), because `/etc/murzak/stalwart-admin.env` does not exist on the VPS. `STALWART_URL=https://stalwart.cloud.murzaktech.tech` is reachable from the host.
 - **State:** `/var/lib/murzak/mail-guard/state.json`. **Public status:** `/var/lib/murzak/mail-guard/status.json`, served at `https://murzaktech.tech/.well-known/murzak-mail-guard.json`.
 - **Default thresholds** (env-overridable), all over a rolling 60 minutes:
-  - `POLICY_BLOCKS=3`
+  - `POLICY_BLOCKS=3` (amended 2026-11-28: the blocked recipients must also span at least 2 recipient domains, and the trigger pauses nobody when 3+ senders cross it in one run or an IP blocklist reads "listed"; see the spec)
   - `BOUNCE_MIN=10`, `BOUNCE_RATE=0.25`
   - `VOLUME_PER_HOUR=200`
   - `YOUNG_DAYS=14`, `YOUNG_VOLUME_PER_HOUR=60`
-- **Default exempt senders** (alert-only, never paused): `admin@murzaktech.tech`, `alerts@murzaktech.tech`, `postmaster@murzaktech.tech`.
+- **Default exempt senders** (alert-only, never paused): `admin@murzaktech.tech`, `alerts@murzaktech.tech`, `postmaster@murzaktech.tech`, and (amended 2026-11-28) every other address whose domain is exactly `GUARD_DOMAIN`; subdomains are not exempt.
 - **Blocklist checks** run every 6th run (30 minutes).
   - IP `187.124.217.78` on: `zen.spamhaus.org`, `b.barracudacentral.org`, `bl.spamcop.net`, `dnsbl-1.uceprotect.net`.
   - Domain `murzaktech.tech` on `dbl.spamhaus.org`.
   - Answers: `127.255.255.x` is `unknown`, any other `127.x` is `listed`, NXDOMAIN is `clear`.
-- **Caps:** 30/h for a mailbox's first 14 days, `MAIL_OUTBOUND_PER_HOUR` (default 100) after that, 500/h for platform mailboxes.
+- **Caps:** none. Stalwart accounts have no per-mailbox cap (verified 2026-11-26, Task 9 branch B); the guard reads no cap settings (`MAIL_OUTBOUND_PER_HOUR`, `MAIL_OUTBOUND_YOUNG_PER_HOUR`, `CAP_PLATFORM` removed 2026-11-28).
 - **Status file:** never contains an email address, i.e. no `@` anywhere in it.
 - **Secrets:** never written to stdout, stderr, the journal, state.json or alert bodies.
 - **Stalwart container:** find it by image `stalwartlabs/stalwart`, never by name.
