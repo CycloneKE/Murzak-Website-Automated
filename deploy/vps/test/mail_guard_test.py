@@ -376,6 +376,36 @@ class PolicyBlockTest(unittest.TestCase):
 
 
 class CountersTest(unittest.TestCase):
+    def test_messages_queued_up_to_an_unpause_never_count(self):  # F1
+        unpaused = NOW
+        old, new = NOW - timedelta(minutes=10), NOW + timedelta(minutes=1)
+        lines = [queued(1, "a@x.invalid", ["r1@y.invalid", "r2@z.invalid"], old),
+                 queued(2, "a@x.invalid", ["r3@y.invalid"], unpaused),  # at: old too
+                 queued(3, "a@x.invalid", ["r4@y.invalid"], new)]
+        # Later outcomes of the old messages (a deferred queue retries for days).
+        for qid, recipient in ((1, "r1@y.invalid"), (1, "r2@z.invalid"), (2, "r3@y.invalid")):
+            lines.append(outcome("delivery.message-rejected", qid, "a@x.invalid", recipient,
+                                 new, code=550, details="rejected as spam"))
+        lines.append(outcome("delivery.delivered", 3, "a@x.invalid", "r4@y.invalid", new))
+        counters = counted(*lines)
+        later = NOW + timedelta(minutes=5)
+        everything = guard.sender_stats(counters, "a@x.invalid", later)
+        self.assertEqual((everything.recipients, everything.perm_fail, everything.policy_blocks),
+                         (4, 3, 2))
+        stats = guard.sender_stats(counters, "a@x.invalid", later, unpaused_at=unpaused)
+        self.assertEqual(stats, guard.Stats(attempts=1, delivered=1, perm_fail=0,
+                                            policy_blocks=0, recipients=1))
+
+    def test_outcome_of_an_unknown_queue_time_does_not_count_after_an_unpause(self):  # F1
+        counters = counted(
+            queued(1, "a@x.invalid", ["r1@y.invalid"], NOW + timedelta(minutes=1)),
+            outcome("delivery.dsn-perm-fail", 1, "a@x.invalid", "r1@y.invalid",
+                    NOW + timedelta(minutes=2), code=550, details="Code: 550 user unknown"))
+        del counters["_auth_queue_ids"]["1"]  # its queue time is gone
+        stats = guard.sender_stats(counters, "a@x.invalid", NOW + timedelta(minutes=5),
+                                   unpaused_at=NOW)
+        self.assertEqual((stats.recipients, stats.perm_fail), (1, 0))
+
     def test_only_authenticated_remote_counted(self):
         report = [x for x in LINES
                   if 'queueName = "report"' in x or "(queue.report-queued)" in x]
@@ -1324,7 +1354,8 @@ LATER = NOW + timedelta(hours=2)
 
 def empty_state():
     return {"cursor": None, "counters": {}, "paused": {}, "incidents": [], "runs": 0,
-            "alerts": {}, "exempt_hits": {}, "failed_pauses": {}, "blocklists": {}}
+            "alerts": {}, "exempt_hits": {}, "failed_pauses": {}, "blocklists": {},
+            "unpaused": {}}
 
 
 def shown(error):
@@ -3049,6 +3080,63 @@ class RunTest(RunTestCase):
     def test_volume_trigger_pauses(self):
         self.assertEqual(self.run_guard(blast_lines(BURST, 200)), 0)
         self.assertIn(BURST, self.saved()["paused"])
+
+
+class UnpauseMarkerTest(RunTestCase):  # F1
+    UNPAUSED = RUN_NOW + timedelta(minutes=1)
+
+    def pause_then_unpause(self, aliases=None):
+        if aliases:
+            self.fake.accounts["b1"]["aliases"] = aliases
+        self.assertEqual(self.run_guard(burst_lines()), 0)
+        self.assertIn(BURST, self.saved()["paused"])
+        state = guard.load_state(self.state_path)
+        self.assertIs(guard.unpause(self.api, state, BURST, "owner", self.UNPAUSED), True)
+        self.save(state)
+        self.mail.clear()
+        return state
+
+    def late_outcomes(self, ts):
+        """Newer outcomes of the burst's queued messages (the queue retries them)."""
+        lines = []
+        for n in range(3):
+            qid = str(7000 + n)
+            for recipient in ("user%d@freemail.invalid" % n, "late%d@other.invalid" % n):
+                lines.append(outcome("delivery.dsn-perm-fail", qid, BURST, recipient, ts,
+                                     code=550, details=GMAIL_BLOCKED))
+        return lines
+
+    def test_unpause_marks_every_address_of_the_account(self):
+        state = self.pause_then_unpause({"0": {"name": "sales", "domainId": "c"}})
+        self.assertEqual(state["unpaused"], {BURST: iso(self.UNPAUSED),
+                                             "sales@client.invalid": iso(self.UNPAUSED)})
+
+    def test_old_lines_and_late_outcomes_do_not_pause_again(self):
+        self.pause_then_unpause()
+        sets = len(self.fake.calls("x:Account/set"))
+        for minutes in (5, 10, 30):
+            now = RUN_NOW + timedelta(minutes=minutes)
+            # A held cursor re-reads the old lines; the queue logs new outcomes.
+            lines = burst_lines() + self.late_outcomes(now - timedelta(minutes=1))
+            self.assertEqual(self.run_guard(lines, now=now), 0)
+            self.assertEqual(self.saved()["paused"], {}, minutes)
+        self.assertEqual(len(self.fake.calls("x:Account/set")), sets)
+        self.assertEqual(self.mail, [])
+
+    def test_fresh_abuse_after_an_unpause_pauses_again(self):
+        self.pause_then_unpause()
+        now = RUN_NOW + timedelta(minutes=10)
+        fresh = burst_lines(first_qid=9000, end=now - timedelta(minutes=1))
+        self.assertEqual(self.run_guard(burst_lines() + fresh, now=now), 0)
+        self.assertTrue(self.saved()["paused"][BURST]["confirmed"])
+        self.assertEqual([m[0] for m in self.notices()], [[BURST]])
+
+    def test_marker_is_pruned_once_it_can_no_longer_matter(self):
+        self.pause_then_unpause()
+        self.run_guard([], now=self.UNPAUSED + timedelta(days=3, hours=23))
+        self.assertIn(BURST, self.saved()["unpaused"])
+        self.run_guard([], now=self.UNPAUSED + timedelta(days=4, minutes=1))
+        self.assertEqual(self.saved()["unpaused"], {})
 
 
 class CursorTest(RunTestCase):

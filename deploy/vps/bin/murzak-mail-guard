@@ -503,13 +503,31 @@ def prune(counters, now, window):
             del counters[sender]
 
 
-def sender_stats(counters, sender, now):
-    """What one sender did in the last WINDOW."""
+def _queued_at(counters, entry):
+    """When the message an entry belongs to was queued, or None if unknown."""
+    if entry[1] == "auth_queued":
+        return datetime.fromisoformat(entry[0])
+    stamp = counters.get(_AUTH_IDS, {}).get(entry[4].partition("|")[0])
+    return None if stamp is None else datetime.fromisoformat(stamp)
+
+
+def sender_stats(counters, sender, now, unpaused_at=None):
+    """What one sender did in the last WINDOW.
+
+    With unpaused_at (aware), entries of messages queued at or before it never
+    count, nor do outcomes whose queue time is unknown: a person unpaused the
+    sender after that mail, and the queue may keep retrying it for days.
+    """
     delivered = perm_fail = recipients = 0
     blocked_messages = set()
-    for stamp, kind, n_recipients, policy, key in counters.get(sender.lower(), []):
+    for entry in counters.get(sender.lower(), []):
+        stamp, kind, n_recipients, policy, key = entry[:5]
         if datetime.fromisoformat(stamp) < now - WINDOW:
             continue
+        if unpaused_at is not None:
+            queued_at = _queued_at(counters, entry)
+            if queued_at is None or queued_at <= unpaused_at:
+                continue
         if kind == "auth_queued":
             recipients += n_recipients
             continue
@@ -789,6 +807,9 @@ def _new_state():
         "exempt_hits": {},
         "failed_pauses": {},  # address -> trigger name
         "blocklists": {},
+        # address -> when a person unpaused its account: mail queued up to then
+        # never counts again (see sender_stats). Kept for UNPAUSE_MEMORY.
+        "unpaused": {},
     }
 
 
@@ -1120,10 +1141,18 @@ def unpause(api, state, address, actor, now):
     record = state["paused"].get(address)
     if record is None:
         raise GuardError("%s is not paused" % address)
-    restored = _original_exists(api, record)
+    account = api.get_account(record["account_id"])
+    restored = _is_original(record, account)
+    marked = {address}
     if restored:
+        marked |= api.account_addresses(account)
         api.set_permissions(record["account_id"], record["previous"])
     _drop_record(state, address, actor, now)
+    # Its queued mail keeps logging outcomes and a held cursor re-reads old lines:
+    # without this the next run would pause it again for what was just looked at.
+    for other in marked:
+        if "@" in other:
+            state["unpaused"][other] = now.isoformat()
     return restored
 
 
@@ -1536,6 +1565,17 @@ def _fail_status(state_path, status_path, error_text, now):
               file=sys.stderr)
 
 
+UNPAUSE_MEMORY = AUTH_ID_RETENTION  # after this no queued message can still log an outcome
+
+
+def _prune_unpaused(state, now):
+    """Forget unpause times that can no longer matter."""
+    for address, stamp in list(state["unpaused"].items()):
+        when = _aware(stamp)
+        if when is None or when < now - UNPAUSE_MEMORY:
+            del state["unpaused"][address]
+
+
 def _cursor_since(cursor, now):
     """Where to start reading: the cursor, or the last WINDOW if it is unset or
     unusable (a cursor in the future would read nothing, ever)."""
@@ -1551,7 +1591,8 @@ def _handle_senders(cfg, state, api, now, mailer, persist):
     exempt_hits, failed = {}, {}
     errors, tried = [], set()
     for sender in sorted(key for key in counters if key != _AUTH_IDS):
-        stats = sender_stats(counters, sender, now)
+        stats = sender_stats(counters, sender, now,
+                             unpaused_at=_aware(state["unpaused"].get(sender)))
         trigger = decide(stats, None, cfg, now)
         maybe_young = cfg.young_days > 0 and stats.recipients >= cfg.young_volume_per_hour
         if trigger is None and not maybe_young:
@@ -1649,6 +1690,7 @@ def _run_locked(cfg, state_path, status_path, now, api, runner, resolve, mailer)
     tried = set()
     try:
         prune(state["counters"], now, WINDOW)
+        _prune_unpaused(state, now)
         sender_errors, tried = _handle_senders(cfg, state, api, now, mailer, persist)
         for error in sender_errors:
             fail(error)
