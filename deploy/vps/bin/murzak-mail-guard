@@ -55,6 +55,7 @@ class ProtectedAccount(GuardError):
 DEFAULT_CONFIG = Path("/etc/murzak/mail-guard.env")
 DEFAULT_STATE_DIR = Path("/var/lib/murzak/mail-guard")
 # Platform senders: alerted about, never paused. EXEMPT_SENDERS can only add to them.
+# Every other address at exactly cfg.domain is exempt too (see is_exempt).
 DEFAULT_EXEMPT = frozenset({
     "admin@murzaktech.tech", "alerts@murzaktech.tech", "postmaster@murzaktech.tech",
 })
@@ -84,10 +85,16 @@ _INTEGER_KEYS = {
     "VOLUME_PER_HOUR": ("volume_per_hour", 1, None),
     "YOUNG_DAYS": ("young_days", 0, 36500),
     "YOUNG_VOLUME_PER_HOUR": ("young_volume_per_hour", 1, None),
-    "MAIL_OUTBOUND_PER_HOUR": ("cap_normal", 1, None),
-    "MAIL_OUTBOUND_YOUNG_PER_HOUR": ("cap_young", 1, None),
-    "CAP_PLATFORM": ("cap_platform", 1, None),
 }
+# Every key a settings file may hold. Any other key is refused, so a misspelt
+# setting cannot be silently ignored.
+_KNOWN_KEYS = frozenset(_REQUIRED_KEYS) | frozenset(_TEXT_KEYS) | frozenset(_INTEGER_KEYS) | {
+    "STALWART_AUTH", "EXEMPT_SENDERS", "STATE_DIR", "BOUNCE_RATE",
+}
+_KEY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
+# One plain address: one "@" with text on both sides, and no space, quote, comment
+# or separator that would show the entry was meant as something else.
+_PLAIN_ADDRESS = re.compile(r"[^@\s\"'#;<>(),`]+@[^@\s\"'#;<>(),`]+")
 
 
 @dataclass
@@ -105,9 +112,6 @@ class Config:
     exempt: "frozenset[str]" = DEFAULT_EXEMPT
     ip: str = "187.124.217.78"
     domain: str = "murzaktech.tech"
-    cap_normal: int = 100  # recipients per hour
-    cap_young: int = 30
-    cap_platform: int = 500
     state_dir: Path = DEFAULT_STATE_DIR
     # Pause triggers, over the rolling WINDOW
     policy_blocks: int = 3
@@ -123,7 +127,11 @@ class Config:
 
 
 def _read_env(path):
-    """The non-empty KEY=value settings of an env file."""
+    """The non-empty KEY=value settings of an env file.
+
+    A ConfigError names a key or a line number, never a value: an `export ` line,
+    an unknown key, or a line that is not a setting at all.
+    """
     try:
         with open(path, encoding="utf-8-sig") as handle:
             lines = list(handle)
@@ -132,19 +140,35 @@ def _read_env(path):
     except UnicodeError:
         raise ConfigError("%s is not UTF-8 text" % path) from None
     env = {}
-    for line in lines:
+    for number, line in enumerate(lines, 1):
         key, equals, value = line.strip().partition("=")
         if not equals or key.startswith("#"):
             continue
+        key = key.strip()
+        words = key.split()
+        if len(words) == 2 and words[0] == "export" and _KEY_NAME.fullmatch(words[1]):
+            raise ConfigError("%s: remove \"export \" before %s" % (path, words[1]))
+        if not _KEY_NAME.fullmatch(key):
+            raise ConfigError("%s line %d is not a KEY=value setting" % (path, number))
+        if key not in _KNOWN_KEYS:
+            raise ConfigError("%s: unknown setting %s" % (path, key))
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        env[key.strip()] = value
+        env[key] = value
     return {key: value for key, value in env.items() if value}
 
 
 def _comma_list(text):
     return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def _address_list(env, key):
+    """The addresses of a comma-separated setting. Raises naming the key only."""
+    addresses = _comma_list(env.get(key, ""))
+    if not all(_PLAIN_ADDRESS.fullmatch(address) for address in addresses):
+        raise ConfigError("%s must be plain addresses separated by commas" % key)
+    return addresses
 
 
 def _number(env, key, convert, is_valid, wanted):
@@ -164,7 +188,7 @@ def load_config(path):
     auth = env.get("STALWART_AUTH", "bearer").lower()
     if auth not in ("bearer", "basic"):
         raise ConfigError("STALWART_AUTH must be bearer or basic")
-    admins = _comma_list(env.get("ADMIN_EMAILS", ""))
+    admins = _address_list(env, "ADMIN_EMAILS")
     if not admins:
         env.pop("ADMIN_EMAILS", None)
     required = _REQUIRED_KEYS + (("STALWART_API_USER",) if auth == "basic" else ())
@@ -176,7 +200,7 @@ def load_config(path):
     settings["stalwart_url"] = settings["stalwart_url"].rstrip("/")
     settings["stalwart_auth"] = auth
     settings["admin_emails"] = admins
-    settings["exempt"] = frozenset(_comma_list(env.get("EXEMPT_SENDERS", "")))
+    settings["exempt"] = frozenset(_address_list(env, "EXEMPT_SENDERS"))
     if "STATE_DIR" in env:
         settings["state_dir"] = Path(env["STATE_DIR"])
     for key, (name, low, high) in _INTEGER_KEYS.items():
@@ -194,10 +218,14 @@ def load_config(path):
 
 
 def is_exempt(sender, cfg):
-    """True for a sender that is alerted about but never paused, which always
-    includes the guard's own alert sender."""
+    """True for a sender that is alerted about but never paused: the platform
+    senders, the guard's own alert sender, and every address whose domain is
+    exactly cfg.domain (a subdomain such as test.murzaktech.tech is not exempt)."""
     sender = sender.strip().lower()
-    return sender in cfg.exempt or sender == cfg.alerts_from.strip().lower()
+    if sender in cfg.exempt or sender == cfg.alerts_from.strip().lower():
+        return True
+    local, at, domain = sender.rpartition("@")
+    return bool(at and local) and domain == cfg.domain.strip().lower()
 
 
 # ---- Log parsing ----

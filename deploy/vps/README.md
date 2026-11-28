@@ -609,11 +609,13 @@ file. Design:
 still sign in (receiving and IMAP sign-in were checked live on 2026-11-26;
 webmail is confirmed in step 6). Nothing is unpaused automatically: a person looks
 first, then runs `unpause`. The platform senders `admin@`, `alerts@` and
-`postmaster@murzaktech.tech`, anything in `EXEMPT_SENDERS`, and accounts with the
-Admin role are reported but never paused.
+`postmaster@murzaktech.tech`, every other address at exactly `murzaktech.tech`
+(`GUARD_DOMAIN`; subdomains such as `test.murzaktech.tech` are customers and are
+not exempt), anything in `EXEMPT_SENDERS`, and accounts holding any of these
+addresses or the Admin role are reported but never paused.
 
 The guard enforces no hourly send cap, and no per-mailbox cap is set anywhere else
-either. It reads the three cap settings in the file below but does not apply them.
+either.
 
 | What | Where on the VPS | Mode |
 |------|------------------|------|
@@ -702,13 +704,14 @@ BOUNCE_RATE=
 VOLUME_PER_HOUR=
 YOUNG_DAYS=
 YOUNG_VOLUME_PER_HOUR=
-MAIL_OUTBOUND_PER_HOUR=
-MAIL_OUTBOUND_YOUNG_PER_HOUR=
-CAP_PLATFORM=
 EOF
 ```
 
-An empty value means "use the default". A misspelled key is silently ignored.
+An empty value means "use the default". The guard refuses to run (exit 1, naming
+the key but never its value) when the file holds a key that is not in this
+template, a line starting `export `, a line that is not `KEY=value`, or an
+`ADMIN_EMAILS` / `EXEMPT_SENDERS` entry that is not one plain address (no names,
+quotes, `<>`, spaces, `#` or `;`; separate addresses with commas only).
 `YOUNG_DAYS=0` switches the young-mailbox limit off.
 
 | Key | Meaning | Default |
@@ -720,14 +723,13 @@ An empty value means "use the default". A misspelled key is silently ignored.
 | `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD` | Sign-in used to send alerts and pause notices | required |
 | `SMTP_PORT` | TLS from the start (not STARTTLS) | `465` |
 | `ALERTS_FROM` | From address, never paused | `alerts@murzaktech.tech` |
-| `EXEMPT_SENDERS` | More addresses never to pause, comma-separated | the three platform senders are always exempt |
-| `GUARD_IP`, `GUARD_DOMAIN` | What is checked on the blocklists | `187.124.217.78`, `murzaktech.tech` |
+| `EXEMPT_SENDERS` | More addresses never to pause, comma-separated | the three platform senders and every address at exactly `GUARD_DOMAIN` are always exempt |
+| `GUARD_IP`, `GUARD_DOMAIN` | What is checked on the blocklists; `GUARD_DOMAIN` is also the platform's own mail domain (its addresses are never paused) | `187.124.217.78`, `murzaktech.tech` |
 | `STATE_DIR` | Leave empty: nginx serves the default folder | `/var/lib/murzak/mail-guard` |
 | `POLICY_BLOCKS` | Blocked messages in 60 min that pause | `3` |
 | `BOUNCE_MIN`, `BOUNCE_RATE` | Permanent failures in 60 min, and their share, that pause (both must be met) | `10`, `0.25` |
 | `VOLUME_PER_HOUR` | Outside recipients in 60 min that pause | `200` |
 | `YOUNG_DAYS`, `YOUNG_VOLUME_PER_HOUR` | The lower limit for mailboxes younger than this | `14`, `60` |
-| `MAIL_OUTBOUND_PER_HOUR`, `MAIL_OUTBOUND_YOUNG_PER_HOUR`, `CAP_PLATFORM` | Read and checked, not applied | `100`, `30`, `500` |
 
 **Once the file holds the credentials, do not open or print it** (an editor or
 `cat` would show them). Nothing in this runbook does. To change a setting that is

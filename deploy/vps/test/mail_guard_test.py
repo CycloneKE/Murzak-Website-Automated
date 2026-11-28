@@ -691,8 +691,7 @@ PLATFORM_SENDERS = {
 }
 INTEGER_KEYS = (
     "SMTP_PORT", "POLICY_BLOCKS", "BOUNCE_MIN", "VOLUME_PER_HOUR", "YOUNG_DAYS",
-    "YOUNG_VOLUME_PER_HOUR", "MAIL_OUTBOUND_PER_HOUR", "MAIL_OUTBOUND_YOUNG_PER_HOUR",
-    "CAP_PLATFORM",
+    "YOUNG_VOLUME_PER_HOUR",
 )
 
 
@@ -738,7 +737,8 @@ class LoadConfigTest(unittest.TestCase):
         self.assertEqual(cfg.alerts_from, "alerts@murzaktech.tech")
         self.assertEqual(cfg.exempt, frozenset(PLATFORM_SENDERS))
         self.assertEqual((cfg.ip, cfg.domain), ("187.124.217.78", "murzaktech.tech"))
-        self.assertEqual((cfg.cap_normal, cfg.cap_young, cfg.cap_platform), (100, 30, 500))
+        for removed in ("cap_normal", "cap_young", "cap_platform"):  # F8
+            self.assertFalse(hasattr(cfg, removed), removed)
         self.assertEqual(cfg.state_dir, pathlib.Path("/var/lib/murzak/mail-guard"))
         self.assertEqual((cfg.policy_blocks, cfg.bounce_min, cfg.bounce_rate), (3, 10, 0.25))
         self.assertEqual(
@@ -751,8 +751,7 @@ class LoadConfigTest(unittest.TestCase):
             EXEMPT_SENDERS="news@platform.invalid, billing@platform.invalid",
             GUARD_IP="192.0.2.7", GUARD_DOMAIN="platform.invalid", STATE_DIR="/tmp/guard",
             POLICY_BLOCKS="4", BOUNCE_MIN="11", BOUNCE_RATE="0.5", VOLUME_PER_HOUR="201",
-            YOUNG_DAYS="15", YOUNG_VOLUME_PER_HOUR="61", MAIL_OUTBOUND_PER_HOUR="101",
-            MAIL_OUTBOUND_YOUNG_PER_HOUR="31", CAP_PLATFORM="501",
+            YOUNG_DAYS="15", YOUNG_VOLUME_PER_HOUR="61",
         ))
         self.assertEqual((cfg.stalwart_auth, cfg.stalwart_user), ("basic", "apiuser"))
         self.assertEqual(cfg.admin_emails, ["one@platform.invalid", "two@platform.invalid"])
@@ -767,7 +766,6 @@ class LoadConfigTest(unittest.TestCase):
         self.assertEqual((cfg.policy_blocks, cfg.bounce_min, cfg.bounce_rate), (4, 11, 0.5))
         self.assertEqual(
             (cfg.volume_per_hour, cfg.young_days, cfg.young_volume_per_hour), (201, 15, 61))
-        self.assertEqual((cfg.cap_normal, cfg.cap_young, cfg.cap_platform), (101, 31, 501))
 
     def test_file_syntax(self):
         lines = [
@@ -844,6 +842,42 @@ class LoadConfigTest(unittest.TestCase):
             (0, 1.0, 65535, 1),
         )
 
+    def test_address_lists_reject_anything_but_plain_addresses(self):  # F5
+        bad = ("ops", "ops@", "@platform.invalid", "a@b@platform.invalid",
+               "ops @platform.invalid", "ops\t@platform.invalid", '"Ops"@platform.invalid',
+               "Ops <ops@platform.invalid>", "'ops@platform.invalid'x",
+               "ops@platform.invalid #note", "ops@platform.invalid;two@platform.invalid",
+               "ok@platform.invalid, misplaced-secret")
+        for key in ("ADMIN_EMAILS", "EXEMPT_SENDERS"):
+            for value in bad:
+                error = self.error(env_text(**{key: value}))
+                self.assertIn(key, str(error), value)
+                self.assert_hidden(error, value, "misplaced-secret", *SECRETS)
+        cfg = load_env(env_text(ADMIN_EMAILS='"one@platform.invalid,two@platform.invalid"',
+                                EXEMPT_SENDERS=" News@Platform.invalid ,"))
+        self.assertEqual(cfg.admin_emails, ["one@platform.invalid", "two@platform.invalid"])
+        self.assertIn("news@platform.invalid", cfg.exempt)
+
+    def test_export_lines_are_rejected_naming_the_key(self):  # F5
+        for line in ("export SMTP_PORT=2525", "export  SMTP_PASSWORD=misplaced-secret"):
+            error = self.error(env_text() + line + "\n")
+            self.assertIn("export", str(error))
+            self.assertIn(line.split()[1].partition("=")[0], str(error))
+            self.assert_hidden(error, "2525", "misplaced-secret", *SECRETS)
+
+    def test_unknown_keys_are_rejected_naming_the_key(self):  # F5, F8
+        for key in ("SMTP_PASWORD", "MAIL_OUTBOUND_PER_HOUR", "MAIL_OUTBOUND_YOUNG_PER_HOUR",
+                    "CAP_PLATFORM", "POLICY_BLOCK"):
+            for value in ("misplaced-secret", ""):
+                error = self.error(env_text(**{key: value}))
+                self.assertIn(key, str(error))
+                self.assert_hidden(error, "misplaced-secret", *SECRETS)
+
+    def test_a_line_that_is_not_a_setting_is_rejected_without_its_text(self):  # F5
+        error = self.error(env_text() + "hunter2 secret words=misplaced-secret\n")
+        self.assertIn("line 7", str(error))
+        self.assert_hidden(error, "hunter2", "secret words", "misplaced-secret", *SECRETS)
+
     def test_missing_file_raises_config_error(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(guard.ConfigError):
@@ -879,9 +913,20 @@ class ExemptTest(unittest.TestCase):
         for sender in ("news@client.invalid", "NEWS@CLIENT.INVALID",
                        "Admin@MurzakTech.Tech", "postmaster@murzaktech.tech"):
             self.assertTrue(guard.is_exempt(sender, cfg), sender)
-        for sender in ("user@client.invalid", "xadmin@murzaktech.tech",
-                       "admin@murzaktech.tech.invalid", ""):
+        for sender in ("user@client.invalid", "admin@murzaktech.tech.invalid", ""):
             self.assertFalse(guard.is_exempt(sender, cfg), sender)
+
+    def test_every_address_at_the_platform_domain_is_exempt(self):  # F4
+        cfg = make_config()
+        for sender in ("xadmin@murzaktech.tech", "Support@MurzakTech.Tech", "billing@murzaktech.tech"):
+            self.assertTrue(guard.is_exempt(sender, cfg), sender)
+        # Subdomains are customers' (the runbook's live pause test uses test.murzaktech.tech).
+        for sender in ("guardprobe@test.murzaktech.tech", "a@xmurzaktech.tech",
+                       "a@murzaktech.tech.invalid", "murzaktech.tech", "a@murzaktech.techx"):
+            self.assertFalse(guard.is_exempt(sender, cfg), sender)
+        other = make_config(domain="platform.invalid")
+        self.assertTrue(guard.is_exempt("anyone@platform.invalid", other))
+        self.assertTrue(guard.is_exempt("admin@murzaktech.tech", other))  # defaults stay
 
     def test_platform_defaults_can_never_be_removed(self):
         for cfg in (
