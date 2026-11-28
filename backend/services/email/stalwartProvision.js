@@ -22,7 +22,6 @@ const { JOB_DOCTYPE } = require("../provisioning/constants");
 
 const POSTMASTER = "postmaster";
 const ORDER_MARKER = "murzak-order:";
-const DEFAULT_OUTBOUND_PER_HOUR = 100;
 
 function permanent(message) {
   const err = new Error(message);
@@ -44,11 +43,6 @@ function clean(err) {
   const out = new Error(msg);
   if (err && err.permanent) out.permanent = true;
   return out;
-}
-
-function outboundLimit() {
-  const n = Number.parseInt(process.env.MAIL_OUTBOUND_PER_HOUR || "", 10);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_OUTBOUND_PER_HOUR;
 }
 
 /** Relative record name for display and verification ("default._domainkey", "@"). */
@@ -191,10 +185,10 @@ async function provision(job, opts = {}) {
     await store.mergeMailSetup(client, orderName, { stalwartDomainId: d.id });
     const quotaBytes = plan.quotaGb * 1024 ** 3;
     const names = [...new Set([...mailboxes, POSTMASTER])];
-    const perHour = outboundLimit();
+    // No send cap is set here: a Stalwart account has no such property. Abuse is
+    // handled outside the provisioner (see "Mail guard" in deploy/vps/README.md).
     for (const localPart of names) {
-      const acct = await stalwart.ensureAccount({ domainId: d.id, localPart, quotaBytes });
-      await stalwart.setOutboundLimit(acct.id, perHour);
+      await stalwart.ensureAccount({ domainId: d.id, localPart, quotaBytes });
     }
     log.push(`[stalwart] ${domain}: ${mailboxes.length} mailbox(es) + postmaster ready`);
     return d.id;

@@ -497,12 +497,13 @@ before launch.
   (no reservation). Measure the running mail stack (`docker stats`, at idle and
   under a test send) and set it before launch.
 
-### Sending safety (already applied by the mail lane)
+### Sending safety
 
-- **Per-mailbox outbound limit (`MAIL_OUTBOUND_PER_HOUR`).** Each mailbox is limited
-  to this many outgoing messages per hour (default 100, read in
-  `backend/services/email/stalwartProvision.js`). One compromised or abusive
-  mailbox therefore cannot get the shared sending IP blocklisted.
+- **No per-mailbox hourly send cap is enforced.** Stalwart accounts have no such
+  setting (`outboundRateLimit` was rejected by the live server on 2026-11-26), so
+  the mail lane sets none and the backend no longer reads `MAIL_OUTBOUND_PER_HOUR`.
+  A server-wide Stalwart throttle keyed by the signed-in sender has been proposed
+  but **not applied**; it needs the owner's go-ahead.
 - **DMARC starts at `p=none`.** The record published for each client is
   `v=DMARC1; p=none; rua=mailto:postmaster@<domain>` (`backend/services/email/mailDns.js`).
   Tighten it per client only after a clean reporting period.
@@ -611,8 +612,8 @@ first, then runs `unpause`. The platform senders `admin@`, `alerts@` and
 `postmaster@murzaktech.tech`, anything in `EXEMPT_SENDERS`, and accounts with the
 Admin role are reported but never paused.
 
-The guard enforces no hourly send cap. It reads the three cap settings in the file
-below but does not apply them.
+The guard enforces no hourly send cap, and no per-mailbox cap is set anywhere else
+either. It reads the three cap settings in the file below but does not apply them.
 
 | What | Where on the VPS | Mode |
 |------|------------------|------|

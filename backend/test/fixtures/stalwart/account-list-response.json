@@ -5,6 +5,7 @@
       {
         "list": [
           {
+            "@type": "User",
             "id": "a7m3",
             "name": "info",
             "domainId": "g4f2",

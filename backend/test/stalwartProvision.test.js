@@ -118,6 +118,30 @@ async function rejects(p) { try { await p; return null; } catch (e) { return e; 
     ok((await stalwart.listAccounts(d.id)).length === 3, "no duplicate accounts");
   }
 
+  section("no per-mailbox send cap: Stalwart has no such account property");
+  {
+    stalwart.__resetMockForTests();
+    const client = seed({ domainMode: "own", domain: "nocap.co.ke" });
+    const capCalls = [];
+    const created = [];
+    const spy = {
+      ...stalwart,
+      ensureAccount: async (args) => { created.push(args.localPart); return stalwart.ensureAccount(args); },
+      setOutboundLimit: async (...args) => { capCalls.push(args); },
+    };
+    const { deps } = stubs(client, { stalwart: spy });
+    await lane.provision(job, { client, deps });
+    ok(created.length === 3, "the injected client created the 3 accounts");
+    ok(capCalls.length === 0, "provisioning never calls setOutboundLimit");
+
+    stalwart.__resetMockForTests();
+    const client2 = seed({ domainMode: "own", domain: "nocap2.co.ke" });
+    const bare = { ...spy };
+    delete bare.setOutboundLimit;
+    const e = await rejects(lane.provision(job, { client: client2, deps: stubs(client2, { stalwart: bare }).deps }));
+    ok(e === null, "provisioning succeeds with a client that has no setOutboundLimit");
+  }
+
   section("own domain, DNS not published");
   {
     stalwart.__resetMockForTests();

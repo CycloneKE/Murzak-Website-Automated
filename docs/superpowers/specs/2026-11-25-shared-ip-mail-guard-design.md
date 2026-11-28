@@ -29,7 +29,8 @@ authentication.
 3. **Blocklist watch.** Check 187.124.217.78 against the main blocklists
    regularly.
 4. **A working hourly cap.** Every client mailbox has an hourly send cap that the
-   server actually enforces, and new mailboxes get a lower one.
+   server actually enforces, and new mailboxes get a lower one. *Not met as of
+   2026-11-28: see Constraints.*
 
 ## Non-goals
 
@@ -68,9 +69,17 @@ These would make it a failure even if it technically works:
   properties are: name, domainId, credentials, createdAt, memberGroupIds,
   memberTenantId, roles, permissions, quotas, aliases, externalId, description,
   locale, timeZone, encryptionAtRest, usedDiskQuota, emailAddress, id.
-  `stalwartProvision.js` sets `outboundRateLimit` (default 100/h,
-  `MAIL_OUTBOUND_PER_HOUR`), but that path has never run live, so **the
-  advertised cap is probably not enforced today.**
+  *Outcome of the live test (2026-11-26):* setting it is refused
+  (`invalidPatch: Invalid property`) and it reads back as null, so nothing was
+  sent to test enforcement. **No per-mailbox hourly cap exists.** The call and its
+  setting (`MAIL_OUTBOUND_PER_HOUR`) were removed from the backend.
+- **Creating an account needs a top-level `"@type": "User"`** (verified live
+  2026-11-26). `{name, domainId, credentials, quotas}` plus the type succeeds;
+  without it the create fails.
+- **Rate limits are server objects** (read-only check 2026-11-28):
+  `x:MtaInboundThrottle` holds two entries (5 per second per client IP; 25 per
+  hour per sender domain and recipient), `x:MtaOutboundThrottle` is empty. Neither
+  existing entry caps a mailbox's hourly total.
 - **Accounts carry `permissions` (`{"@type":"Inherit"}`) and `createdAt`.** The
   "User" role includes an `emailSend` permission, which is the natural pause
   lever. The exact JSON to switch one permission off for one account is
@@ -149,7 +158,7 @@ alert-only.
    |---|---|
    | Policy blocks | ≥ 3 in 60 min |
    | Bounce surge | ≥ 10 permanent failures **and** ≥ 25 % of attempts, in 60 min |
-   | Volume | ≥ 200 external recipients in 60 min (above the 100/h cap, so it only fires if the cap failed or was bypassed) |
+   | Volume | ≥ 200 external recipients in 60 min (chosen to sit above a 100/h cap; no such cap is applied today, so this is the only hourly volume limit for mailboxes 14 days or older) |
    | Young-mailbox volume | Mailbox under 14 days old (`createdAt`): ≥ 60 recipients in 60 min |
 
    An exempt (platform) sender that crosses a trigger is **alerted, never
@@ -187,6 +196,11 @@ it back, closes the incident and logs who ran it. v1 has no automatic unpause:
 a person looks first.
 
 ### Making the hourly cap real (goal 4)
+
+**Outcome (2026-11-28):** step 1 failed on the live server, so step 3 applies. The
+dead property is removed from the backend. The server-wide throttle is written up
+as a proposal for the owner and **has not been applied**, so no hourly cap is
+enforced yet, including for admin@ and alerts@ (step 4). The original plan:
 
 1. Test on a throwaway mailbox under `test.murzaktech.tech` whether
    `x:Account/set` accepts `outboundRateLimit`, and whether Stalwart then
