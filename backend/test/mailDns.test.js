@@ -150,7 +150,13 @@ function fakeHostinger(initial = []) {
     ok(await spfOk("~all mx v=spf1"), "reordered tokens still match");
     ok(await spfOk("v=spf1 include:_spf.google.com mx ~all"), "an extra include is tolerated");
     ok(await spfOk("v=spf1 include:spf.example.net mx include:_spf.x.org ~all"), "several extra includes are tolerated");
-    ok(!(await spfOk("v=spf1 mx -all")), "a different all-mechanism (-all) is NOT a match");
+    // Stalwart publishes -all itself; it is stricter than the ~all asked for.
+    ok(await spfOk("v=spf1 mx -all"), "the stricter -all counts (what Stalwart writes)");
+    ok(await spfOk("V=SPF1 MX -ALL"), "-all matches whatever its case");
+    ok(!(await spfOk("v=spf1 mx ?all")), "a weaker ?all is NOT a match");
+    ok(!(await spfOk("v=spf1 mx +all")), "+all is NOT a match");
+    ok(!(await spfOk("v=spf1 mx")), "SPF with no all-mechanism is NOT a match");
+    ok(!(await spfOk("v=spf1 -all")), "-all without mx is NOT a match");
     ok(!(await spfOk("v=spf1 include:spf.example.net ~all")), "SPF without mx is NOT a match");
   }
 
