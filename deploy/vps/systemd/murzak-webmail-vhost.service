@@ -17,5 +17,7 @@ TimeoutStartSec=1800
 # Needs root: writes /etc/nginx, reloads nginx, runs certbot and reads docker.
 User=root
 PrivateTmp=true
-ProtectHome=true
+# Not ProtectHome=true: nginx reads a config under /home (conf.d/frappe-bench.conf
+# links there), so hiding it makes every `nginx -t` fail.
+ProtectHome=read-only
 NoNewPrivileges=true

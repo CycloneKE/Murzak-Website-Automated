@@ -328,6 +328,7 @@ class Failures(Base):
         self.box.fail_dump = True
         code, out = self.box.main()
         self.assertEqual(code, 1, out)
+        self.assertIn("nginx: [emerg] broken", out, "says what nginx objected to")
         self.assert_untouched()
 
     def test_missing_webmail_container_is_a_failure(self):
@@ -379,6 +380,18 @@ class DryRunAndRemove(Base):
                 self.assertEqual(code, 2, out)
         self.assertTrue(self.box.vhost().exists())
         self.assertEqual(self.box.ran("certbot") + self.box.ran("systemctl"), [])
+
+
+class ServiceUnit(unittest.TestCase):
+    def test_nginx_can_read_a_config_kept_under_home(self):
+        # On the server conf.d/frappe-bench.conf links into /home. A unit that
+        # hides /home makes `nginx -T` fail on every run (seen 2026-11-30).
+        unit = (BIN.parent / "systemd" / "murzak-webmail-vhost.service").read_text(encoding="utf-8")
+        settings = [line.split("=", 1) for line in unit.splitlines() if "=" in line and not line.startswith("#")]
+        protect = [value.strip().lower() for key, value in settings if key.strip() == "ProtectHome"]
+        self.assertIn(protect, ([], ["read-only"], ["false"], ["no"]))
+        hidden = [value for key, value in settings if key.strip() in ("InaccessiblePaths", "TemporaryFileSystem")]
+        self.assertEqual(hidden, [])
 
 
 if __name__ == "__main__":
