@@ -23,8 +23,12 @@
 #     customer's own sender is never replaced.
 #   - The site gets its own app password, named murzak-erp:<site>, on the
 #     owner's mailbox. No password of any other name is ever deleted.
-#   - If the website, the mail server or the site cannot be read, the site is
-#     left as it is. A failed change is tried again after 30 minutes.
+#   - The default is read again immediately before any write to a site.
+#   - If the website, the mail server or the site cannot be read, a site that
+#     has a sender is left as it is. A failed change is tried again after 30
+#     minutes.
+#   - A site with no sender at all is not left that way by a failure: it gets
+#     the shared sender, if the site and the state file can be read and written.
 #   - A site removed from the bench loses its app passwords and its record.
 #
 # CONFIG (environment overrides in brackets):
@@ -849,6 +853,70 @@ def _save_applied(ctx: Ctx, site: str, record: dict) -> bool:
     return True
 
 
+def _fresh_sender(ctx: Ctx, site: str) -> dict | None:
+    """The default read again, for immediately before a write: a sweep is long
+    enough for the customer to have set their own sender since it began."""
+    return _current_sender(ctx.sites.status([site]).get(site))
+
+
+def _fall_back(ctx: Ctx, site: str, current: dict | None) -> None:
+    """After a failed pass, give a site that has no sender at all the shared one.
+    Whatever goes wrong here is only logged."""
+    if current is not None or not ctx.shared_from:
+        return
+    try:
+        # Only with a writable state file. The record, any wait included, is kept.
+        ctx.state.put(site, ctx.state.get(site) or {})
+        if _fresh_sender(ctx, site) is not None:
+            return
+        ctx.sites.apply_shared(site)
+        ctx.log(f"{site}: had no sender; now sends as the shared sender {ctx.shared_from}")
+    except Exception as error:
+        ctx.log(f"{site}: could not give it the shared sender either ({_why(error)})")
+
+
+def _no_write(ctx: Ctx, site: str, plan: str, record: dict, sender: Sender | None) -> str:
+    """The outcome of a decision that writes nothing to the site."""
+    if plan == "leave":
+        return "left"
+    if plan == "skip_customer":
+        ctx.log(f"{site}: sends through the customer's own account; left as it is")
+        return "skipped_customer"
+    # "noop". With no domain to send as, the site is on the shared sender, so an
+    # app password still recorded for it is no longer used.
+    if sender is None and _release(record):
+        ctx.state.put(site, record)
+        if _revoke_pending(ctx, site, record):
+            ctx.state.put(site, record)
+    return "noop"
+
+
+def _credential_ok(record: dict, sender: Sender, own: set[str]) -> bool:
+    """Whether the recorded app password is still this site's, on that mailbox."""
+    return (record.get("accountId") == sender.account_id
+            and _text(record.get("credentialId")) in own)
+
+
+def _new_app_password(ctx: Ctx, site: str, sender: Sender, own: set[str],
+                      record: dict) -> tuple[str, str]:
+    """Prepare the mailbox and make an app password for the site: (id, secret)."""
+    if sender.local_part != SENDER_LOCAL_PART:
+        ctx.stalwart.ensure_alias(sender.account_id, sender.domain_id, SENDER_LOCAL_PART)
+    # Strays from earlier attempts go first, so they cannot pile up.
+    in_use = (record.get("accountId"), record.get("credentialId"))
+    for ident in sorted(own):
+        if (sender.account_id, ident) != in_use:
+            ctx.stalwart.delete_credential(sender.account_id, ident)
+    return ctx.stalwart.create_credential(sender.account_id, CREDENTIAL_PREFIX + site)
+
+
+def _domain_failed(ctx: Ctx, site: str, record: dict, current: dict | None,
+                   error: Exception) -> str:
+    result = _back_off(ctx, site, record, error)
+    _fall_back(ctx, site, current)
+    return result
+
+
 def _apply_domain(ctx: Ctx, site: str, sender: Sender, own: set[str], record: dict,
                   current: dict | None) -> str:
     if _backing_off(ctx, record):
@@ -856,32 +924,38 @@ def _apply_domain(ctx: Ctx, site: str, sender: Sender, own: set[str], record: di
     ctx.state.put(site, record)  # proves the file is writable before anything changes
     # A recorded id that is no longer listed as this site's is gone (a mailbox
     # password reset drops them all) and may be someone else's by now.
-    if record.get("accountId") == sender.account_id and _text(record.get("credentialId")) not in own:
+    if record.get("accountId") == sender.account_id and not _credential_ok(record, sender, own):
         del record["accountId"]
         record.pop("credentialId", None)
-    in_use = (record.get("accountId"), record.get("credentialId"))
+    try:
+        credential_id, secret = _new_app_password(ctx, site, sender, own, record)
+    except Exception as error:
+        return _domain_failed(ctx, site, record, current, error)
+
+    try:
+        current = _fresh_sender(ctx, site)
+    except Exception:
+        _discard(ctx, site, record, sender.account_id, credential_id)
+        ctx.state.put(site, record)
+        raise
     order = sender.order
+    plan = plan_site(current, record, order, ctx.shared_from,
+                     _credential_ok(record, sender, own))
+    if plan != "apply_domain":
+        _discard(ctx, site, record, sender.account_id, credential_id)
+        ctx.state.put(site, record)
+        return _no_write(ctx, site, plan, record, sender)
+
     name = sender_name(order.business_name, order.domain)
     address = f"{SENDER_LOCAL_PART}@{order.domain}"
     try:
-        if sender.local_part != SENDER_LOCAL_PART:
-            ctx.stalwart.ensure_alias(sender.account_id, sender.domain_id, SENDER_LOCAL_PART)
-        # Strays from earlier attempts go first, so they cannot pile up.
-        for ident in sorted(own):
-            if (sender.account_id, ident) != in_use:
-                ctx.stalwart.delete_credential(sender.account_id, ident)
-        credential_id, secret = ctx.stalwart.create_credential(
-            sender.account_id, CREDENTIAL_PREFIX + site)
-        try:
-            ctx.sites.apply_domain(
-                site, name=name, address=address, login=f"{sender.local_part}@{order.domain}",
-                password=secret,
-                retire=current["name"] if current and current["name"] != name else None)
-        except Exception:
-            _discard(ctx, site, record, sender.account_id, credential_id)
-            raise
+        ctx.sites.apply_domain(
+            site, name=name, address=address, login=f"{sender.local_part}@{order.domain}",
+            password=secret,
+            retire=current["name"] if current and current["name"] != name else None)
     except Exception as error:
-        return _back_off(ctx, site, record, error)
+        _discard(ctx, site, record, sender.account_id, credential_id)
+        return _domain_failed(ctx, site, record, current, error)
 
     applied = _successor(record, {
         "accountName": name, "emailId": address, "accountId": sender.account_id,
@@ -901,10 +975,14 @@ def _apply_domain(ctx: Ctx, site: str, sender: Sender, own: set[str], record: di
     return "applied_domain"
 
 
-def _apply_shared(ctx: Ctx, site: str, record: dict, current: dict | None) -> str:
+def _apply_shared(ctx: Ctx, site: str, record: dict) -> str:
     if _backing_off(ctx, record):
         return "backoff"
     ctx.state.put(site, record)  # proves the file is writable before anything changes
+    current = _fresh_sender(ctx, site)
+    plan = plan_site(current, record, None, ctx.shared_from, False)
+    if plan != "apply_shared":
+        return _no_write(ctx, site, plan, record, None)
     try:
         ctx.sites.apply_shared(site, retire=current["name"] if current else None)
     except Exception as error:
@@ -926,35 +1004,26 @@ def _link(ctx: Ctx, site: str, web_account: str, status) -> str:
             ctx.state.put(site, record)
 
     current = _current_sender(status)
-    account = ctx.frappe.web_account(web_account)
-    orders = good_orders(account, parse_orders(ctx.frappe.mail_orders(web_account)))
-    if orders and ctx.stalwart is None:
-        ctx.log(f"{site}: has live business email but the mail server is not configured here; "
-                "left as it is")
-        return "left"
-    sender = _find_sender(ctx, site, orders) if orders else None
-    own = _site_credentials(ctx, site, sender.account_id) if sender else set()
-    credential_ok = (sender is not None and record.get("accountId") == sender.account_id
-                     and _text(record.get("credentialId")) in own)
+    try:
+        account = ctx.frappe.web_account(web_account)
+        orders = good_orders(account, parse_orders(ctx.frappe.mail_orders(web_account)))
+        if orders and ctx.stalwart is None:
+            ctx.log(f"{site}: has live business email but the mail server is not configured "
+                    "here; left as it is")
+            return "left"
+        sender = _find_sender(ctx, site, orders) if orders else None
+        own = _site_credentials(ctx, site, sender.account_id) if sender else set()
+    except Exception:
+        _fall_back(ctx, site, current)
+        raise
 
     plan = plan_site(current, record, sender.order if sender else None, ctx.shared_from,
-                     credential_ok)
+                     sender is not None and _credential_ok(record, sender, own))
     if plan == "apply_domain":
         return _apply_domain(ctx, site, sender, own, record, current)
     if plan == "apply_shared":
-        return _apply_shared(ctx, site, record, current)
-    if plan == "leave":
-        return "left"
-    if plan == "skip_customer":
-        ctx.log(f"{site}: sends through the customer's own account; left as it is")
-        return "skipped_customer"
-    # Nothing to write. With no domain to send as, the site is on the shared
-    # sender, so an app password still recorded for it is no longer used.
-    if sender is None and _release(record):
-        ctx.state.put(site, record)
-        if _revoke_pending(ctx, site, record):
-            ctx.state.put(site, record)
-    return "noop"
+        return _apply_shared(ctx, site, record)
+    return _no_write(ctx, site, plan, record, sender)
 
 
 def _forget(ctx: Ctx, site: str) -> str:

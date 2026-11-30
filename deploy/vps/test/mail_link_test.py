@@ -805,7 +805,8 @@ class FakeSites:
         self.retired = []
         self.writes = []
         self.last_login = None
-        self.fail = False
+        self.fail = False         # domain writes fail
+        self.fail_shared = False  # shared writes fail
 
     def tenant_sites(self):
         return list(self.owners)
@@ -818,7 +819,7 @@ class FakeSites:
                 else {"site": s, "default": self.default.get(s)} for s in sites}
 
     def _write(self, site, name, address, retire):
-        if self.fail:
+        if self.fail_shared if address == SHARED else self.fail:
             raise ml.ApplyError("murzak-shop-mail exited 1")
         self.default[site] = {"name": name, "emailId": address}
         self.writes.append((site, address))
@@ -1063,12 +1064,12 @@ class LinkSiteTest(LinkCase):
     def test_failed_shared_write_backs_off_and_keeps_the_credential(self):
         self.link()
         self.frappe.orders = []
-        self.sites.fail = True
+        self.sites.fail_shared = True
         self.assertEqual(self.link(), "failed")
         self.assertEqual(len(self.stalwart.creds), 1)
         self.assertEqual(self.link(), "backoff")
         self.clock += 1801
-        self.sites.fail = False
+        self.sites.fail_shared = False
         self.assertEqual(self.link(), "applied_shared")
         self.assertEqual(self.stalwart.creds, {})
         self.assertEqual(self.record(), {"emailId": SHARED})
@@ -1161,6 +1162,7 @@ class BackOffRulingTest(LinkCase):
         for method in ("ensure_alias", "create_credential"):
             with self.subTest(method=method):
                 self.setUp()
+                self.sites.default[SITE] = dict(SHARED_NOW)
                 self.stalwart.fail(method, 1)
                 self.assertEqual(self.link(), "failed")
                 self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
@@ -1345,7 +1347,7 @@ class StateErrorRulingTest(LinkCase):
         self.sites.fail = True
         with self.put_calls_fail(from_call=2):
             self.assertEqual(self.link(), "failed")
-        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual((self.sites.writes, self.stalwart.creds), ([], {}))
 
     def test_a_state_read_error_fails_only_that_site(self):
         self.frappe.accounts["WA-2"] = dict(ACTIVE)
@@ -1528,11 +1530,13 @@ class SweepTest(LinkCase):
         self.assertEqual(len(self.sites.writes), 2)
 
     def test_sweep_continues_after_one_failure(self):
+        self.sites.default[SITE] = dict(SHARED_NOW)
         self.frappe.unreadable.add(ACCOUNT)
         self.assertEqual(ml.sweep(self.ctx), 1)
         self.assertEqual(self.sites.writes, [(OTHER, SHARED)])
 
     def test_an_unexpected_error_does_not_stop_the_sweep(self):
+        self.sites.default[SITE] = dict(SHARED_NOW)
         del self.frappe.accounts[ACCOUNT]  # KeyError from the fake
         self.assertEqual(ml.sweep(self.ctx), 1)
         self.assertEqual(self.sites.writes, [(OTHER, SHARED)])
@@ -1543,12 +1547,232 @@ class SweepTest(LinkCase):
         self.assertEqual(ml.sweep(self.ctx), 1)
         self.assertEqual(self.sites.writes, [(OTHER, SHARED)])
 
-    def test_status_is_asked_once_for_all_sites(self):
+    def test_status_is_asked_once_for_all_sites_and_again_only_before_a_write(self):
         asked = []
         real = self.sites.status
         self.sites.status = lambda sites: asked.append(sites) or real(sites)
         ml.sweep(self.ctx)
+        self.assertEqual(asked, [[SITE, OTHER], [SITE], [OTHER]])
+        asked.clear()
+        ml.sweep(self.ctx)  # nothing to write
         self.assertEqual(asked, [[SITE, OTHER]])
+
+
+class SenderlessSiteRulingTest(LinkCase):
+    """Ruling (g): a failed pass does not leave a site without any sender."""
+
+    READS = ("frappe", "domain", "account", "list_credentials")
+    FAILURES = READS + ("ensure_alias", "create_credential", "write")
+
+    def break_(self, what):
+        if what == "frappe":
+            self.frappe.unreadable.add(ACCOUNT)
+        elif what == "write":
+            self.sites.fail = True
+        else:
+            self.stalwart.fail(what)
+
+    def test_a_failed_domain_write_gives_the_shared_sender_and_still_backs_off(self):
+        self.sites.fail = True
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.sites.writes, [(SITE, SHARED)])
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+        self.assertEqual(self.link(), "backoff")
+        self.assertEqual((self.stalwart.created, self.sites.writes), (1, [(SITE, SHARED)]))
+        self.clock += 1801
+        self.sites.fail = False
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.sites.default[SITE]["emailId"], "accounts@acme.co.ke")
+        self.assertEqual(self.sites.retired, ["Murzak POS"])
+
+    def test_every_kind_of_failure_gives_the_shared_sender(self):
+        for what in self.FAILURES:
+            with self.subTest(broken=what):
+                self.setUp()
+                self.break_(what)
+                self.assertEqual(self.link(), "failed")
+                self.assertEqual(self.sites.writes, [(SITE, SHARED)])
+                self.assertEqual(self.sites.retired, [])
+                self.assertEqual(self.stalwart.creds, {})
+                # Only a failed change starts the 30 minute wait.
+                self.assertEqual("retryAfter" in self.record(), what not in self.READS)
+
+    def test_a_site_with_a_sender_is_left_alone(self):
+        for current in (SHARED_NOW, {"name": "My Gmail", "emailId": "me@gmail.com"}):
+            for what in self.READS:
+                with self.subTest(broken=what, current=current["name"]):
+                    self.setUp()
+                    self.sites.default[SITE] = dict(current)
+                    self.break_(what)
+                    self.assertEqual(self.link(), "failed")
+                    self.assertEqual((self.sites.writes, self.sites.default[SITE]), ([], current))
+        for what in self.FAILURES:
+            with self.subTest(broken=what):
+                self.setUp()
+                self.sites.default[SITE] = dict(SHARED_NOW)
+                self.break_(what)
+                self.assertEqual(self.link(), "failed")
+                self.assertEqual((self.sites.writes, self.sites.default[SITE]), ([], SHARED_NOW))
+
+    def test_without_a_shared_sender_nothing_changes(self):
+        for what in self.FAILURES:
+            with self.subTest(broken=what):
+                self.setUp()
+                self.ctx.shared_from = None
+                self.break_(what)
+                self.assertEqual(self.link(), "failed")
+                self.assertEqual(self.sites.writes, [])
+
+    def test_an_unwritable_state_file_wins(self):
+        self.break_("frappe")
+        with self.put_calls_fail():
+            self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.sites.writes, [])
+        self.assertIn("Web Account: http 503", self.log_text())
+
+    def test_no_shared_sender_while_backing_off(self):
+        self.state.put(SITE, {"retryAfter": self.clock + 60})
+        self.assertEqual(self.link(), "backoff")
+        self.assertEqual(self.sites.writes, [])
+
+    def test_a_failed_shared_write_is_not_tried_twice(self):
+        attempts = []
+
+        def refuse(site, *, retire=None):
+            attempts.append(site)
+            raise ml.ApplyError("murzak-shop-mail exited 1")
+
+        self.sites.apply_shared = refuse
+        self.frappe.orders = []
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(attempts, [SITE])
+
+    def test_a_failing_fallback_is_only_logged(self):
+        self.sites.fail = self.sites.fail_shared = True
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.sites.writes, [])
+        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+        self.assertIn("could not give it the shared sender", self.log_text())
+        self.assertEqual(self.link(), "backoff")
+
+
+class FreshReadRulingTest(LinkCase):
+    """Ruling (h): the default is read again immediately before any sender write."""
+
+    OWN = {"name": "My Gmail", "emailId": "me@gmail.com"}
+    MINE = {"name": "Acme Traders", "emailId": "accounts@acme.co.ke"}
+
+    def pass_after(self, change):
+        """One pass whose first status read is taken before `change` happens."""
+        first = self.sites.status([SITE])[SITE]
+        change()
+        return ml.link_site(self.ctx, SITE, ACCOUNT, first)
+
+    def becomes(self, default):
+        return lambda: self.sites.default.update({SITE: dict(default)})
+
+    def unreadable(self):
+        self.sites.errors[SITE] = "OperationalError: gone"
+
+    def test_a_customers_new_sender_stops_the_domain_write(self):
+        self.assertEqual(self.pass_after(self.becomes(self.OWN)), "skipped_customer")
+        self.assertEqual((self.sites.writes, self.sites.default[SITE]), ([], self.OWN))
+        self.assertEqual(self.stalwart.creds, {})  # the new app password is not kept
+        self.assertEqual(self.record(), {})
+
+    def test_a_customers_new_sender_stops_the_shared_write(self):
+        self.frappe.orders = []
+        self.assertEqual(self.pass_after(self.becomes(self.OWN)), "skipped_customer")
+        self.assertEqual((self.sites.writes, self.sites.default[SITE]), ([], self.OWN))
+
+    def test_a_site_already_back_on_shared_is_not_written_and_keeps_no_password(self):
+        self.link()
+        self.frappe.orders = []
+        self.assertEqual(self.pass_after(self.becomes(SHARED_NOW)), "noop")
+        self.assertEqual(len(self.sites.writes), 1)  # only the first, domain, write
+        self.assertEqual(self.stalwart.creds, {})
+
+    def test_a_site_already_back_on_its_domain_is_not_written(self):
+        self.link()
+        self.sites.default[SITE] = dict(SHARED_NOW)
+        self.assertEqual(self.pass_after(self.becomes(self.MINE)), "noop")
+        self.assertEqual(len(self.sites.writes), 1)
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
+
+    def test_a_change_that_still_calls_for_the_write_retires_the_new_default(self):
+        self.assertEqual(self.pass_after(self.becomes(SHARED_NOW)), "applied_domain")
+        self.assertEqual(self.sites.retired, ["Murzak POS"])
+
+    def test_an_unused_password_that_cannot_be_deleted_is_remembered(self):
+        self.stalwart.fail("delete_credential", 1)
+        self.assertEqual(self.pass_after(self.becomes(self.OWN)), "skipped_customer")
+        self.assertEqual(self.record(), {"pendingRevoke": [ENTRY_C1]})
+
+    def test_an_unreadable_second_read_writes_nothing(self):
+        for orders in ([mail_row()], []):
+            with self.subTest(orders=len(orders)):
+                self.setUp()
+                self.frappe.orders = orders
+                self.assertEqual(self.pass_after(self.unreadable), "failed")
+                self.assertEqual((self.sites.writes, self.stalwart.creds), ([], {}))
+                self.assertEqual(self.record(), {})  # a failed read starts no back-off
+                self.assertIn("OperationalError: gone", self.log_text())
+
+    def test_the_shared_fallback_reads_the_default_again(self):
+        for name, change in (("own", self.becomes(self.OWN)), ("unreadable", self.unreadable)):
+            with self.subTest(change=name):
+                self.setUp()
+                self.frappe.unreadable.add(ACCOUNT)
+                self.assertEqual(self.pass_after(change), "failed")
+                self.assertEqual(self.sites.writes, [])
+
+    def test_a_write_that_landed_but_reported_failure_is_not_overwritten(self):
+        def lands_then_fails(site, **kw):
+            self.sites.default[site] = dict(self.MINE)
+            raise ml.ApplyError("murzak-shop-mail did not finish: TimeoutExpired")
+
+        self.sites.apply_domain = lands_then_fails
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual((self.sites.writes, self.sites.default[SITE]), ([], self.MINE))
+
+    def events(self):
+        seen = []
+
+        def record(owner, method):
+            real = getattr(owner, method)
+
+            def call(*args, **kw):
+                seen.append(method)
+                return real(*args, **kw)
+
+            setattr(owner, method, call)
+
+        for owner, method in ((self.sites, "status"), (self.sites, "apply_domain"),
+                              (self.sites, "apply_shared"), (self.stalwart, "create_credential")):
+            record(owner, method)
+        return seen
+
+    def test_the_second_read_comes_immediately_before_each_write(self):
+        seen = self.events()
+        self.link()
+        self.assertEqual(seen, ["status", "create_credential", "status", "apply_domain"])
+        seen.clear()
+        self.frappe.orders = []
+        self.link()
+        self.assertEqual(seen, ["status", "status", "apply_shared"])
+        seen.clear()
+        self.setUp()
+        seen = self.events()
+        self.frappe.unreadable.add(ACCOUNT)
+        self.link()
+        self.assertEqual(seen, ["status", "status", "apply_shared"])
+
+    def test_a_pass_that_writes_nothing_reads_once(self):
+        self.link()
+        seen = self.events()
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(seen, ["status"])
 
 
 class FrappeTest(unittest.TestCase):
@@ -1958,8 +2182,9 @@ class MainTest(unittest.TestCase):
 
     def test_site_links_one_site_end_to_end(self):
         self.assertEqual(ml.main(["site", SITE]), 0, self.err.getvalue())
+        read = ["shop-mail-bin", "--status", SITE]
         self.assertEqual([args for args, _ in self.run_fake.calls],
-                         [["shop-mail-bin", "--status", SITE], ["shop-mail-bin", SITE]])
+                         [read, read, ["shop-mail-bin", SITE]])
         self.assertEqual(json.loads(self.state_path.read_text()), {SITE: {"emailId": SHARED}})
         self.assertIn("applied_shared", self.err.getvalue())
         self.assertNotIn("SECRET2", self.err.getvalue())
@@ -1970,7 +2195,7 @@ class MainTest(unittest.TestCase):
 
     def test_sweep_end_to_end(self):
         self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
-        self.assertEqual(len(self.run_fake.calls), 2)
+        self.assertEqual(len(self.run_fake.calls), 3)  # read, read again, write
 
     def test_sweep_forgets_a_site_removed_from_the_bench(self):
         ml.State(self.state_path, print).put(OTHER, {"emailId": SHARED})
@@ -2071,7 +2296,7 @@ class MainTest(unittest.TestCase):
         with patched:
             self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
         self.assertEqual(len(calls), 1)
-        self.assertEqual(len(self.run_fake.calls), 2)
+        self.assertEqual(len(self.run_fake.calls), 3)
 
     def test_no_fcntl_means_no_lock(self):
         with mock.patch.object(ml, "fcntl", None):
