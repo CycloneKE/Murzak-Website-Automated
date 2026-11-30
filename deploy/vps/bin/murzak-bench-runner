@@ -144,6 +144,15 @@ if [ -x /usr/local/bin/murzak-shop-lifecycle ]; then
   /usr/local/bin/murzak-shop-lifecycle sweep || log "shop-lifecycle sweep reported a problem (see lines above); builds are unaffected"
 fi
 
+# ---- 0d. each customer site's outgoing email --------------------------------
+# Separate script (murzak-mail-link): a site sends from the customer's own
+# business email domain while they have one, otherwise from the shared sender.
+# Never blocks or fails this run. The time limit keeps a hung pass from holding
+# up builds; the script stops whatever it started, and a later run carries on.
+if [ -x /usr/local/bin/murzak-mail-link ]; then
+  timeout 600 /usr/local/bin/murzak-mail-link sweep || log "mail-link sweep reported a problem (see lines above); builds are unaffected"
+fi
+
 # ---- 1. fetch claimable jobs -----------------------------------------------
 jobs_json="$(curl -sS --max-time 30 -G -H "Authorization: $AUTH" -H "Accept: application/json" \
   "${BASE}/api/resource/${JOB_DOCTYPE// /%20}" \

@@ -30,9 +30,12 @@
 #   - If the website, the mail server or the site cannot be read, a site that
 #     has a sender is left as it is. A failed change is tried again after 30
 #     minutes.
-#   - A site with no sender at all is not left that way by a failure: it gets
-#     the shared sender, if the site and the state file can be read and written.
+#   - A site with no sender at all is not left that way by a failure, or by this
+#     host having no mail server file: it gets the shared sender, if the site and
+#     the state file can be read and written.
 #   - A site removed from the bench loses its app passwords and its record.
+#   - SIGTERM or SIGHUP (the runner and the provisioner run this under timeout)
+#     stops the run, including the script it is waiting for.
 #
 # CONFIG (environment overrides in brackets):
 #   /etc/murzak/frappe-api.env      [MURZAK_FRAPPE_ENV]  FRAPPE_BASE_URL,
@@ -40,7 +43,8 @@
 #   /etc/murzak/stalwart-admin.env  [MURZAK_STALWART_ENV]  mode 400 or 600.
 #       STALWART_URL, STALWART_API_KEY, STALWART_AUTH=bearer|basic,
 #       STALWART_API_USER (basic only), MAIL_HOST, MAIL_SMTP_PORT (465).
-#       Without the file no site is moved to a customer's domain.
+#       Without the file no site is moved to a customer's domain; a site with no
+#       sender still gets the shared one.
 #   /etc/murzak/shop-mail.env       [MURZAK_SHOP_MAIL_ENV]  optional; its
 #       SHOP_MAIL_FROM is the shared sender. Without it nothing falls back.
 #   /var/lib/murzak/mail-link.json  [MURZAK_MAIL_LINK_STATE]
@@ -48,6 +52,7 @@
 #
 # Exit codes: 0 done or nothing to do (also when another run holds the lock)
 #             1 something failed        2 bad input or unsafe configuration
+#             128+N stopped by signal N (143 SIGTERM, 129 SIGHUP)
 # Diagnostics go to stderr.
 #
 # SECRETS: the mail server key and the app passwords are never logged, put on a
@@ -546,6 +551,65 @@ class Frappe:
         return [row for row in rows if row["web_account"] == web_account]
 
 
+# ------------------------------------------------------------- stop signals --
+
+class Stopped(BaseException):
+    """SIGTERM or SIGHUP told the run to stop. Not an Exception, so nothing that
+    contains one site's trouble can swallow it."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+class StopSignals:
+    """Raises the first SIGTERM or SIGHUP of a run as Stopped. Later ones are
+    ignored, so that none cuts the clean-up short."""
+
+    def __init__(self):
+        self._holds = 0
+        self._received = None
+        self._raised = False
+
+    def _handle(self, signum, frame) -> None:
+        if self._received is None:
+            self._received = signum
+            self._deliver()
+
+    def _deliver(self) -> None:
+        if not self._holds and not self._raised and self._received is not None:
+            self._raised = True
+            raise Stopped(self._received)
+
+    @contextlib.contextmanager
+    def held(self):
+        """A stop signal that arrives inside is raised on the way out instead."""
+        self._holds += 1
+        try:
+            yield
+        finally:
+            self._holds -= 1
+            self._deliver()
+
+    @contextlib.contextmanager
+    def handled(self):
+        """Handle the signals for the length of one run."""
+        self._received, self._raised = None, False
+        previous = {}
+        for name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, name, None)  # Windows has no SIGHUP
+            if signum is not None:
+                previous[signum] = signal.signal(signum, self._handle)
+        try:
+            yield
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
+_stop_signals = StopSignals()
+
+
 # -------------------------------------------------------------------- bench --
 
 class ApplyError(Exception):
@@ -589,16 +653,25 @@ def _stop(process: subprocess.Popen) -> None:
 
 def _run_in_group(args: list[str], *, env: dict, input: bytes,
                   timeout: float) -> subprocess.CompletedProcess:
-    """subprocess.run with captured output, except that a timeout or an interrupt
-    stops the whole process group, not only the direct child: the sudo and bench
-    processes murzak-shop-mail starts would otherwise run on and could still save."""
-    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, start_new_session=True) as process:
-        try:
-            out, err = process.communicate(input, timeout=timeout)
-        except BaseException:
-            _stop(process)
-            raise
+    """subprocess.run with captured output, except that a timeout, an interrupt or
+    a stop signal stops the whole process group, not only the direct child: the
+    sudo and bench processes murzak-shop-mail starts would otherwise run on and
+    could still save."""
+    process = None
+    try:
+        with _stop_signals.held():  # raised only once there is a process to stop
+            process = subprocess.Popen(args, env=env, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True)
+        out, err = process.communicate(input, timeout=timeout)
+    except BaseException:
+        if process is not None:
+            with _stop_signals.held():  # a stop that began for another reason finishes
+                _stop(process)
+        raise
+    finally:
+        if process is not None:
+            process.__exit__(None, None, None)  # closes the pipes and reaps it
     return subprocess.CompletedProcess(args, process.returncode, out, err)
 
 
@@ -891,7 +964,8 @@ def _discard(ctx: Ctx, site: str, record: dict, account_id: str, credential_id: 
 def _save_applied(ctx: Ctx, site: str, record: dict) -> bool:
     """Record what was just written to the site."""
     try:
-        ctx.state.put(site, record)
+        with _stop_signals.held():  # the site has changed: record that before stopping
+            ctx.state.put(site, record)
     except OSError as error:
         ids = {k: record[k] for k in ("accountId", "credentialId", "pendingRevoke") if k in record}
         ctx.log(f"WARNING: {site} now sends as {record['emailId']} but the state file could not "
@@ -942,8 +1016,8 @@ def _log_landed(ctx: Ctx, site: str, error: Exception) -> None:
 
 
 def _fall_back(ctx: Ctx, site: str, current: dict | None) -> None:
-    """After a failed pass, give a site that has no sender at all the shared one.
-    Whatever goes wrong here is only logged."""
+    """When the sender a site should have cannot be set, give a site that has none
+    at all the shared one. Whatever goes wrong here is only logged."""
     if current is not None or not ctx.shared_from:
         return
     try:
@@ -1104,7 +1178,8 @@ def _link(ctx: Ctx, site: str, web_account: str, status) -> str:
         orders = good_orders(account, parse_orders(ctx.frappe.mail_orders(web_account)))
         if orders and ctx.stalwart is None:
             ctx.log(f"{site}: has live business email but the mail server is not configured "
-                    "here; left as it is")
+                    "here; it cannot be moved to its domain")
+            _fall_back(ctx, site, current)  # a new shop must still be able to send
             return "left"
         sender = _find_sender(ctx, site, orders) if orders else None
         own = _site_credentials(ctx, site, sender.account_id) if sender else set()
@@ -1339,19 +1414,27 @@ def main(argv: list[str]) -> int:
     suffix = _setting("BENCH_SITE_SUFFIX", "erp.murzaktech.tech")
     state_path = Path(_setting("MURZAK_MAIL_LINK_STATE", "/var/lib/murzak/mail-link.json"))
     try:
-        if not os.path.isdir(bench / "sites"):
-            raise ConfigError(f"no sites folder in {bench}")
-        ctx = _context(bench, suffix, state_path)
-        if site is not None and not ctx.sites.exists(site):
-            raise ConfigError(f"{site!r} is not a tenant site (*.{suffix}) on this bench")
-    except ConfigError as error:
-        _log(f"REFUSED: {error}")
-        return 2
-    try:
-        return _run(ctx, site, state_path)
-    except Exception as error:
-        _log(f"{site or 'sweep'} failed: {error if isinstance(error, OSError) else _why(error)}")
-        return 1
+        with _stop_signals.handled():
+            try:
+                if not os.path.isdir(bench / "sites"):
+                    raise ConfigError(f"no sites folder in {bench}")
+                ctx = _context(bench, suffix, state_path)
+                if site is not None and not ctx.sites.exists(site):
+                    raise ConfigError(
+                        f"{site!r} is not a tenant site (*.{suffix}) on this bench")
+            except ConfigError as error:
+                _log(f"REFUSED: {error}")
+                return 2
+            try:
+                return _run(ctx, site, state_path)
+            except Exception as error:
+                _log(f"{site or 'sweep'} failed: "
+                     f"{error if isinstance(error, OSError) else _why(error)}")
+                return 1
+    except Stopped as stop:
+        _log(f"{site or 'sweep'} stopped by {signal.Signals(stop.signum).name}; "
+             "unfinished work is left for a later sweep")
+        return 128 + stop.signum
 
 
 if __name__ == "__main__":

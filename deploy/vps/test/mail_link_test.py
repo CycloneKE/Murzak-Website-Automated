@@ -997,11 +997,45 @@ class LinkSiteTest(LinkCase):
         self.assertEqual(self.link(), "applied_shared")
         self.assertEqual(self.stalwart.changes(), [])
 
-    def test_stalwart_not_configured_leaves_a_site_with_live_email(self):
+    def test_stalwart_not_configured_gives_a_senderless_site_the_shared_sender(self):
         self.ctx.stalwart = None
         self.assertEqual(self.link(), "left")
-        self.assertEqual((self.sites.writes, self.record()), ([], None))
+        self.assertEqual(self.sites.writes, [(SITE, SHARED)])
+        self.assertEqual((self.sites.retired, self.record()), ([], {}))
         self.assertIn("not configured", self.log_text())
+        self.assertEqual(self.link(), "left")
+        self.assertEqual(self.sites.writes, [(SITE, SHARED)])  # it has a sender now
+
+    def test_stalwart_not_configured_leaves_a_site_with_any_sender(self):
+        self.ctx.stalwart = None
+        for current in (SHARED_NOW, {"name": "My Gmail", "emailId": "me@gmail.com"},
+                        {"name": "Acme Traders", "emailId": "accounts@acme.co.ke"}):
+            with self.subTest(current=current["name"]):
+                self.sites.default[SITE] = dict(current)
+                self.assertEqual(self.link(), "left")
+                self.assertEqual((self.sites.writes, self.sites.default[SITE]), ([], current))
+        self.assertIsNone(self.record())
+
+    def test_stalwart_not_configured_and_no_shared_sender_writes_nothing(self):
+        self.ctx.stalwart = None
+        self.ctx.shared_from = None
+        self.assertEqual(self.link(), "left")
+        self.assertEqual((self.sites.writes, self.record()), ([], None))
+
+    def test_stalwart_not_configured_reads_the_default_again_before_writing(self):
+        self.ctx.stalwart = None
+        first = self.sites.status([SITE])[SITE]
+        own = {"name": "My Gmail", "emailId": "me@gmail.com"}
+        self.sites.default[SITE] = dict(own)  # set after the pass began
+        self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "left")
+        self.assertEqual((self.sites.writes, self.sites.default[SITE]), ([], own))
+
+    def test_stalwart_not_configured_and_a_failed_shared_write_is_only_logged(self):
+        self.ctx.stalwart = None
+        self.sites.fail_shared = True
+        self.assertEqual(self.link(), "left")
+        self.assertEqual(self.sites.writes, [])
+        self.assertIn("could not give it the shared sender", self.log_text())
 
     def test_stalwart_not_configured_still_gives_others_the_shared_sender(self):
         self.ctx.stalwart = None
@@ -2383,7 +2417,9 @@ SHOP_MAIL_NAME=Murzak\\ POS
 """
 
 
-class MainTest(unittest.TestCase):
+class MainCase(unittest.TestCase):
+    """A bench and its config files, with the network and murzak-shop-mail faked."""
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -2438,6 +2474,8 @@ class MainTest(unittest.TestCase):
         self.assertEqual(ml.main(list(argv)), 2, self.err.getvalue())
         self.assertEqual((self.http_calls, self.run_fake.calls), ([], []))
 
+
+class MainTest(MainCase):
     def test_bad_arguments(self):
         for argv in ([], ["go"], ["site"], ["sweep", "x"], ["site", SITE, OTHER]):
             with self.subTest(argv=argv):
@@ -2590,6 +2628,263 @@ class MainTest(unittest.TestCase):
         with patched:
             self.assertEqual(ml.main(["sweep"]), 1)
         self.assertEqual(self.run_fake.calls, [])
+
+
+REAL_RUN_IN_GROUP = ml._run_in_group
+STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+
+class StopSignalTest(MainCase):
+    """Ruling (i): SIGTERM or SIGHUP (what `timeout` sends) stops the script being
+    waited for and ends the run. A sweep of two sites, each needing the shared
+    sender, with only subprocess.Popen faked."""
+
+    def setUp(self):
+        super().setUp()
+        write_site(self.bench, OTHER, {"murzak_web_account": ACCOUNT})
+        # Stands in for the default action, so that a signal nothing handles fails
+        # the test instead of ending the test run.
+        self.unhandled = []
+        self.sentinel = lambda signum, frame: self.unhandled.append(signum)
+        for signum in STOP_SIGNALS:
+            self.addCleanup(signal.signal, signum, signal.signal(signum, self.sentinel))
+        self.started, self.waited, self.stopped = [], [], []
+        self.at_start = self.at_wait = self.at_stop = lambda args: None
+        for target, name, value in ((ml, "_run_in_group", REAL_RUN_IN_GROUP),
+                                    (ml.subprocess, "Popen", self.popen),
+                                    (ml, "_stop", self.stop)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def popen(self, args, **kw):
+        case, args = self, list(args[1:])
+
+        class Process:
+            pid = 4321
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                case.waited.append(args)
+                case.at_wait(args)
+                if args[0] != "--status":
+                    return b"", b""
+                lines = [json.dumps({"site": s, "default": None}) for s in args[1:]]
+                return "\n".join(lines).encode(), b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        self.started.append(args)
+        self.at_start(args)
+        process = Process()
+        process.args = args
+        return process
+
+    def stop(self, process):
+        self.at_stop(process.args)
+        self.stopped.append(process.args)  # reached only if the stop was not cut short
+
+    FIRST_WRITE = [SITE]
+    UP_TO_FIRST_WRITE = [["--status", SITE, OTHER], ["--status", SITE], [SITE]]
+
+    def on_first_write(self, action):
+        return lambda args: action() if args == self.FIRST_WRITE else None
+
+    def assert_stopped_run(self, signum):
+        self.assertEqual(ml.main(["sweep"]), 128 + signum, self.err.getvalue())
+        # Nothing was started for the second site, and nothing went unhandled.
+        self.assertEqual(self.started, self.UP_TO_FIRST_WRITE)
+        self.assertEqual(self.stopped, [self.FIRST_WRITE])
+        self.assertEqual(self.unhandled, [])
+        self.assertIn(f"stopped by {signal.Signals(signum).name}", self.err.getvalue())
+
+    def test_a_signal_stops_the_script_being_waited_for_and_ends_the_run(self):
+        for signum in STOP_SIGNALS:
+            with self.subTest(signal=signum):
+                self.started.clear()
+                self.stopped.clear()
+                self.at_wait = self.on_first_write(lambda: signal.raise_signal(signum))
+                self.assert_stopped_run(signum)
+
+    def test_further_signals_do_not_cut_the_stop_short(self):
+        self.at_wait = self.on_first_write(lambda: signal.raise_signal(signal.SIGTERM))
+        self.at_stop = lambda args: [signal.raise_signal(s) for s in STOP_SIGNALS]
+        self.assert_stopped_run(signal.SIGTERM)
+
+    def test_a_signal_during_a_stop_already_under_way_waits_for_it(self):
+        def time_out():
+            raise subprocess.TimeoutExpired("shop-mail", 120)
+
+        self.at_wait = self.on_first_write(time_out)
+        self.at_stop = lambda args: signal.raise_signal(signal.SIGTERM)
+        self.assert_stopped_run(signal.SIGTERM)
+
+    def test_a_signal_while_the_script_starts_still_stops_it(self):
+        self.at_start = self.on_first_write(lambda: signal.raise_signal(signal.SIGTERM))
+        self.assert_stopped_run(signal.SIGTERM)
+        self.assertNotIn(self.FIRST_WRITE, self.waited)
+
+    def test_a_signal_while_a_write_is_recorded_waits_for_the_record(self):
+        real = ml.State.put
+
+        def put(state, site, record):
+            if "emailId" in record:
+                signal.raise_signal(signal.SIGTERM)
+            real(state, site, record)
+
+        with mock.patch.object(ml.State, "put", put):
+            self.assertEqual(ml.main(["sweep"]), 128 + signal.SIGTERM, self.err.getvalue())
+        self.assertEqual(json.loads(self.state_path.read_text()), {SITE: {"emailId": SHARED}})
+        self.assertEqual((self.started, self.stopped), (self.UP_TO_FIRST_WRITE, []))
+
+    def test_the_previous_handlers_are_put_back(self):
+        self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
+        for signum in STOP_SIGNALS:
+            self.assertIs(signal.getsignal(signum), self.sentinel)
+
+    def test_the_next_run_starts_unstopped(self):
+        self.at_wait = self.on_first_write(lambda: signal.raise_signal(signal.SIGTERM))
+        self.assert_stopped_run(signal.SIGTERM)
+        self.at_wait = lambda args: None
+        self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
+
+
+@unittest.skipUnless(os.name == "posix", "signals and process groups are POSIX only")
+class RealStopSignalTest(MainCase):
+    """The script as the runner starts it, signalled while murzak-shop-mail runs."""
+
+    def run_and_stop(self, prefix, send, expected):
+        started, marker = self.tmp / "started", self.tmp / "saved"
+        shop_mail = self.tmp / "slow-shop-mail"
+        shop_mail.write_bytes(
+            f"#!/bin/sh\n(sleep 5; touch '{marker}') &\ntouch '{started}'\nsleep 60\n".encode())
+        shop_mail.chmod(0o755)
+        env = {**os.environ, "MURZAK_SHOP_MAIL_BIN": str(shop_mail)}
+        command = [*prefix, sys.executable, "-B", str(BIN / "murzak-mail-link"), "site", SITE]
+        with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as process:
+            try:
+                deadline = time.monotonic() + 20
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(started.exists(), "murzak-shop-mail never started")
+                if send:
+                    process.send_signal(send)
+                self.assertEqual(process.wait(timeout=30), expected)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        time.sleep(6)
+        self.assertFalse(marker.exists(), "what murzak-shop-mail started was left running")
+        started.unlink()
+
+    def test_a_signal_leaves_nothing_running(self):
+        for signum in STOP_SIGNALS:
+            with self.subTest(signal=signum):
+                self.run_and_stop([], signum, 128 + signum)
+
+    @unittest.skipUnless(shutil.which("timeout"), "coreutils timeout is needed")
+    def test_timeout_leaves_nothing_running(self):
+        self.run_and_stop(["timeout", "3"], None, 124)
+
+
+class WiringTest(unittest.TestCase):
+    """The bench runner and the provisioner call the script and survive it."""
+
+    RUNNER = ("# ---- 0d.", "# ---- 1. fetch")
+    PROVISION = ("# ---- 6d.", "# ---- 7. result")
+
+    def test_wiring_is_non_fatal(self):
+        runner = (BIN / "murzak-bench-runner").read_text(encoding="utf-8")
+        self.assertIn("/usr/local/bin/murzak-mail-link sweep || log", runner)
+        prov = (BIN / "murzak-bench-provision").read_text(encoding="utf-8")
+        self.assertIn('/usr/local/bin/murzak-mail-link site "$SITE" >&2 || mail_rc=$?', prov)
+
+    def test_both_calls_have_a_time_limit(self):
+        runner = (BIN / "murzak-bench-runner").read_text(encoding="utf-8")
+        self.assertIn("timeout 600 /usr/local/bin/murzak-mail-link sweep || log", runner)
+        prov = (BIN / "murzak-bench-provision").read_text(encoding="utf-8")
+        self.assertIn(
+            'timeout 300 /usr/local/bin/murzak-mail-link site "$SITE" >&2 || mail_rc=$?', prov)
+
+    def run_block(self, script, markers, exits, variables=""):
+        """Run one step of a host script in strict mode. `exits` maps the commands
+        that are installed to their exit codes."""
+        text = (BIN / script).read_text(encoding="utf-8")
+        begin, end = (text.index(marker) for marker in markers)
+        with tempfile.TemporaryDirectory() as folder:
+            stubs = pathlib.Path(folder)
+            for name, code in exits.items():
+                stub = stubs / name
+                stub.write_bytes(f'#!/bin/sh\necho "ran {name} $*"\nexit {code}\n'.encode())
+                stub.chmod(0o755)
+            block = text[begin:end].replace("/usr/local/bin/", stubs.as_posix() + "/")
+            harness = ("set -euo pipefail\n"
+                       "log() { printf 'log: %s\\n' \"$*\" >&2; }\n"
+                       "timeout() { echo \"limit $1\" >&2; shift; \"$@\"; }\n"
+                       f"{variables}\n{block}\necho reached-the-end\n")
+            done = subprocess.run([BASH], input=harness.encode(), capture_output=True, timeout=60)
+        out, err = done.stdout.decode(), done.stderr.decode()
+        self.assertEqual(done.returncode, 0, err)
+        self.assertEqual(out.splitlines()[-1], "reached-the-end", err)
+        return out, err
+
+    @unittest.skipUnless(BASH, "bash is needed")
+    def test_the_runner_step(self):
+        out, err = self.run_block("murzak-bench-runner", self.RUNNER, {"murzak-mail-link": 0})
+        self.assertIn("ran murzak-mail-link sweep", out)
+        self.assertEqual(err.splitlines(), ["limit 600"])
+        for code in (1, 2, 124, 143):
+            with self.subTest(exit=code):
+                _, err = self.run_block(
+                    "murzak-bench-runner", self.RUNNER, {"murzak-mail-link": code})
+                self.assertIn("builds are unaffected", err)
+        out, err = self.run_block("murzak-bench-runner", self.RUNNER, {})
+        self.assertEqual((out.splitlines(), err), (["reached-the-end"], ""))
+
+    def provision(self, exits, pos_host=""):
+        out, err = self.run_block(
+            "murzak-bench-provision", self.PROVISION, exits,
+            f"SITE={SITE}\nPOS_HOST={pos_host}")
+        # Only the JSON result may reach the provisioner's stdout.
+        self.assertEqual(out.splitlines(), ["reached-the-end"])
+        return err
+
+    @unittest.skipUnless(BASH, "bash is needed")
+    def test_the_provisioner_calls_mail_link_for_every_site(self):
+        for pos_host in ("", "acme.pos.murzaktech.tech"):
+            with self.subTest(pos=bool(pos_host)):
+                err = self.provision({"murzak-mail-link": 0, "murzak-shop-mail": 0}, pos_host)
+                self.assertEqual(err.splitlines(), ["limit 300", f"ran murzak-mail-link site {SITE}"])
+
+    @unittest.skipUnless(BASH, "bash is needed")
+    def test_a_mail_link_failure_is_a_warning_naming_the_command(self):
+        for code in (1, 2, 124, 143):
+            with self.subTest(exit=code):
+                err = self.provision({"murzak-mail-link": code})
+                self.assertIn("log: WARNING", err)
+                self.assertIn(f"(murzak-mail-link site {SITE} exit {code})", err)
+                self.assertIn(f"run: murzak-mail-link site {SITE}", err)
+
+    @unittest.skipUnless(BASH, "bash is needed")
+    def test_without_mail_link_a_pos_shop_still_uses_shop_mail(self):
+        pos = "acme.pos.murzaktech.tech"
+        err = self.provision({"murzak-shop-mail": 0}, pos)
+        self.assertEqual(err.splitlines(), [f"ran murzak-shop-mail {SITE}"])
+        err = self.provision({"murzak-shop-mail": 3}, pos)
+        self.assertIn("log: NOTE", err)
+        self.assertIn(f"murzak-shop-mail {SITE} exit 3", err)
+        err = self.provision({"murzak-shop-mail": 1}, pos)
+        self.assertIn(f"(murzak-shop-mail {SITE} exit 1)", err)
+        self.assertIn(f"run: murzak-shop-mail {SITE}", err)
+
+    @unittest.skipUnless(BASH, "bash is needed")
+    def test_without_mail_link_an_erp_site_gets_no_mail_step(self):
+        self.assertEqual(self.provision({"murzak-shop-mail": 1}), "")
 
 
 if __name__ == "__main__":
