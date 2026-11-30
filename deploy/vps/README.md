@@ -321,9 +321,10 @@ and inventing one would be worse than returning nothing.
 A new shop starts with no Email Account, so its own "Email me a code" password
 reset fails with "We could not send the email just now". `bin/murzak-shop-mail`
 adds one. `murzak-bench-provision` sets up email for every new site through
-`murzak-mail-link` (next section); on a host without that script it calls
-`murzak-shop-mail` for POS shops only. A failure there never blocks the build;
-it only logs a warning.
+`murzak-mail-link` (next section). It calls `murzak-shop-mail` itself, for POS
+shops only, on a host without that script, or when that script fails and the
+shop has no sender. A failure there never blocks the build; it only logs a
+warning.
 
 **Use a dedicated key from a transactional mail provider (Brevo, Mailgun, Amazon
 SES), never the Gmail account that api.pos uses.** Every shop owner is System
@@ -379,8 +380,9 @@ each one sends from). It updates the existing account in place.
 `accounts@<their own domain>` while their account has live Business Email, and
 as the shared sender above otherwise. A sender the customer set up themselves is
 never replaced. `murzak-bench-runner` runs it on every pass (10 minute limit) and
-`murzak-bench-provision` for each new site (5 minute limit); neither can fail a
-build. It needs `/etc/murzak/stalwart-admin.env` to use a customer's domain.
+`murzak-bench-provision` for each new site (5 minute limit), each with a forced
+kill 30 seconds after the limit; neither can fail a build. It needs
+`/etc/murzak/stalwart-admin.env` to use a customer's domain.
 
 Install, checks and rollback:
 [`docs/runbooks/business-email-erp-sender.md`](../../docs/runbooks/business-email-erp-sender.md).

@@ -13,7 +13,13 @@ Design: `docs/superpowers/specs/2026-11-25-business-email-erp-sender-design.md`
 - the customer set up their own outgoing account: nothing is changed.
 
 `murzak-bench-runner` runs it on every pass (10 minute limit).
-`murzak-bench-provision` runs it for each new site (5 minute limit).
+`murzak-bench-provision` runs it for each new site (5 minute limit). At the limit
+it is told to stop, and is killed if it is still running 30 seconds later.
+
+If that run fails for a new POS shop, for any reason, the provisioner asks
+`murzak-shop-mail --status` and gives the shop the shared sender only if it has
+no sender at all. A shop with any sender, or one that cannot be read, is left
+alone. The log says which of these happened.
 
 **Not yet verified on Linux.** The code was written and tested on Windows, where
 the tests for signals, process groups and file modes are skipped. Steps 3 and 6
@@ -168,7 +174,7 @@ echo '{"murzak_web_account": "slow-test"}' > "$T/bench/sites/$S/site_config.json
 printf '#!/bin/sh\ntouch %s/out/started\nsleep 47\ntouch %s/out/survived\n' "$T" "$T" > "$T/bench/env/bin/python"
 chmod -R a+rX "$T"; chmod a+x "$T/bench/env/bin/python"; chmod 1777 "$T/out"
 
-sudo env BENCH_DIR="$T/bench" MURZAK_MAIL_LINK_STATE="$T/state.json" timeout 10 /usr/local/bin/murzak-mail-link site "$S"; echo "exit $?"
+sudo env BENCH_DIR="$T/bench" MURZAK_MAIL_LINK_STATE="$T/state.json" timeout -k 30 10 /usr/local/bin/murzak-mail-link site "$S"; echo "exit $?"
 pgrep -af 'sleep 47' || echo "nothing left running"
 sleep 50; ls -A "$T/out"
 ```
@@ -233,7 +239,7 @@ When you are ready for the warning at the top to happen, run one full pass and
 read it:
 
 ```bash
-sudo timeout 600 /usr/local/bin/murzak-mail-link sweep; echo "exit $?"
+sudo timeout -k 30 600 /usr/local/bin/murzak-mail-link sweep; echo "exit $?"
 ```
 
 ## 9. Switch it on
@@ -263,11 +269,14 @@ Look for `sweep done:` and the counts.
 - ERP/POS mail counts against the owner mailbox's hourly sending limit.
 - `murzak-mail-link` never replaces a customer's own default sender.
 - A pass cut off at its limit logs `stopped by SIGTERM`; builds carry on and a
-  later pass does the rest.
+  later pass does the rest. If instead it had to be killed (no such line), check
+  with `pgrep -af murzak-shop-mail` that nothing it started is still running.
 - If it logs `REFUSED:` (for example the wrong file mode on
-  `stalwart-admin.env`, or a missing setting), it does nothing at all, so new
-  sites get no sender either. Fix the file. For a shop that cannot wait:
-  `sudo murzak-shop-mail <site>`.
+  `stalwart-admin.env`, or a missing setting), it does nothing at all. Fix the
+  file. Until then a new POS shop still gets the shared sender from the
+  provisioner, but new ERP-only sites get none. For a site that cannot wait,
+  first check that it has no sender (`sudo murzak-shop-mail --status <site>`),
+  then run `sudo murzak-shop-mail <site>`.
 - `/var/lib/murzak/mail-link.json` records what was written to each site. It
   holds no passwords. **Do not delete it:** without it, the domain senders this
   script set look like the customer's own and are never changed again, not even

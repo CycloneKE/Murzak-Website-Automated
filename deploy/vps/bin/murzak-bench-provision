@@ -342,26 +342,53 @@ fi
 # /etc/murzak/shop-mail.env (a dedicated provider key, NOT the shared Gmail one:
 # every owner is System Manager and can read a stored password). On a host
 # without murzak-mail-link, a POS shop gets the shared sender from
-# murzak-shop-mail and an ERP-only site gets none.
+# murzak-shop-mail and an ERP-only site gets none. If murzak-mail-link fails, a
+# POS shop with no sender also gets the shared one that way.
 #
 # Deliberately non-fatal and last: a paid site must be delivered even if mail
 # is not configured or a provider is down, and a failure here would otherwise
-# make the runner retry a build that already succeeded. Both commands are
-# idempotent; re-run the one named in the warning once the cause is fixed.
+# make the runner retry a build that already succeeded. Every call has a time
+# limit, with a forced kill 30 seconds later. Both commands are idempotent;
+# re-run the one named in the warning once the cause is fixed.
 mail_rc=0
 mail_cmd=""
+fallback_host=""   # set when a POS shop's murzak-mail-link run failed
 if [ -x /usr/local/bin/murzak-mail-link ]; then
   mail_cmd="murzak-mail-link site ${SITE}"
-  timeout 300 /usr/local/bin/murzak-mail-link site "$SITE" >&2 || mail_rc=$?
+  timeout -k 30 300 /usr/local/bin/murzak-mail-link site "$SITE" >&2 || mail_rc=$?
+  [ "$mail_rc" -eq 0 ] || fallback_host="$POS_HOST"
 elif [ -n "$POS_HOST" ]; then
   mail_cmd="murzak-shop-mail ${SITE}"
-  /usr/local/bin/murzak-shop-mail "$SITE" >&2 || mail_rc=$?
+  timeout -k 30 120 /usr/local/bin/murzak-shop-mail "$SITE" >&2 || mail_rc=$?
 fi
 case "$mail_rc" in
   0) ;;
   3) log "NOTE: shop email is not configured on this host (${mail_cmd} exit 3); ${SITE} cannot send reset or notification email yet" ;;
   *) log "WARNING: could not set up outgoing email on ${SITE} (${mail_cmd} exit ${mail_rc}); the site is built and usable. Fix it, then run: ${mail_cmd}" ;;
 esac
+
+# A failing murzak-mail-link (for any reason, a refused config or the time limit
+# included) must not leave a new POS shop unable to send. It gets the shared
+# sender, but only when the site reports no default sender at all: one it does
+# have may be the customer's own and is never replaced, and a report that cannot
+# be read changes nothing.
+if [ -n "$fallback_host" ]; then
+  sender="$(timeout -k 30 120 /usr/local/bin/murzak-shop-mail --status "$SITE")" || sender=""
+  case "$sender" in
+    "{\"site\": \"${SITE}\", \"default\": null}")
+      fallback_rc=0
+      timeout -k 30 120 /usr/local/bin/murzak-shop-mail "$SITE" >&2 || fallback_rc=$?
+      if [ "$fallback_rc" -eq 0 ]; then
+        log "NOTE: ${SITE} had no sender; murzak-shop-mail gave it the shared one"
+      else
+        log "WARNING: ${SITE} has no sender and murzak-shop-mail could not give it the shared one (exit ${fallback_rc}). Fix it, then run: murzak-shop-mail ${SITE}"
+      fi ;;
+    "{\"site\": \"${SITE}\", \"default\": {"*)
+      log "NOTE: ${SITE} already has a sender; left as it is" ;;
+    *)
+      log "WARNING: could not read the sender of ${SITE}, so no shared sender was set. Check with: murzak-shop-mail --status ${SITE}" ;;
+  esac
+fi
 
 # ---- 7. result -------------------------------------------------------------
 # THE only stdout line. admin is empty on an adopted site — we do not know the
