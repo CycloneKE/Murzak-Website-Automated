@@ -321,10 +321,9 @@ and inventing one would be worse than returning nothing.
 A new shop starts with no Email Account, so its own "Email me a code" password
 reset fails with "We could not send the email just now". `bin/murzak-shop-mail`
 adds one. `murzak-bench-provision` sets up email for every new site through
-`murzak-mail-link` (next section). It calls `murzak-shop-mail` itself, for POS
-shops only, on a host without that script, or when that script fails and the
-shop has no sender. A failure there never blocks the build; it only logs a
-warning.
+`murzak-mail-link` (next section). When that script is missing or fails, it calls
+`murzak-shop-mail` itself, only for a POS shop that has no sender. A failure
+there never blocks the build; it only logs a warning.
 
 **Use a dedicated key from a transactional mail provider (Brevo, Mailgun, Amazon
 SES), never the Gmail account that api.pos uses.** Every shop owner is System
@@ -339,6 +338,7 @@ One-time setup on the VPS:
    gives you SPF and DKIM DNS records; add a DMARC record too), then create an
    SMTP key.
 2. Install the script: `sudo install -m 0755 bin/murzak-shop-mail /usr/local/bin/`
+   (before a newer `murzak-bench-provision`, which uses its `--status` mode).
 3. Create the config. The password prompt does not echo and never lands in shell
    history, and `%q` quotes it safely:
 

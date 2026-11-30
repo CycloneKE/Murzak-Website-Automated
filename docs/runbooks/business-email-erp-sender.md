@@ -16,10 +16,10 @@ Design: `docs/superpowers/specs/2026-11-25-business-email-erp-sender-design.md`
 `murzak-bench-provision` runs it for each new site (5 minute limit). At the limit
 it is told to stop, and is killed if it is still running 30 seconds later.
 
-If that run fails for a new POS shop, for any reason, the provisioner asks
-`murzak-shop-mail --status` and gives the shop the shared sender only if it has
-no sender at all. A shop with any sender, or one that cannot be read, is left
-alone. The log says which of these happened.
+If that run fails for a POS shop, for any reason, or `murzak-mail-link` is not
+installed, the provisioner asks `murzak-shop-mail --status` and gives the shop
+the shared sender only if it has no sender at all. A shop with any sender, or one
+that cannot be read, is left alone. The log says which of these happened.
 
 **Not yet verified on Linux.** The code was written and tested on Windows, where
 the tests for signals, process groups and file modes are skipped. Steps 3 and 6
@@ -244,6 +244,9 @@ sudo timeout -k 30 600 /usr/local/bin/murzak-mail-link sweep; echo "exit $?"
 
 ## 9. Switch it on
 
+The new provisioner needs the `murzak-shop-mail` from step 5: with an older one
+it cannot read a shop's sender, so it sets none.
+
 **On the server (shell)**:
 
 ```bash
@@ -273,8 +276,8 @@ Look for `sweep done:` and the counts.
   with `pgrep -af murzak-shop-mail` that nothing it started is still running.
 - If it logs `REFUSED:` (for example the wrong file mode on
   `stalwart-admin.env`, or a missing setting), it does nothing at all. Fix the
-  file. Until then a new POS shop still gets the shared sender from the
-  provisioner, but new ERP-only sites get none. For a site that cannot wait,
+  file. Until then the provisioner still gives the shared sender to a POS shop
+  that has none, but new ERP-only sites get none. For a site that cannot wait,
   first check that it has no sender (`sudo murzak-shop-mail --status <site>`),
   then run `sudo murzak-shop-mail <site>`.
 - `/var/lib/murzak/mail-link.json` records what was written to each site. It
@@ -286,9 +289,10 @@ Look for `sweep done:` and the counts.
 
 All **on the server (shell)**.
 
-1. Stop it from running. The runner then skips it, and the provisioner goes back
-   to `murzak-shop-mail` for new POS shops (new ERP-only sites get no sender). A
-   pass that is already running finishes first.
+1. Stop it from running. The runner then skips it. The provisioner uses
+   `murzak-shop-mail` instead, only for a POS shop that has no sender: a shop with
+   a sender keeps it, and new ERP-only sites get none. A pass that is already
+   running finishes first.
 
    ```bash
    sudo rm /usr/local/bin/murzak-mail-link
@@ -314,8 +318,16 @@ All **on the server (shell)**.
 3. Only if needed, put the earlier scripts back:
 
    ```bash
-   sudo sh -c 'cp -p /root/mail-link-rollback/murzak-* /usr/local/bin/'
+   sudo sh -c 'install -m 0755 /root/mail-link-rollback/murzak-* /usr/local/bin/'
    ```
+
+   Always use `install` here, never `cp`: `cp` rewrites a script in place, and a
+   runner or build that is under way would carry on reading the new text from the
+   middle. `install` replaces the file, so what is running keeps the old one. The
+   `sh -c` is needed because only root can list that folder.
+
+   The earlier provisioner sets the shared sender on every POS shop it runs for,
+   even one that already has a sender of its own.
 
 4. The app passwords named `murzak-erp:<site>` stay on the owners' mailboxes
    until deleted in Stalwart. Keep the state file in case you install again.

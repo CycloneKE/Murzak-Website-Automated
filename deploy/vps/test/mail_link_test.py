@@ -2896,13 +2896,17 @@ class WiringTest(unittest.TestCase):
                 self.assertIn(f"(murzak-mail-link site {SITE} exit {code})", err)
                 self.assertIn(f"run: murzak-mail-link site {SITE}", err)
 
-    # Ruling (k): a POS shop whose mail-link step failed gets the shared sender, but
-    # only when murzak-shop-mail says it has no sender at all.
+    # Rulings (k) and (l): a POS shop that mail-link did not deal with, because it
+    # failed or is not installed, gets the shared sender only when murzak-shop-mail
+    # says it has no sender at all.
 
     POS = "acme.pos.murzaktech.tech"
     NO_SENDER = json.dumps({"site": SITE, "default": None})
     OWN_SENDER = json.dumps(
         {"site": SITE, "default": {"name": "My Gmail", "emailId": "me@gmail.com"}})
+    SHARED_SENDER = json.dumps(
+        {"site": SITE, "default": {"name": "Murzak POS", "emailId": SHARED}})
+    BRANCHES = (1, None)  # mail-link fails; mail-link is not installed
     LINK_FAILED = ["limit -k 30 300", f"ran murzak-mail-link site {SITE}"]
     STATUS_READ = ["limit -k 30 120", f"ran murzak-shop-mail --status {SITE}"]
     SHARED_WRITE = ["limit -k 30 120", f"ran murzak-shop-mail {SITE}"]
@@ -2918,38 +2922,47 @@ class WiringTest(unittest.TestCase):
                 'echo "ran murzak-shop-mail $*"\n'
                 f"exit {write_exit}\n")
 
-    def failed_link(self, shop_mail, code=1, pos_host=POS):
-        """Step 6d after a failed mail-link run: (calls made, log lines). The
-        warning about mail-link is always there, ahead of anything else logged."""
-        commands = {"murzak-mail-link": code}
+    def shop_step(self, shop_mail, link=1, pos_host=POS):
+        """Step 6d for a site mail-link did not deal with: (the calls and the log
+        lines that follow mail-link's). `link` is its exit code, or None if it is not
+        installed. After a failure its warning must come first."""
+        commands = {}
+        if link is not None:
+            commands["murzak-mail-link"] = link
         if shop_mail is not None:
             commands["murzak-shop-mail"] = shop_mail
         lines = self.provision(commands, pos_host).splitlines()
         calls = [line for line in lines if line.startswith(("limit ", "ran "))]
         logs = [line for line in lines if line.startswith("log: ")]
+        if link is None:
+            self.assertNotIn("murzak-mail-link", "\n".join(lines))
+            return calls, logs
+        self.assertEqual(calls[:2], self.LINK_FAILED)
         self.assertTrue(logs[0].startswith("log: WARNING"), logs)
-        self.assertIn(f"(murzak-mail-link site {SITE} exit {code})", logs[0])
+        self.assertIn(f"(murzak-mail-link site {SITE} exit {link})", logs[0])
         self.assertIn(f"run: murzak-mail-link site {SITE}", logs[0])
-        return calls, logs[1:]
+        return calls[2:], logs[1:]
 
     @unittest.skipUnless(BASH, "bash is needed")
-    def test_a_shop_with_no_sender_gets_the_shared_one_whatever_the_failure(self):
-        for code in (1, 2, 124, 137, 143):
-            with self.subTest(exit=code):
-                calls, logs = self.failed_link(self.shop_mail(self.NO_SENDER), code)
-                self.assertEqual(calls, self.LINK_FAILED + self.STATUS_READ + self.SHARED_WRITE)
+    def test_a_shop_with_no_sender_gets_the_shared_one(self):
+        for link in (1, 2, 124, 137, 143, None):
+            with self.subTest(link=link):
+                calls, logs = self.shop_step(self.shop_mail(self.NO_SENDER), link)
+                self.assertEqual(calls, self.STATUS_READ + self.SHARED_WRITE)
                 self.assertEqual(len(logs), 1, logs)
+                self.assertTrue(logs[0].startswith("log: NOTE"), logs)
                 self.assertIn("had no sender; murzak-shop-mail gave it the shared one", logs[0])
 
     @unittest.skipUnless(BASH, "bash is needed")
     def test_a_shop_with_any_sender_is_left_alone(self):
-        shared = json.dumps({"site": SITE, "default": {"name": "Murzak POS", "emailId": SHARED}})
-        for status in (self.OWN_SENDER, shared):
-            with self.subTest(status=status):
-                calls, logs = self.failed_link(self.shop_mail(status))
-                self.assertEqual(calls, self.LINK_FAILED + self.STATUS_READ)
-                self.assertEqual(len(logs), 1, logs)
-                self.assertIn("already has a sender; left as it is", logs[0])
+        for link in self.BRANCHES:
+            for status in (self.OWN_SENDER, self.SHARED_SENDER):
+                with self.subTest(link=link, status=status):
+                    calls, logs = self.shop_step(self.shop_mail(status), link)
+                    self.assertEqual(calls, self.STATUS_READ)
+                    self.assertEqual(len(logs), 1, logs)
+                    self.assertTrue(logs[0].startswith("log: NOTE"), logs)
+                    self.assertIn("already has a sender; left as it is", logs[0])
 
     @unittest.skipUnless(BASH, "bash is needed")
     def test_a_shop_whose_sender_cannot_be_read_is_left_alone(self):
@@ -2965,31 +2978,48 @@ class WiringTest(unittest.TestCase):
             "another site": (other, 0),
             "not a report": ("default: null", 0),
         }
-        for name, (status, status_exit) in cases.items():
-            with self.subTest(case=name):
-                calls, logs = self.failed_link(self.shop_mail(status, status_exit))
-                self.assertEqual(calls, self.LINK_FAILED + self.STATUS_READ)
+        for link in self.BRANCHES:
+            for name, (status, status_exit) in cases.items():
+                with self.subTest(link=link, case=name):
+                    calls, logs = self.shop_step(self.shop_mail(status, status_exit), link)
+                    self.assertEqual(calls, self.STATUS_READ)
+                    self.assertEqual(len(logs), 1, logs)
+                    self.assertTrue(logs[0].startswith("log: WARNING"), logs)
+                    self.assertIn("could not read the sender", logs[0])
+
+    @unittest.skipUnless(BASH, "bash is needed")
+    def test_a_missing_shop_mail_does_not_stop_the_build(self):
+        for link in self.BRANCHES:
+            with self.subTest(link=link):
+                calls, logs = self.shop_step(None, link)
+                self.assertEqual(calls, ["limit -k 30 120"])
                 self.assertEqual(len(logs), 1, logs)
                 self.assertIn("could not read the sender", logs[0])
 
     @unittest.skipUnless(BASH, "bash is needed")
-    def test_a_missing_shop_mail_does_not_stop_the_build(self):
-        calls, logs = self.failed_link(None)
-        self.assertEqual(calls, self.LINK_FAILED + ["limit -k 30 120"])
-        self.assertEqual(len(logs), 1, logs)
-        self.assertIn("could not read the sender", logs[0])
+    def test_a_failed_shared_write_is_reported(self):
+        for link in self.BRANCHES:
+            for code in (1, 124, 137):
+                with self.subTest(link=link, exit=code):
+                    calls, logs = self.shop_step(
+                        self.shop_mail(self.NO_SENDER, write_exit=code), link)
+                    self.assertEqual(calls, self.STATUS_READ + self.SHARED_WRITE)
+                    self.assertEqual(len(logs), 1, logs)
+                    self.assertTrue(logs[0].startswith("log: WARNING"), logs)
+                    self.assertIn(f"(murzak-shop-mail {SITE} exit {code})", logs[0])
+                    self.assertIn(f"run: murzak-shop-mail {SITE}", logs[0])
 
     @unittest.skipUnless(BASH, "bash is needed")
-    def test_a_failed_fallback_write_is_logged(self):
-        for code in (1, 3, 124):
-            with self.subTest(exit=code):
-                calls, logs = self.failed_link(
-                    self.shop_mail(self.NO_SENDER, write_exit=code))
-                self.assertEqual(calls, self.LINK_FAILED + self.STATUS_READ + self.SHARED_WRITE)
+    def test_an_unconfigured_shared_sender_is_a_note(self):
+        for link in self.BRANCHES:
+            with self.subTest(link=link):
+                calls, logs = self.shop_step(
+                    self.shop_mail(self.NO_SENDER, write_exit=3), link)
+                self.assertEqual(calls, self.STATUS_READ + self.SHARED_WRITE)
                 self.assertEqual(len(logs), 1, logs)
-                self.assertIn("log: WARNING", logs[0])
-                self.assertIn(f"(exit {code})", logs[0])
-                self.assertIn(f"run: murzak-shop-mail {SITE}", logs[0])
+                self.assertTrue(logs[0].startswith("log: NOTE"), logs)
+                self.assertIn(f"not configured on this host (murzak-shop-mail {SITE} exit 3)",
+                              logs[0])
 
     @unittest.skipUnless(BASH, "bash is needed")
     def test_the_step_understands_the_real_status_report(self):
@@ -3015,32 +3045,34 @@ class WiringTest(unittest.TestCase):
             env = {"HOME": tmp.as_posix(), "BENCH_DIR": (tmp / "bench").as_posix(),
                    "BENCH_USER": user.stdout.decode().strip(),
                    "PYTHONPATH": (tmp / "stub").as_posix()}
+            default = tmp / "bench" / "sites" / SITE / "default.json"
             with mock.patch.dict(os.environ, env):
-                calls, logs = self.failed_link(real)
-                self.assertEqual(calls, self.LINK_FAILED + self.STATUS_READ + self.SHARED_WRITE,
-                                 logs)
-                (tmp / "bench" / "sites" / SITE / "default.json").write_text(
-                    json.dumps({"name": "My Gmail", "email_id": "me@gmail.com"}))
-                calls, logs = self.failed_link(real)
-                self.assertEqual(calls, self.LINK_FAILED + self.STATUS_READ, logs)
-                self.assertIn("already has a sender", logs[0])
+                for link in self.BRANCHES:
+                    with self.subTest(link=link):
+                        default.unlink(missing_ok=True)
+                        calls, logs = self.shop_step(real, link)
+                        self.assertEqual(calls, self.STATUS_READ + self.SHARED_WRITE, logs)
+                        default.write_text(
+                            json.dumps({"name": "My Gmail", "email_id": "me@gmail.com"}))
+                        calls, logs = self.shop_step(real, link)
+                        self.assertEqual(calls, self.STATUS_READ, logs)
+                        self.assertIn("already has a sender", logs[0])
 
     @unittest.skipUnless(BASH, "bash is needed")
     def test_an_erp_site_gets_no_fallback(self):
-        calls, logs = self.failed_link(self.shop_mail(self.NO_SENDER), pos_host="")
-        self.assertEqual((calls, logs), (self.LINK_FAILED, []))
+        calls, logs = self.shop_step(self.shop_mail(self.NO_SENDER), pos_host="")
+        self.assertEqual((calls, logs), ([], []))
 
     @unittest.skipUnless(BASH, "bash is needed")
     def test_without_mail_link_a_pos_shop_still_uses_shop_mail(self):
-        pos = self.POS
-        err = self.provision({"murzak-shop-mail": 0}, pos)
-        self.assertEqual(err.splitlines(), self.SHARED_WRITE)  # no status read
-        err = self.provision({"murzak-shop-mail": 3}, pos)
-        self.assertIn("log: NOTE", err)
-        self.assertIn(f"murzak-shop-mail {SITE} exit 3", err)
-        err = self.provision({"murzak-shop-mail": 1}, pos)
-        self.assertIn(f"(murzak-shop-mail {SITE} exit 1)", err)
-        self.assertIn(f"run: murzak-shop-mail {SITE}", err)
+        """It reads the sender first, and writes only where there is none."""
+        err = self.provision({"murzak-shop-mail": self.shop_mail(self.NO_SENDER)}, self.POS)
+        self.assertEqual(err.splitlines(), [
+            *self.STATUS_READ, *self.SHARED_WRITE,
+            f"log: NOTE: {SITE} had no sender; murzak-shop-mail gave it the shared one"])
+        err = self.provision({"murzak-shop-mail": self.shop_mail(self.OWN_SENDER)}, self.POS)
+        self.assertEqual(err.splitlines(), [
+            *self.STATUS_READ, f"log: NOTE: {SITE} already has a sender; left as it is"])
 
     @unittest.skipUnless(BASH, "bash is needed")
     def test_without_mail_link_an_erp_site_gets_no_mail_step(self):

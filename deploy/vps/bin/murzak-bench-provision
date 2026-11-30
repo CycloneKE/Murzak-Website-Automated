@@ -340,49 +340,45 @@ fi
 # murzak-mail-link sets one for every site: the customer's own business email
 # domain if they have it live, otherwise the shared sender from
 # /etc/murzak/shop-mail.env (a dedicated provider key, NOT the shared Gmail one:
-# every owner is System Manager and can read a stored password). On a host
-# without murzak-mail-link, a POS shop gets the shared sender from
-# murzak-shop-mail and an ERP-only site gets none. If murzak-mail-link fails, a
-# POS shop with no sender also gets the shared one that way.
+# every owner is System Manager and can read a stored password). A POS shop that
+# murzak-mail-link has not dealt with, because it is not installed or it failed,
+# gets the shared sender from murzak-shop-mail if it has no sender at all.
 #
 # Deliberately non-fatal and last: a paid site must be delivered even if mail
 # is not configured or a provider is down, and a failure here would otherwise
 # make the runner retry a build that already succeeded. Every call has a time
-# limit, with a forced kill 30 seconds later. Both commands are idempotent;
-# re-run the one named in the warning once the cause is fixed.
+# limit, with a forced kill 30 seconds later. Once the cause is fixed, re-run the
+# command named in the warning. murzak-shop-mail run by hand replaces whatever
+# sender the site has, so check `murzak-shop-mail --status <site>` first.
+report_mail() {   # what became of ${mail_cmd}
+  case "$mail_rc" in
+    0) ;;
+    3) log "NOTE: shop email is not configured on this host (${mail_cmd} exit 3); ${SITE} cannot send reset or notification email yet" ;;
+    *) log "WARNING: could not set up outgoing email on ${SITE} (${mail_cmd} exit ${mail_rc}); the site is built and usable. Fix it, then run: ${mail_cmd}" ;;
+  esac
+}
 mail_rc=0
 mail_cmd=""
-fallback_host=""   # set when a POS shop's murzak-mail-link run failed
+unlinked_shop="$POS_HOST"   # emptied once murzak-mail-link has dealt with the site
 if [ -x /usr/local/bin/murzak-mail-link ]; then
   mail_cmd="murzak-mail-link site ${SITE}"
   timeout -k 30 300 /usr/local/bin/murzak-mail-link site "$SITE" >&2 || mail_rc=$?
-  [ "$mail_rc" -eq 0 ] || fallback_host="$POS_HOST"
-elif [ -n "$POS_HOST" ]; then
-  mail_cmd="murzak-shop-mail ${SITE}"
-  timeout -k 30 120 /usr/local/bin/murzak-shop-mail "$SITE" >&2 || mail_rc=$?
+  report_mail
+  [ "$mail_rc" -ne 0 ] || unlinked_shop=""
 fi
-case "$mail_rc" in
-  0) ;;
-  3) log "NOTE: shop email is not configured on this host (${mail_cmd} exit 3); ${SITE} cannot send reset or notification email yet" ;;
-  *) log "WARNING: could not set up outgoing email on ${SITE} (${mail_cmd} exit ${mail_rc}); the site is built and usable. Fix it, then run: ${mail_cmd}" ;;
-esac
 
-# A failing murzak-mail-link (for any reason, a refused config or the time limit
-# included) must not leave a new POS shop unable to send. It gets the shared
-# sender, but only when the site reports no default sender at all: one it does
-# have may be the customer's own and is never replaced, and a report that cannot
-# be read changes nothing.
-if [ -n "$fallback_host" ]; then
+# Written only when the site reports no default sender at all: one it does have
+# may be the customer's own and is never replaced (a re-run adopts a site that is
+# already in use), and a report that cannot be read changes nothing.
+if [ -n "$unlinked_shop" ]; then
   sender="$(timeout -k 30 120 /usr/local/bin/murzak-shop-mail --status "$SITE")" || sender=""
   case "$sender" in
     "{\"site\": \"${SITE}\", \"default\": null}")
-      fallback_rc=0
-      timeout -k 30 120 /usr/local/bin/murzak-shop-mail "$SITE" >&2 || fallback_rc=$?
-      if [ "$fallback_rc" -eq 0 ]; then
-        log "NOTE: ${SITE} had no sender; murzak-shop-mail gave it the shared one"
-      else
-        log "WARNING: ${SITE} has no sender and murzak-shop-mail could not give it the shared one (exit ${fallback_rc}). Fix it, then run: murzak-shop-mail ${SITE}"
-      fi ;;
+      mail_rc=0
+      mail_cmd="murzak-shop-mail ${SITE}"
+      timeout -k 30 120 /usr/local/bin/murzak-shop-mail "$SITE" >&2 || mail_rc=$?
+      [ "$mail_rc" -ne 0 ] || log "NOTE: ${SITE} had no sender; murzak-shop-mail gave it the shared one"
+      report_mail ;;
     "{\"site\": \"${SITE}\", \"default\": {"*)
       log "NOTE: ${SITE} already has a sender; left as it is" ;;
     *)
