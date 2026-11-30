@@ -290,7 +290,7 @@ class Publisher:
             raise Failure(f"docker inspect failed: {labels.strip()}")
         code, dump = self.run(["nginx", "-T"])
         if code:
-            raise Failure("nginx -T failed, so other sites cannot be checked; nothing changed")
+            raise Failure(f"nginx -T failed, so other sites cannot be checked; nothing changed: {dump.strip()[-600:]}")
         other_names = other_server_names(dump)
         hosts = routed_hosts(labels)
         if self.dry_run and not hosts:
