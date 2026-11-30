@@ -42,12 +42,17 @@ function startFake(mode) {
       return json(401, { error: `bad credentials ${req.headers.authorization || ""}` });
     }
     if (req.url === "/jmap/session") {
-      const capabilities = {
-        "urn:ietf:params:jmap:core": {},
-        "urn:ietf:params:jmap:mail": {},
-        ...(mode === "old" ? {} : { "urn:stalwart:jmap": {} }),
-      };
-      return json(200, { capabilities, accounts: {}, apiUrl: "/jmap/" });
+      // The real 0.16.27 shape: the top-level list never names urn:stalwart:jmap. It is
+      // in primaryAccounts and in each account's accountCapabilities.
+      const capabilities = { "urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {} };
+      const mgmt = mode === "old" || mode === "accountonly" ? {} : { "urn:stalwart:jmap": "b" };
+      const accountCapabilities = { "urn:ietf:params:jmap:mail": {}, ...(mode === "old" ? {} : { "urn:stalwart:jmap": {} }) };
+      return json(200, {
+        capabilities,
+        primaryAccounts: { "urn:ietf:params:jmap:mail": "b", ...mgmt },
+        accounts: { b: { name: "owner-canary@example.test", isPersonal: true, accountCapabilities } },
+        apiUrl: "/jmap/",
+      });
     }
     if (req.url === "/jmap" && req.method === "POST") {
       let raw = "";
@@ -132,6 +137,7 @@ function run(envExtra, extraArgs = [], only = "stalwart") {
   ok(/PASS\s+STALWART_DNS_SERVER_ID matches/.test(r1.out), "DNS server id confirmed");
   ok(/PASS\s+Domain example\.test exists in Stalwart/.test(r1.out), "mail host domain found (reserved)");
   ok(!r1.out.includes(KEY), "the API key is not printed");
+  ok(!r1.out.includes("owner-canary"), "the session account name is not printed");
   ok(!r1.out.includes("REDACTEDRSAPUBLICKEY") && !r1.out.includes("REDACTEDED25519PUBLICKEY"), "the DKIM record values are not printed");
 
   section("a domain whose DKIM cannot be read fails the check (paid orders would fail)");
@@ -143,11 +149,18 @@ function run(envExtra, extraArgs = [], only = "stalwart") {
     srv.close();
   }
 
+  section("the capability is found when only an account lists it");
+  const sec = await startFake("accountonly");
+  const rSec = await run({ ...goodEnv, STALWART_URL: `http://127.0.0.1:${sec.address().port}` });
+  ok(rSec.code === 0 && /PASS\s+Stalwart management capability present/.test(rSec.out), "found in accountCapabilities");
+  sec.close();
+
   section("a Stalwart without the management capability fails");
   const old = await startFake("old");
   const r2 = await run({ ...goodEnv, STALWART_URL: `http://127.0.0.1:${old.address().port}` });
   ok(r2.code === 1, `exit code 1 (got ${r2.code})`);
   ok(/FAIL\s+urn:stalwart:jmap capability NOT in the authenticated session/.test(r2.out), "reports the missing capability");
+  ok(!/lack management rights/.test(r2.out), "does not blame the key's rights: every account gets the capability");
 
   section("a wrong key fails and the hostile server echo does not leak the key");
   const r3 = await run({ ...goodEnv, STALWART_API_KEY: "wrong-key-value-aaaaaaaaaaaa" });

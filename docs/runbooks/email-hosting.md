@@ -103,7 +103,7 @@ placeholder), `BACKUP_DEST` (required), `BACKUP_RETENTION_DAYS` (14),
 - [ ] **FIRST: `MAIL_LIVE_SWEEP_MS` is ON by default (120000) when the variable is
       missing.** Set `MAIL_LIVE_SWEEP_MS=0` in the production env now, and only remove
       it (or set `120000`) after the live dry run below has passed.
-- [ ] **Stalwart is 0.16 or newer.** Management is JMAP (`POST /jmap`, `x:Domain`,
+- [x] **Stalwart is 0.16 or newer** (0.16.27 on 2026-11-30). Management is JMAP (`POST /jmap`, `x:Domain`,
       `x:Account`). On an older Stalwart, `API_SHAPES` in
       `backend/services/email/stalwartClient.js` needs a REST adapter first.
 - [ ] `STALWART_URL`, `STALWART_API_KEY` set. Create the key in Stalwart with only
@@ -138,8 +138,9 @@ settings above; they do NOT replace the dry run (no authenticated call was made)
 - `https://stalwart.cloud.murzaktech.tech/jmap/session` answers 200 with JMAP
   capabilities (core, mail, calendars, contacts, filenode, principals, submission,
   websocket...), consistent with a recent Stalwart (0.16 or newer). The
-  `urn:stalwart:jmap` management capability only shows once authenticated, so the
-  version check in BEFORE ENABLING is still open.
+  `urn:stalwart:jmap` management capability only shows once authenticated, under
+  `primaryAccounts` and `accountCapabilities` rather than the top-level list
+  (checked on the live 0.16.27 server on 2026-11-30).
 - SMTP answers on 25 and 465 with the `Stalwart ESMTP` banner. **Port 587 timed out
   from outside**, so phone setup must use SMTP 465 (implicit TLS) and IMAP 993; do
   not tell customers to use 587.
