@@ -206,3 +206,23 @@ These replace the matching lines above.
 - SMTP is not fixed at port 587: `docs/runbooks/email-hosting.md` records 587 timing out and 465
   (implicit TLS) answering. The port is configurable, default 465.
 
+## Amendments from the final branch review (2026-12-01)
+
+These also replace the matching lines above.
+
+- The account being replaced (`SENDER_RETIRE_ACCOUNT`) is switched off and un-defaulted just
+  before the new account saves, in the same uncommitted change: Frappe re-saves every other
+  default outgoing account (testing its SMTP login), and a dead password on the old one must not
+  fail the switch. No other account is touched this way. To be confirmed live (runbook).
+- Before a domain write, the state record gets an `attempt` (account name, address, mailbox id,
+  app password id; never the password). A later pass that finds that name and address on the site
+  records it as this script's, so an unproven or late write still falls back when the email lapses.
+- A state file that cannot be read is an error for that site only; only invalid content is set
+  aside, as `mail-link.json.corrupt.<epoch>`, never over an earlier copy.
+- The runner calls `murzak-mail-link sweep` after its builds, from an exit handler, so it runs on
+  every pass without delaying a build.
+- `stalwart-admin.env` must be owned by root as well as mode 600/400.
+- Addresses are compared without case; account names exactly.
+- No code routes around the mail guard pausing a mailbox: a paused owner mailbox means the site
+  cannot send until a person unpauses it (runbook).
+
