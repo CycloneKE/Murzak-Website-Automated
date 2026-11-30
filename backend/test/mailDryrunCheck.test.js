@@ -83,7 +83,8 @@ function startFakeCoolify(style) {
     if (req.url === "/api/v1/version") { res.writeHead(200, { "Content-Type": "text/plain" }); return res.end(style === "new" ? "4.5.3" : "4.1.2"); }
     if (req.url.endsWith("/restart")) return style === "new" ? json(405, { message: "This endpoint has changed to a POST request." }) : json(404, { message: "Not found." });
     if (req.url === "/api/v1/services/bulwark-uuid") return json(200, { name: "bulwark", status: "running:healthy" });
-    if (req.url === "/api/v1/services/bulwark-uuid/envs") return json(200, [{ key: "DOMAIN_BRANDING", value: JSON.stringify([{ domain: "a.test", title: "A" }]) }]);
+    const branding = style === "wrongshape" ? { host: "a.test" } : style === "hostless" ? [{ domain: "a.test", title: "A" }] : [{ host: "a.test", appName: "A" }];
+    if (req.url === "/api/v1/services/bulwark-uuid/envs") return json(200, [{ key: "DOMAIN_BRANDING", value: JSON.stringify(branding) }]);
     return json(404, { message: "no" });
   });
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, seen })));
@@ -171,6 +172,16 @@ function run(envExtra, extraArgs = [], only = "stalwart") {
     ok(!rc.out.includes("coolify-canary-token-77aa"), `${style} server: the token is not printed`);
     ok(!rc.out.includes("a.test"), `${style} server: env VALUES (client names) are not printed`);
     ok(seen.every((l) => l.startsWith("GET ")), `${style} server: only GET requests were made (${seen.length})`);
+    server.close();
+  }
+
+  section("Coolify: a branding value Bulwark cannot use is reported");
+  for (const [style, code, want] of [["hostless", 0, /WARN\s+DOMAIN_BRANDING has 1 entry without a 'host'/], ["wrongshape", 1, /FAIL\s+DOMAIN_BRANDING is not a list/], ["old", 0, /DOMAIN_BRANDING is valid JSON/]]) {
+    const { server } = await startFakeCoolify(style);
+    const rc = await run({ COOLIFY_BASE_URL: `http://127.0.0.1:${server.address().port}`, COOLIFY_TOKEN: "coolify-canary-token-77aa", BULWARK_SERVICE_UUID: "bulwark-uuid" }, [], "coolify");
+    ok(rc.code === code && want.test(rc.out), `${style}: exit ${code} and the right line`);
+    if (style === "old") ok(!/without a 'host'|is not a list/.test(rc.out), "a good value raises neither");
+    ok(!rc.out.includes("a.test"), `${style}: no value is printed`);
     server.close();
   }
 

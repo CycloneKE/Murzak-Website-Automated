@@ -223,9 +223,15 @@ and self-made samples, not from the real servers.
       `webmail.cloud.murzaktech.tech` is still on the Bulwark service and answers.
       Live Bulwark service uuid (2026-11-12): `o62w0u2qlcwbhtxfosd7kyf1`; the other
       Bulwark container (`3oh8nmakj09hjzvdmpqresgg`) has no domain and looks unused.
-- [ ] **`DOMAIN_BRANDING` env format** that Bulwark actually reads, and that the
-      restart brings up `webmail.<domain>` with the client's title and logo.
-      Check Bulwark's real page title (the title check is advisory only).
+- [x] **`DOMAIN_BRANDING` format:** a list of `{host, appName, loginCompanyName,
+      loginWebsiteUrl, appLogo*Url, loginLogo*Url}`, matched on the webmail host name.
+      Confirmed 2026-11-30 from Bulwark's parser (`lib/admin/domain-branding.ts`) and
+      the live test entry, which `https://test.cloud.murzaktech.tech/api/config`
+      serves. The code only adds or updates entries and never removes one. A list
+      saved in Bulwark's admin console hides this variable completely.
+- [ ] **First order's webmail:** the restart brings up `webmail.<domain>` with the
+      client's name and logo, and earlier entries still show theirs. Check Bulwark's
+      real page title (the title check is advisory only).
 - [x] **`Portal Users Requests` fields** used for staff tickets
       (`status: "Waiting on Admin"`, `source: "Portal"`, `messages[]`) against the
       live doctype, and **Portal Invoice `status: "Paid"`** (used by
@@ -310,8 +316,11 @@ and self-made samples, not from the real servers.
   refuses the second one permanently (tested), but both customers may have paid.
   An order form that has no invoice yet does not hold its domain against other
   accounts (only an invoiced or paid order does), which widens that window.
-- **The webmail address list never shrinks automatically.** Removing a client from
+- **Branding entries are never removed automatically.** Removing a client from
   Bulwark is a manual edit in Coolify (see section 4).
+- **The address list is replaced on each branding write** with `WEBMAIL_TARGET`,
+  `BULWARK_KEEP_ADDRESSES` and the host of every branding entry. Any other address
+  on the Bulwark service (including Coolify's generated `sslip.io` one) is dropped.
 - **Backup prune glob** `stalwart-*.tar.gz` is not anchored to the stamp format; a
   hand-placed file with that name older than the retention would be deleted.
 - **No alerting** for a failed backup or a full disk. Watch the systemd unit and

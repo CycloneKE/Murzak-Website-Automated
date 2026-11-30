@@ -331,8 +331,12 @@ async function checkCoolify() {
       try {
         const parsed = JSON.parse(brand.value);
         pass("DOMAIN_BRANDING is valid JSON", Array.isArray(parsed) ? `a list of ${parsed.length} client(s)${parsed[0] ? `; entry property names: ${Object.keys(parsed[0]).join(", ")}` : ""}` : `an object with keys: ${Object.keys(parsed).join(", ")}`);
-        if (!Array.isArray(parsed)) warn("DOMAIN_BRANDING is not a list", "webmailBranding.js writes and reads a LIST of {domain,title,logoUrl}. The format Bulwark actually reads must be confirmed before the first order.");
-      } catch { fail("DOMAIN_BRANDING exists but is not valid JSON", "webmailBranding.js would refuse to shrink or rewrite it."); }
+        if (!Array.isArray(parsed)) fail("DOMAIN_BRANDING is not a list", "Bulwark reads a list of {host, appName, ...}; webmailBranding.js refuses to overwrite anything else, so mail orders would fail.");
+        else {
+          const hostless = parsed.filter((x) => !x || typeof x.host !== "string" || !x.host.trim()).length;
+          if (hostless) warn(`DOMAIN_BRANDING has ${hostless} ${hostless === 1 ? "entry" : "entries"} without a 'host'`, "Bulwark ignores such entries.");
+        }
+      } catch { fail("DOMAIN_BRANDING exists but is not valid JSON", "webmailBranding.js would refuse to overwrite it."); }
     }
     pass(`DOMAIN_BRANDING_APPLIED ${keys.includes("DOMAIN_BRANDING_APPLIED") ? "exists" : "does not exist yet (created on first restart)"}`);
   } catch (err) { fail("Could not reach Coolify", err.message); }

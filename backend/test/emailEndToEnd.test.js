@@ -10,7 +10,7 @@
  * the DNS resolver, the webmail fetch and the clock.
  *
  * One Frappe mock and one Bulwark fake are shared by every scenario, because
- * the branding queue refuses to write a list that would drop an active client.
+ * the branding queue keeps every entry already stored in Bulwark.
  *
  * DNS record CONTENT (what MX/SPF/DMARC/DKIM/CNAME must be) is covered by mailDns.test.js: the
  * resolver here serves back whatever the lane stored, so it proves the flow, not the record values.
@@ -316,7 +316,7 @@ const codeMails = () => sent.filter((m) => m.subject === "Your confirmation code
     ok(s.stalwartDomainId === (dom && dom.id), "the Stalwart domain id is recorded on the order");
     ok(["payment", "domain", "mail", "webmail", "dns"].every((k) => s.progress[k] === "done"), "all five progress stages are done");
     ok(bulwark.restarts - restartsBefore === 1, "exactly one Bulwark restart");
-    ok(brandingDomains().some((d) => d.domain === live1.domain && d.title === "Acme Ltd"), "Bulwark branding carries the domain and business name");
+    ok(brandingDomains().some((d) => d.host === `webmail.${live1.domain}` && d.appName === "Acme Ltd"), "Bulwark branding carries the webmail host and business name");
     ok(bulwark.addressWrites.length > 0 && bulwark.addressWrites[bulwark.addressWrites.length - 1].includes(`webmail.${live1.domain}`), "the webmail address was added to Bulwark");
     const w = dnsWrites.filter((x) => x.zone === live1.domain);
     ok(w.length === 1 && w[0].body.zone[0].name === "webmail" && w[0].body.zone[0].type === "CNAME", "one webmail CNAME write went to the DNS stub");
@@ -502,7 +502,7 @@ const codeMails = () => sent.filter((m) => m.subject === "Your confirmation code
     });
     const brandingRow = bulwark.envs.find((e) => e.key === "DOMAIN_BRANDING");
     const list = JSON.parse(brandingRow.value);
-    list.push({ domain: "old-client.com", title: "Old Client Co", logoUrl: "https://old-client.com/logo.png" });
+    list.push({ host: "webmail.old-client.com", appName: "Old Client Co", loginLogoLightUrl: "https://old-client.com/logo.png" });
     brandingRow.value = JSON.stringify(list);
 
     const a = await placeOrder("WA-PAIR-A", mailInputFor("pair-a.com", { contactEmail: "a@gmail.com", businessName: "Pair A Ltd" }));
@@ -525,11 +525,11 @@ const codeMails = () => sent.filter((m) => m.subject === "Your confirmation code
     ok(oa.externalRef === "pair-a.com" && ob.externalRef === "pair-b.com", "both orders provision");
     ok(bulwark.restarts - restartsBefore === 1, "one shared Bulwark restart for both");
     const doms = brandingDomains();
-    ok(doms.some((d) => d.domain === "pair-a.com" && d.title === "Pair A Ltd"), "pair-a is branded");
-    ok(doms.some((d) => d.domain === "pair-b.com" && d.title === "Pair B Ltd"), "pair-b is branded");
-    const old = doms.find((d) => d.domain === "old-client.com");
-    ok(!!old && old.title === "Old Client Co" && old.logoUrl === "https://old-client.com/logo.png", "the earlier client keeps its title and logo");
-    ok([live1.domain, live2.domain].every((d) => doms.some((x) => x.domain === d)), "clients from earlier scenarios are still branded");
+    ok(doms.some((d) => d.host === "webmail.pair-a.com" && d.appName === "Pair A Ltd"), "pair-a is branded");
+    ok(doms.some((d) => d.host === "webmail.pair-b.com" && d.appName === "Pair B Ltd"), "pair-b is branded");
+    const old = doms.find((d) => d.host === "webmail.old-client.com");
+    ok(!!old && old.appName === "Old Client Co" && old.loginLogoLightUrl === "https://old-client.com/logo.png", "the earlier client keeps its title and logo");
+    ok([live1.domain, live2.domain].every((d) => doms.some((x) => x.host === `webmail.${d}`)), "clients from earlier scenarios are still branded");
     const lastAddrs = bulwark.addressWrites[bulwark.addressWrites.length - 1];
     ok(["pair-a.com", "pair-b.com", "old-client.com", live1.domain].every((d) => lastAddrs.includes(`webmail.${d}`)), "the address list written holds every client");
     ok(setupOf(a.orderName).state === "provisioned" && setupOf(b.orderName).state === "provisioned", "both orders end provisioned");
