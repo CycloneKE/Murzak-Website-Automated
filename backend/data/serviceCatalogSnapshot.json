@@ -11,8 +11,8 @@
     "sellableDiskGb": 45,
     "benchTenantRamMb": 480,
     "benchTenantDiskGb": 1,
-    "selfServeOrderRamCapMb": 2048,
-    "selfServeOrderDiskCapGb": 40
+    "selfServeOrderRamCapMb": 6144,
+    "selfServeOrderDiskCapGb": 50
   },
   "items": {
     "test-web-hosting-demo": {

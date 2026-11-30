@@ -1706,29 +1706,18 @@ export function cloudLaunchCatalog(): Record<CloudLaunchCategory, ServiceItem[]>
 //  (Fleet-level oversell is gated server-side at provisioning time.)
 // =====================================================================
 
-// A single self-serve tenant shouldn't eat more than ~half the sellable box.
+// Owner's decision, 2026-11-30: 6 GB of RAM and 50 GB of disk per order (and per
+// account when adding to it).
 //
-// That rule and the product no longer both fit, and this constant is where
-// the conflict shows up. When sellableRamMb was corrected 6400 -> 3000 to
-// match measured free RAM (2026-09-05), the old 3200 cap became incoherent:
-// one order could claim MORE than the entire sellable pool. But applying the
-// "half" rule literally would mean 1500MB, which pushes 13 of 35 services off
-// self-serve — including biz-erp-light, biz-pos-inventory, biz-crm-helpdesk,
-// biz-accounting and biz-web-hosting. That is gutting the catalog, not sizing
-// it.
-//
-// 2048 is the compromise: coherent (below sellableRamMb, so a single order can
-// never exceed the pool) and product-neutral (the same two services exceed it
-// as before — biz-erp-configured and biz-db-medium at 4096MB each). The cost
-// is that one tenant can now take ~68% of the box rather than ~50%.
-//
-// This is a real trade-off, not a settled answer: on a box this small you
-// cannot have both "no tenant takes half" and "the business products stay
-// self-serve". Resolving it properly means shrinking those footprints, making
-// them quote-only like the ent-* dedicated tier, or getting a bigger box —
-// a pricing/product call, not something this file should decide silently.
-export const SELF_SERVE_ORDER_RAM_CAP_MB = 2048; // 2 GB
-export const SELF_SERVE_ORDER_DISK_CAP_GB = 40; // 40 GB
+// Both are ABOVE what the shared box sells (sellableRamMb 3000, sellableDiskGb
+// 45), so these limits no longer protect the box by themselves:
+//   - RAM is still guarded by the fleet gate (orderCapacity.assertFleetHasHeadroom
+//     and orderStore), which refuses anything that takes the committed total past
+//     its threshold.
+//   - Disk has no fleet gate. Nothing else stops sales passing sellableDiskGb.
+// Revisit when the box grows, or add a disk gate.
+export const SELF_SERVE_ORDER_RAM_CAP_MB = 6144; // 6 GB
+export const SELF_SERVE_ORDER_DISK_CAP_GB = 50; // 50 GB
 
 export function serviceFootprint(svc: ServiceItem): { ramMb: number; diskGb: number } {
   return { ramMb: svc.resources?.ramMb ?? 0, diskGb: svc.resources?.diskGb ?? 0 };

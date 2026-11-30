@@ -35,9 +35,9 @@ test.describe('CFG-02 — self-serve RAM/disk cap routes to a dedicated quote', 
 
     // Click "Add" repeatedly (skipping ones that flip to "Added" as we go —
     // Playwright re-resolves the locator each iteration) until the capacity
-    // guard copy appears or we run out of addable services. The cap
-    // (SELF_SERVE_ORDER_RAM_CAP_MB = 3200MB) is comfortably exceeded well
-    // before a real catalog runs out of services.
+    // guard copy appears or we run out of addable services. The caps (6GB of
+    // RAM, 50GB of disk) are exceeded well before a real catalog runs out of
+    // services.
     const overCapMsg = page.locator('text=This build needs dedicated capacity');
     let clicked = 0;
     const MAX_ATTEMPTS = 25;

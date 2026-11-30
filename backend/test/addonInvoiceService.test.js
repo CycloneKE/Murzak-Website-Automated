@@ -543,7 +543,7 @@ const deps = {
     // "Awaiting Payment" by the pre-fix ordersRoutes.js round-trip — the
     // account's OWN paid invoice still proves it was real.
     // biz-accounting (demoted+paid, 1536MB) + addon-staging (new purchase,
-    // 512MB) = 2048MB, exactly the self-serve cap.
+    // 512MB) = 2048MB, under the per-order cap.
     //
     // This pair used to be biz-accounting + biz-webapps = 3072MB. That is no
     // longer servable at all: sellableRamMb was corrected 6400 -> 3000 on
@@ -660,8 +660,8 @@ const deps = {
 
   section("FIX ROUND 3 — the fallback runs AT MOST ONCE per order, even with multiple services");
   {
-    // biz-accounting (1536MB) + addon-staging (512MB) = 2048MB, exactly the
-    // self-serve cap.
+    // biz-accounting (1536MB) + addon-staging (512MB) = 2048MB, under the
+    // per-order cap.
     //
     // This IS weakened, and deliberately so — say it rather than hide it. The
     // scenario wants two *premium* services in one order, but the smallest
@@ -945,7 +945,7 @@ const deps = {
     const overCap = () => makeClient({
       account: {
         plan: "Business",
-        selected_services: ["biz-scalable-webapp", "starter-app-hosting", "starter-web-hosting"]
+        selected_services: ["biz-db-medium", "biz-scalable-webapp", "starter-app-hosting", "starter-web-hosting"]
           .map((service_id) => ({ service_id, status: "Active" })),
       },
     });
