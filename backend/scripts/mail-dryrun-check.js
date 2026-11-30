@@ -159,7 +159,9 @@ async function checkStalwart() {
     ? { Authorization: `Basic ${Buffer.from(`${env("STALWART_API_USER")}:${env("STALWART_API_KEY")}`).toString("base64")}` }
     : { Authorization: `Bearer ${env("STALWART_API_KEY")}` };
 
-  // Version: the authenticated session lists the management capability on 0.16+.
+  // Version: on 0.16+ the authenticated session names the management capability, under
+  // primaryAccounts and each account's accountCapabilities (not the top-level list).
+  // Every account gets it, so it says nothing about rights; the reads below do.
   let session = null;
   try {
     const res = await timed(() => fetch(`${base}/jmap/session`, { headers: { ...headers, Accept: "application/json" } }));
@@ -168,9 +170,14 @@ async function checkStalwart() {
     session = await res.json();
   } catch (e) { fail("Could not reach Stalwart", e.message); return; }
 
-  const caps = Object.keys((session && session.capabilities) || {});
+  const lists = [
+    session && session.capabilities,
+    session && session.primaryAccounts,
+    ...Object.values((session && session.accounts) || {}).map((a) => a && a.accountCapabilities),
+  ];
+  const caps = [...new Set(lists.flatMap((l) => Object.keys(l || {})))];
   if (caps.includes("urn:stalwart:jmap")) pass("Stalwart management capability present (urn:stalwart:jmap): version is 0.16 or newer");
-  else fail("urn:stalwart:jmap capability NOT in the authenticated session", `Capabilities seen: ${caps.join(", ")}\nIf Stalwart is older than 0.16, API_SHAPES needs a REST adapter. Otherwise the key may lack management rights.`);
+  else fail("urn:stalwart:jmap capability NOT in the authenticated session", `Capabilities seen: ${caps.join(", ")}\nStalwart older than 0.16 does not have it; API_SHAPES would then need a REST adapter.`);
 
   // Domains.
   const dg = API_SHAPES.domainGet;
