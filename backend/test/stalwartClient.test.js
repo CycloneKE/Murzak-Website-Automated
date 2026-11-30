@@ -90,6 +90,10 @@ function fakeStalwart(opts = {}) {
     if (name === "x:Account/set" && args.create) {
       if (accountCreate === "conflict") return envelope(name, { notCreated: { k1: { type: "alreadyExists", description: "Account already exists" } } });
       const a = args.create.k1;
+      // The live server refuses an account create without the variant type.
+      if (a["@type"] !== "User") {
+        return envelope(name, { notCreated: { k1: { type: "invalidPatch", description: "Missing or invalid '@type' property in object" } } });
+      }
       const id = "a7m3";
       state.accounts.push({ id, name: a.name, domainId: a.domainId, emailAddress: `${a.name}@example.co.ke`, quotas: a.quotas });
       return envelope(name, { created: { k1: { id } } });
@@ -132,9 +136,14 @@ function liveClient(stub, extra = {}) {
   const restoreEnv = () => { for (const k of ENV_KEYS) { if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k]; } };
 
   section("module surface and JMAP envelope");
-  for (const name of ["isConfigured", "configError", "ensureDomain", "ensureAccount", "setPassword", "findAccount", "deleteAccount", "setOutboundLimit", "listAccounts", "getDkimRecord"]) {
+  for (const name of ["isConfigured", "configError", "ensureDomain", "ensureAccount", "setPassword", "findAccount", "deleteAccount", "listAccounts", "getDkimRecord"]) {
     ok(typeof client[name] === "function", `exports ${name}`);
   }
+  // Stalwart has no per-account send cap ("outboundRateLimit" is rejected as an invalid property).
+  ok(!("setOutboundLimit" in client), "module exports no setOutboundLimit");
+  ok(!("outboundPatch" in API_SHAPES.accountUpdate), "API_SHAPES has no outbound limit patch");
+  ok(!("setOutboundLimit" in createStalwartClient({ mock: true })), "mock client has no setOutboundLimit");
+  ok(!("setOutboundLimit" in createStalwartClient({})), "live client has no setOutboundLimit");
   const src = fs.readFileSync(path.join(__dirname, "..", "services", "email", "stalwartClient.js"), "utf8");
   ok(/API_SHAPES/.test(src) && /UNVERIFIED-LIVE/.test(src), "API_SHAPES table is marked UNVERIFIED-LIVE in the source");
   ok(API_SHAPES.endpoint === "/jmap", "JMAP endpoint is /jmap");
@@ -214,11 +223,15 @@ function liveClient(stub, extra = {}) {
     ok(Object.keys(r).sort().join(",") === "created,id", "ensureAccount return value carries only id and created");
     const set = callsNamed(stub, "x:Account/set").find((x) => argsOf(x).create);
     const k1 = argsOf(set).create.k1;
+    ok(k1["@type"] === "User", "account create carries the top-level @type User");
     ok(k1.name === "info" && k1.domainId === "g4f2", "account create carries localPart and domainId");
     ok(k1.quotas.maxDiskQuota === quotaBytes, "account create maxDiskQuota equals quotaBytes (5 GiB)");
     ok(k1.credentials["0"]["@type"] === "Password", "account create carries a Password credential");
     const secret = createdSecret(stub);
     ok(typeof secret === "string" && /^[A-Za-z0-9_-]{24,}$/.test(secret), "generated secret is 24+ url-safe chars");
+    const wantAccount = fixture("account-create-request.json").methodCalls[0][1].create.k1;
+    wantAccount.credentials["0"].secret = secret;
+    ok(JSON.stringify(k1) === JSON.stringify(wantAccount), "account create matches the recorded request exactly");
     ok(callsNamed(stub, "x:Account/set").filter((x) => argsOf(x).create).length === 1, "one create for a fresh account");
   }
   {
@@ -343,7 +356,7 @@ function liveClient(stub, extra = {}) {
     clearEnv();
   }
 
-  section("setPassword / findAccount / deleteAccount / setOutboundLimit");
+  section("setPassword / findAccount / deleteAccount");
   {
     const stub = fakeStalwart({ initialAccounts: [existingAccount()] });
     const c = liveClient(stub);
@@ -353,9 +366,6 @@ function liveClient(stub, extra = {}) {
     await c.setPassword("a7m3", "unused-test-password-value-123456");
     const pw = callsNamed(stub, "x:Account/set").find((x) => argsOf(x).update);
     ok(!!pw && argsOf(pw).update.a7m3.credentials["0"]["@type"] === "Password", "setPassword sends an x:Account/set update of the Password credential");
-    await c.setOutboundLimit("a7m3", 100);
-    const lim = callsNamed(stub, "x:Account/set").filter((x) => argsOf(x).update).pop();
-    ok(!!lim && argsOf(lim).update.a7m3.outboundRateLimit.perHour === 100, "setOutboundLimit sends perHour=100");
     await c.deleteAccount("a7m3");
     const del = callsNamed(stub, "x:Account/set").find((x) => argsOf(x).destroy);
     ok(!!del && argsOf(del).destroy[0] === "a7m3", "deleteAccount sends x:Account/set destroy");
@@ -416,7 +426,6 @@ function liveClient(stub, extra = {}) {
     const list = await m.listAccounts(d1.id);
     ok(list.length === 1 && list[0].quotaBytes === 1024 ** 3, "mock listAccounts reflects the store");
     await m.setPassword(a1.id, "unused-test-password-value-123456");
-    await m.setOutboundLimit(a1.id, 50);
     await m.deleteAccount(a1.id);
     ok((await m.findAccount("hello@mock.co.ke")) === null, "mock deleteAccount removes the account");
     const dkim = await m.getDkimRecord(d1.id);

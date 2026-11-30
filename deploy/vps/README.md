@@ -32,6 +32,12 @@ the design and the reasoning behind it.
 | `bin/murzak-stalwart-backup` | `/usr/local/bin/murzak-stalwart-backup` | 0755 root:root |
 | `systemd/murzak-stalwart-backup.service` | `/etc/systemd/system/murzak-stalwart-backup.service` | 0644 root:root |
 | `systemd/murzak-stalwart-backup.timer` | `/etc/systemd/system/murzak-stalwart-backup.timer` | 0644 root:root |
+| `bin/murzak-mail-guard` | `/usr/local/bin/murzak-mail-guard` | 0755 root:root |
+| `systemd/murzak-mail-guard.service` | `/etc/systemd/system/murzak-mail-guard.service` | 0644 root:root |
+| `systemd/murzak-mail-guard.timer` | `/etc/systemd/system/murzak-mail-guard.timer` | 0644 root:root |
+
+Mail guard: follow the [Mail guard](#mail-guard-pausing-mailboxes-that-abuse-the-sending-ip)
+section; do not enable its timer from here.
 
 `sites-available/apps.murzaktech.tech` and `sites-available/murzaktech.tech`
 must both be symlinked into `sites-enabled/`. The per-host `app-<fqdn>` vhosts
@@ -491,18 +497,20 @@ before launch.
   (no reservation). Measure the running mail stack (`docker stats`, at idle and
   under a test send) and set it before launch.
 
-### Sending safety (already applied by the mail lane)
+### Sending safety
 
-- **Per-mailbox outbound limit (`MAIL_OUTBOUND_PER_HOUR`).** Each mailbox is limited
-  to this many outgoing messages per hour (default 100, read in
-  `backend/services/email/stalwartProvision.js`). One compromised or abusive
-  mailbox therefore cannot get the shared sending IP blocklisted.
+- **No per-mailbox hourly send cap is enforced.** Stalwart accounts have no such
+  setting (`outboundRateLimit` was rejected by the live server on 2026-11-26), so
+  the mail lane sets none and the backend no longer reads `MAIL_OUTBOUND_PER_HOUR`.
+  A server-wide Stalwart throttle keyed by the signed-in sender has been proposed
+  but **not applied**; it needs the owner's go-ahead.
 - **DMARC starts at `p=none`.** The record published for each client is
   `v=DMARC1; p=none; rua=mailto:postmaster@<domain>` (`backend/services/email/mailDns.js`).
   Tighten it per client only after a clean reporting period.
-- **Not yet built:** automatic suspension of sending on bounce or complaint spikes
-  (the design calls for it). Until it exists, watch the postmaster reports and
-  suspend a mailbox by hand if it sends abuse.
+- **Automatic pausing on bounce and block spikes** is the *Mail guard* (see that
+  section below). Until its timer is enabled on the server, watch the postmaster
+  reports and suspend a mailbox by hand if it sends abuse. It does not read
+  complaint (spam report) feedback.
 
 ### Off-VPS backup
 
@@ -586,3 +594,703 @@ never on the live Stalwart:
 - [ ] **`MAIL_DISK_GB` and `MAIL_STACK_RAM_MB` set** on the box (see Capacity gate).
 - [ ] **Test delivery.** Send a message from a test mailbox to a Gmail account and
       confirm SPF, DKIM and DMARC all pass in the received headers.
+
+## Mail guard (pausing mailboxes that abuse the sending IP)
+
+Every mailbox sends from one IP, so one hacked or bulk-mailing mailbox can get
+everyone's mail blocklisted. `bin/murzak-mail-guard` runs every 5 minutes, reads
+the Stalwart container's log, and pauses a mailbox that crosses a limit (spam or
+policy blocks from at least two receiving domains, a bounce surge, too many
+outside recipients). When several mailboxes are blocked at once, or the IP is on
+a blocklist, the block is the shared IP's, so it pauses nobody for policy blocks
+and sends one alert naming the senders instead. It emails
+`ADMIN_EMAILS`, checks the blocklists every 30 minutes, and writes a public status
+file. Design:
+[`docs/superpowers/specs/2026-11-25-shared-ip-mail-guard-design.md`](../../docs/superpowers/specs/2026-11-25-shared-ip-mail-guard-design.md).
+
+**Pausing stops sending only.** The paused mailbox still receives mail and can
+still sign in (receiving and IMAP sign-in were checked live on 2026-11-26;
+webmail is confirmed in step 6). Nothing is unpaused automatically: a person looks
+first, then runs `unpause`. The platform senders `admin@`, `alerts@` and
+`postmaster@murzaktech.tech`, every other address at exactly `murzaktech.tech`
+(`GUARD_DOMAIN`; subdomains such as `test.murzaktech.tech` are customers and are
+not exempt), anything in `EXEMPT_SENDERS`, and accounts holding any of these
+addresses or the Admin role are reported but never paused.
+
+The guard enforces no hourly send cap, and no per-mailbox cap is set anywhere else
+either.
+
+| What | Where on the VPS | Mode |
+|------|------------------|------|
+| Settings and secrets | `/etc/murzak/mail-guard.env` | 0600 root |
+| State folder | `/var/lib/murzak/mail-guard/` | 0711 root |
+| State: counters, saved permissions of paused mailboxes | `.../state.json` | 0600 root |
+| Public status | `.../status.json`, served at `https://murzaktech.tech/.well-known/murzak-mail-guard.json` | 0644 root |
+
+Never delete `state.json` while a mailbox is paused: it holds the permissions that
+`unpause` puts back.
+
+### Installing it, in this order
+
+Do not skip ahead: the timer stays off until steps 1 to 7 have passed. If a step
+does not give the expected result, stop there and report what it printed.
+
+#### 1. Copy the files (Windows PowerShell, in the repository folder)
+
+```powershell
+$key = "$HOME\.ssh\murzak_vps"
+$vps = "ubuntu@187.124.217.78"
+ssh -i $key $vps "mkdir -p mail-guard/bin mail-guard/systemd mail-guard/nginx mail-guard/test/fixtures/mail_guard"
+scp -i $key deploy/vps/bin/murzak-mail-guard "${vps}:mail-guard/bin/"
+scp -i $key deploy/vps/systemd/murzak-mail-guard.service deploy/vps/systemd/murzak-mail-guard.timer "${vps}:mail-guard/systemd/"
+scp -i $key deploy/vps/nginx/murzaktech.tech "${vps}:mail-guard/nginx/"
+scp -i $key deploy/vps/test/mail_guard_test.py "${vps}:mail-guard/test/"
+scp -i $key deploy/vps/test/fixtures/mail_guard/stalwart.log "${vps}:mail-guard/test/fixtures/mail_guard/"
+ssh -i $key $vps
+```
+
+The last line signs you in. **Every command from here on runs on the server.**
+
+#### 2. Check line endings and run the tests on the server's Python
+
+```bash
+cd ~/mail-guard
+grep -c $'\r' bin/murzak-mail-guard systemd/* nginx/*
+python3 --version
+python3 test/mail_guard_test.py
+```
+
+Expected: every `grep` line ends in `:0` (a higher number means Windows line
+endings: copy again from a clean checkout); Python 3.12; the test run ends in `OK`
+with nothing failed.
+
+#### 3. Install (the timer is not enabled yet)
+
+```bash
+cd ~/mail-guard
+sudo install -m 0755 -o root -g root bin/murzak-mail-guard /usr/local/bin/murzak-mail-guard
+sudo install -m 0644 -o root -g root systemd/murzak-mail-guard.service systemd/murzak-mail-guard.timer /etc/systemd/system/
+sudo mkdir -p /var/lib/murzak
+sudo chmod o+x /var/lib/murzak
+sudo install -d -m 0711 -o root -g root /var/lib/murzak/mail-guard
+sudo install -d -m 0700 /etc/murzak
+sudo systemctl daemon-reload
+```
+
+`0711` lets nginx open `status.json` by name without being able to list the folder.
+
+#### 4. Write the settings file
+
+Create it from this template, readable by root only. Paste the whole block as it
+is, with every value empty; the next commands fill it in. If the file already
+exists, this leaves it as it is.
+
+```bash
+sudo test -e /etc/murzak/mail-guard.env || sudo sh -c 'umask 077; cat > /etc/murzak/mail-guard.env' <<'EOF'
+STALWART_URL=
+STALWART_API_KEY=
+STALWART_AUTH=
+STALWART_API_USER=
+ADMIN_EMAILS=
+SMTP_HOST=
+SMTP_PORT=
+SMTP_USER=
+SMTP_PASSWORD=
+ALERTS_FROM=
+EXEMPT_SENDERS=
+GUARD_IP=
+GUARD_DOMAIN=
+STATE_DIR=
+POLICY_BLOCKS=
+BOUNCE_MIN=
+BOUNCE_RATE=
+VOLUME_PER_HOUR=
+YOUNG_DAYS=
+YOUNG_VOLUME_PER_HOUR=
+EOF
+```
+
+An empty value means "use the default". The guard refuses to run (exit 1, naming
+the key but never its value) when the file holds a key that is not in this
+template, a line starting `export `, a line that is not `KEY=value`, or an
+`ADMIN_EMAILS` / `EXEMPT_SENDERS` entry that is not one plain address (no names,
+quotes, `<>`, spaces, `#` or `;`; separate addresses with commas only).
+`YOUNG_DAYS=0` switches the young-mailbox limit off.
+
+| Key | Meaning | Default |
+|-----|---------|---------|
+| `STALWART_URL`, `STALWART_API_KEY` | Stalwart management API | required |
+| `STALWART_AUTH` | `bearer` or `basic` | `bearer` |
+| `STALWART_API_USER` | User name, only for `basic` | required for `basic` |
+| `ADMIN_EMAILS` | Who gets alerts, comma-separated | required |
+| `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD` | Sign-in used to send alerts and pause notices | required |
+| `SMTP_PORT` | TLS from the start (not STARTTLS) | `465` |
+| `ALERTS_FROM` | From address, never paused | `alerts@murzaktech.tech` |
+| `EXEMPT_SENDERS` | More addresses never to pause, comma-separated | the three platform senders and every address at exactly `GUARD_DOMAIN` are always exempt |
+| `GUARD_IP`, `GUARD_DOMAIN` | What is checked on the blocklists; `GUARD_DOMAIN` is also the platform's own mail domain (its addresses are never paused) | `187.124.217.78`, `murzaktech.tech` |
+| `STATE_DIR` | Leave empty: nginx serves the default folder | `/var/lib/murzak/mail-guard` |
+| `POLICY_BLOCKS` | Blocked messages in 60 min that pause | `3` |
+| `BOUNCE_MIN`, `BOUNCE_RATE` | Permanent failures in 60 min, and their share, that pause (both must be met) | `10`, `0.25` |
+| `VOLUME_PER_HOUR` | Outside recipients in 60 min that pause | `200` |
+| `YOUNG_DAYS`, `YOUNG_VOLUME_PER_HOUR` | The lower limit for mailboxes younger than this | `14`, `60` |
+
+**Once the file holds the credentials, do not open or print it** (an editor or
+`cat` would show them). Nothing in this runbook does. To change a setting that is
+not a secret, edit just its line, for example:
+
+```bash
+sudo sed -i 's/^POLICY_BLOCKS=.*/POLICY_BLOCKS=3/' /etc/murzak/mail-guard.env
+```
+
+Now copy the Stalwart credentials and the admin list from the platform container
+into the file. The values travel through a pipe: they are never typed, shown or
+put on a command line. The same command fills in the server address and the alert
+sign-in name. Run `sudo -v` on its own first, so that no password prompt appears
+in the middle of the paste:
+
+```bash
+sudo -v
+```
+
+```bash
+C=$(sudo docker ps --format '{{.Names}}' | grep '^m97a6sejlizhpmvk5b77dhib')
+echo "$C"
+sudo docker exec "$C" printenv | sudo python3 -c '
+import sys
+path = "/etc/murzak/mail-guard.env"
+copy = ("STALWART_API_KEY", "STALWART_AUTH", "STALWART_API_USER", "ADMIN_EMAILS")
+values = {}
+for line in sys.stdin.read().split("\n"):
+    key, equals, value = line.partition("=")
+    if equals and key in copy and value.strip():
+        values[key] = value.strip()
+found = [key for key in copy if key in values]
+values["STALWART_URL"] = "https://stalwart.cloud.murzaktech.tech"
+values["SMTP_HOST"] = "stalwart.cloud.murzaktech.tech"
+values["SMTP_USER"] = "alerts@murzaktech.tech"
+with open(path, encoding="utf-8-sig") as handle:
+    lines = handle.read().splitlines()
+written = set()
+for number, line in enumerate(lines):
+    key = line.partition("=")[0].strip()
+    if key in values:
+        lines[number] = key + "=" + values[key]
+        written.add(key)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write("\n".join(lines) + "\n")
+for key in copy:
+    print(key, "written" if key in found and key in written else "NOT written")
+'
+```
+
+Expected: `echo` shows exactly one container name, and `STALWART_API_KEY` and
+`ADMIN_EMAILS` say `written`. `STALWART_AUTH` and `STALWART_API_USER` may say
+`NOT written` if the platform does not set them (then bearer is used).
+
+Last, the password for `alerts@murzaktech.tech`:
+
+1. If that mailbox does not exist yet, create it in the Stalwart web admin.
+2. Sign in as `alerts@murzaktech.tech` to Stalwart's self-service Account Manager,
+   `https://stalwart.cloud.murzaktech.tech/account`.
+3. Under **Credentials**, **App Passwords**, create one described `mail guard`.
+   Leave its permissions on the default (inherit). Do not set an expiry, or alerts
+   stop on that date. It is shown once.
+4. Run this, and paste the app password when it asks. It is not shown, and it
+   goes straight into the `SMTP_PASSWORD=` line. Run it again to replace the
+   password later.
+
+```bash
+sudo python3 -c '
+import getpass
+path = "/etc/murzak/mail-guard.env"
+value = getpass.getpass("App password (not shown), then Enter: ").strip()
+with open(path, encoding="utf-8-sig") as handle:
+    lines = handle.read().splitlines()
+written = False
+for number, line in enumerate(lines):
+    if value and line.partition("=")[0].strip() == "SMTP_PASSWORD":
+        lines[number] = "SMTP_PASSWORD=" + value
+        written = True
+if written:
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+print("SMTP_PASSWORD", "written" if written else "NOT written")
+'
+```
+
+Expected: `SMTP_PASSWORD written`.
+
+Check the file without showing any value:
+
+```bash
+sudo awk -F= 'NF>1 {print $1, (length($0) > length($1)+1 ? "set" : "empty")}' /etc/murzak/mail-guard.env
+sudo stat -c '%a %U %n' /etc/murzak/mail-guard.env
+sudo murzak-mail-guard status
+```
+
+Expected: `set` for `STALWART_URL`, `STALWART_API_KEY`, `ADMIN_EMAILS`,
+`SMTP_HOST`, `SMTP_USER` and `SMTP_PASSWORD`; `600 root`; and `status` prints a
+block of JSON with `"paused": {}` rather than an error line (`missing ... in ...`,
+`unknown setting ...`, `remove "export " ...`, `line N is not a KEY=value
+setting`, or `ADMIN_EMAILS must be plain addresses ...`). An error names the key
+or line to fix, never the value: fix that line with `sed` as above (for
+`ADMIN_EMAILS`, write the plain addresses separated by commas, no names).
+
+#### 5. Read-only checks (all must pass)
+
+First, in the Stalwart web admin, create a throwaway mailbox
+`guardprobe@test.murzaktech.tech` with a password of its own, and give it the
+alias `guardalias@test.murzaktech.tech`. (The earlier probe deleted its mailboxes.)
+
+Then run this. It only reads: it changes nothing and sends nothing. The account
+list holds real addresses, so do not post it anywhere public.
+
+```bash
+sudo python3 - <<'EOF'
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("mail_guard", "/usr/local/bin/murzak-mail-guard")
+spec = importlib.util.spec_from_loader("mail_guard", loader)
+guard = importlib.util.module_from_spec(spec)
+sys.modules["mail_guard"] = guard
+loader.exec_module(guard)
+
+api = guard.StalwartApi(guard.load_config(guard.DEFAULT_CONFIG))
+print("missing account:", api.get_account("zzzzzz"))
+for account in api._list("x:Account/get", {"ids": None}):
+    print("account:", account.get("emailAddress"),
+          "| role:", (account.get("roles") or {}).get("@type"),
+          "| addresses:", ", ".join(sorted(api.account_addresses(account))))
+for name in guard.IP_LISTS:
+    print(name, guard.dnsbl_lookup("2.0.0.127." + name),
+          guard.dnsbl_lookup("1.0.0.127." + name))
+for name in guard.DOMAIN_LISTS:
+    print(name, guard.dnsbl_lookup("dbltest.com." + name),
+          guard.dnsbl_lookup("example.com." + name))
+EOF
+```
+
+Expected:
+
+- `missing account: None`. The pause code relies on Stalwart saying that an
+  account which does not exist is "not found". An error here is a stop.
+- Every administrator account shows `role: Admin` (that is what stops the guard
+  pausing it). An administrator showing anything else is a stop. For accounts that
+  are not administrators, anything but `Admin` is fine.
+- The `guardprobe` line lists both `guardprobe@` and
+  `guardalias@test.murzaktech.tech`, and no address anywhere ends in `@None`.
+- Each of the five blocklist lines reads `<list> listed clear`: the list's test
+  entry is listed and an unlisted name does not exist. **Anything other than
+  `listed clear` is a stop** (for example `unknown clear`, `unknown unknown` or
+  `clear clear`): that list is not answering this server properly, so its "clear"
+  cannot be trusted.
+
+#### 6. One run by hand, then a live pause and unpause
+
+**This is a real run, not a rehearsal.** There is no dry-run switch: it can pause
+a mailbox that crossed a limit in the last 60 minutes, and send mail.
+
+```bash
+sudo murzak-mail-guard run; echo "exit $?"
+sudo cat /var/lib/murzak/mail-guard/status.json
+sudo grep -c '@' /var/lib/murzak/mail-guard/status.json
+sudo stat -c '%a %U %n' /var/lib/murzak/mail-guard /var/lib/murzak/mail-guard/status.json /var/lib/murzak/mail-guard/state.json
+```
+
+Expected: `exit 0`; `"state": "ok"` or `"warn"`, `"pausedCount": 0`, blocklists
+`clear` (or `unknown`); the `grep` count is `0`; modes `711`, `644`, `600`.
+
+Now the live check on the throwaway mailbox. This block tries to send one message
+as `guardprobe` (to itself) and asks for its password without showing it. Run it
+once per step: repeated failed sign-ins count towards Stalwart's automatic IP ban,
+and the address it sees is this server's own.
+
+```bash
+python3 - <<'EOF'
+import getpass, smtplib, ssl
+from email.message import EmailMessage
+me = "guardprobe@test.murzaktech.tech"
+password = getpass.getpass("Password for " + me + ": ")
+message = EmailMessage()
+message["From"] = me
+message["To"] = me
+message["Subject"] = "mail guard send check"
+message.set_content("send check")
+try:
+    with smtplib.SMTP_SSL("stalwart.cloud.murzaktech.tech", 465, timeout=30,
+                          context=ssl.create_default_context()) as smtp:
+        smtp.login(me, password)
+        smtp.send_message(message)
+    print("SENT")
+except (smtplib.SMTPException, OSError) as error:
+    print("REFUSED:", error)
+EOF
+```
+
+1. Run the send check. Expected: `SENT`.
+   Then, before going on, three checks the guard depends on (they must be done
+   before the timer is enabled):
+
+   a. **A signed-in mailbox cannot send as another address.** The guard counts
+      mail by its envelope sender (`MAIL FROM`); if a mailbox could send as any
+      address, it could hide its abuse under someone else's name. This block signs
+      in as `guardprobe` once (same password prompt), sends one message to a
+      quoted recipient (check c), then tries a different `MAIL FROM`:
+
+      ```bash
+      python3 - <<'EOF'
+      import getpass, smtplib, ssl
+      from email.message import EmailMessage
+      me = "guardprobe@test.murzaktech.tech"
+      other = "not-guardprobe@test.murzaktech.tech"
+      quoted = '"guard quote"@example.com'
+      def message(sender, to):
+          m = EmailMessage()
+          m["From"], m["To"], m["Subject"] = sender, to, "mail guard sender check"
+          m.set_content("sender check")
+          return m.as_bytes()
+      password = getpass.getpass("Password for " + me + ": ")
+      with smtplib.SMTP_SSL("stalwart.cloud.murzaktech.tech", 465, timeout=30,
+                            context=ssl.create_default_context()) as smtp:
+          smtp.login(me, password)
+          for label, sender, to in (("QUOTED RECIPIENT", me, quoted),
+                                    ("OTHER SENDER", other, me)):
+              try:
+                  smtp.sendmail(sender, [to], message(sender, to))
+                  print(label + ": ACCEPTED")
+              except (smtplib.SMTPException, OSError) as error:
+                  print(label + ": REFUSED:", error)
+      EOF
+      ```
+
+      Expected: `QUOTED RECIPIENT: ACCEPTED` and `OTHER SENDER: REFUSED:` (a 5xx
+      saying the sender is not allowed). **If `OTHER SENDER: ACCEPTED`, STOP and
+      report it**: do not enable the timer. (`example.com` accepts no mail, so the
+      quoted message bounces back to `guardprobe`; nothing leaves the server.)
+      If `QUOTED RECIPIENT` is refused, report the error and go on.
+
+   b. **The guard can find Stalwart.** It looks for the one running container
+      of the image `stalwartlabs/stalwart`:
+
+      ```bash
+      sudo docker ps --format '{{.Names}} {{.Image}}'
+      ```
+
+      Expected: exactly one line whose second word is `stalwartlabs/stalwart`
+      with a tag (for example `stalwartlabs/stalwart:v0.16.27`; a leading
+      `docker.io/` is fine). If Stalwart shows as an image id (`sha256:...` or
+      bare hex), under another name, or on two lines, STOP and report the line:
+      every guard run would fail.
+
+   c. **How the log writes quotes.** Show the log line of the quoted message:
+
+      ```bash
+      C=$(sudo docker ps --format '{{.Names}} {{.Image}}' | awk '$2 ~ /stalwartlabs\/stalwart/ {print $1}')
+      sudo docker logs --since 15m "$C" 2>&1 | grep 'queue.authenticated-message-queued' | grep -F 'guard quote' | tail -n 1
+      ```
+
+      Expected: one line in which the recipient reads `\"guard quote\"@example.com`
+      (each quote mark has a backslash before it). If the quote marks appear
+      without backslashes, or no line is shown, report the line (it holds only
+      the throwaway addresses) and go on.
+2. Pause it:
+
+   ```bash
+   sudo murzak-mail-guard pause guardprobe@test.murzaktech.tech --reason live-check
+   sudo murzak-mail-guard status
+   ```
+
+   Expected: `paused guardprobe@test.murzaktech.tech`, no `pause notice ... was
+   not sent` line (that line means the `alerts@` sign-in is wrong), and under
+   `paused` the address with `"confirmed": true`.
+3. Run the send check again. Expected: `REFUSED:` with `550` and `5.7.1`.
+4. At `https://webmail.cloud.murzaktech.tech`, sign in as `guardprobe`. Expected:
+   sign-in works; the notice "Sending from your mailbox has been paused" is there
+   (check Junk too); **sending from webmail fails**; a message sent to it from an
+   outside address arrives (check Junk too). If webmail can still send, stop: the
+   pause is not complete, so report it.
+5. Run the guard once, so the pause is reported:
+
+   ```bash
+   sudo murzak-mail-guard run; echo "exit $?"
+   sudo cat /var/lib/murzak/mail-guard/status.json
+   ```
+
+   Expected: `exit 0`, `"state": "warn"`, `"pausedCount": 1`, and an email
+   "Mail guard: sending paused for guardprobe@..." at the `ADMIN_EMAILS` inboxes
+   (check spam too).
+6. Unpause it:
+
+   ```bash
+   sudo murzak-mail-guard unpause guardprobe@test.murzaktech.tech
+   sudo murzak-mail-guard status
+   ```
+
+   Expected: `unpaused guardprobe@test.murzaktech.tech (by ubuntu)`, `"paused":
+   {}`, the incident now has a `closed` time and `closed_by`, and `unpaused`
+   lists the address (and its alias) with the time.
+7. Run the send check again (`SENT`), and send from webmail (works).
+8. `sudo murzak-mail-guard run; echo "exit $?"`, expected `exit 0` and
+   `"pausedCount": 0` in `status.json`.
+9. Delete the `guardprobe` mailbox in the web admin.
+
+#### 7. Serve the status through nginx
+
+Check that the main site works now, take a new dated backup of the live vhost,
+check that the site is a link to it, and compare it with the copy from the
+repository:
+
+```bash
+curl -s https://murzaktech.tech/ | grep -c "Murzak Technologies"
+BACKUP=/root/murzaktech.tech.nginx.$(date -u +%Y%m%d-%H%M%S)
+sudo cp -a /etc/nginx/sites-available/murzaktech.tech "$BACKUP"
+echo "$BACKUP"
+ls -l /etc/nginx/sites-enabled/murzaktech.tech
+diff /etc/nginx/sites-available/murzaktech.tech ~/mail-guard/nginx/murzaktech.tech
+```
+
+Expected: a count of at least `1` (if it is `0`, stop before changing anything);
+the backup's name (write it down: each time you come to change this file, take a
+new backup and never reuse an old one); `ls` shows
+`-> /etc/nginx/sites-available/murzaktech.tech`; and `diff` shows only added lines
+(starting `>`): the mail guard comment and its `location` block.
+
+- **Only that difference:** install the repository copy.
+
+  ```bash
+  sudo install -m 0644 -o root -g root ~/mail-guard/nginx/murzaktech.tech /etc/nginx/sites-available/murzaktech.tech
+  ```
+
+- **Any other difference** (any line starting `<`, or other `>` lines): the live
+  file has changes the repository does not know about. Do not overwrite it. Run
+  `sudoedit /etc/nginx/sites-available/murzaktech.tech`, paste only the block
+  below into the `listen 443` server block, above the
+  `include /etc/nginx/snippets/murzak-app-proxy.conf;` line, and report the
+  differences so the repository can be brought up to date.
+
+  ```nginx
+  location = /.well-known/murzak-mail-guard.json {
+      alias /var/lib/murzak/mail-guard/status.json;
+      default_type application/json;
+      add_header Cache-Control "no-store";
+  }
+  ```
+
+Test and reload. This box serves other live sites, so reload only if the test
+passes:
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+If `nginx -t` fails, nothing was reloaded: restore the backup (below) and report
+the error.
+
+Check what is served, and what nginx can read:
+
+```bash
+curl -s https://murzaktech.tech/.well-known/murzak-mail-guard.json
+curl -sI https://murzaktech.tech/.well-known/murzak-mail-guard.json | grep -i -E '^(HTTP|content-type|cache-control)'
+curl -s https://murzaktech.tech/ | grep -c "Murzak Technologies"
+grep '^user' /etc/nginx/nginx.conf
+sudo -u www-data cat /var/lib/murzak/mail-guard/status.json
+sudo -u www-data cat /var/lib/murzak/mail-guard/state.json
+namei -l /var/lib/murzak/mail-guard/status.json
+```
+
+Expected: the JSON; `200`, `application/json` and `no-store`; a count of at least
+`1` (the main site still works); `user www-data;` (if it names another user, use
+that one in the next two commands); `status.json` prints; `state.json` says
+`Permission denied`. If `status.json` is refused, `namei` shows which folder lacks
+the final `x`.
+
+**Restoring the backup.** Do this at once if `nginx -t` passed and was reloaded but
+the main-site check fails (the count is `0`, or the site does not load), and also
+if `nginx -t` failed. Compare first:
+
+```bash
+sudo diff "$BACKUP" /etc/nginx/sites-available/murzaktech.tech
+```
+
+(If you have signed in again since taking the backup, find its name with
+`sudo ls /root` and set `BACKUP=/root/` followed by that name.) Expected: only
+added lines (`>`), the ones from this step. Then restore, test, reload and check
+the main site:
+
+```bash
+sudo cp -a "$BACKUP" /etc/nginx/sites-available/murzaktech.tech
+sudo nginx -t && sudo systemctl reload nginx
+curl -s https://murzaktech.tech/ | grep -c "Murzak Technologies"
+```
+
+If the comparison shows any other change, someone else has edited the file since
+the backup: do not copy over it. Delete only the mail guard block with
+`sudoedit /etc/nginx/sites-available/murzaktech.tech`, then run the last two
+commands. Either way, report what happened and do not go on to step 8.
+
+#### 8. Turn on the timer
+
+```bash
+sudo systemctl enable --now murzak-mail-guard.timer
+systemctl list-timers murzak-mail-guard.timer
+```
+
+Wait 6 minutes, then:
+
+```bash
+sudo journalctl -u murzak-mail-guard -n 20 --no-pager
+curl -s https://murzaktech.tech/.well-known/murzak-mail-guard.json; echo; date -u
+```
+
+Expected: the last run finished successfully with no `murzak-mail-guard:` error
+line, and `checkedAt` is less than 6 minutes before the `date -u` time. Then
+remove the copied files:
+
+```bash
+rm -rf ~/mail-guard
+```
+
+#### 9. Make the watchdog require the mail guard
+
+Until now the off-box watchdog only warns when the status file is missing. Now
+that it is served, make a missing file a failure, then run the watchdog once by
+hand. This is also the first real run of its status filter. On your computer
+(Windows PowerShell, in the repository folder; this needs the watchdog change to
+be on the default branch, so do it after this branch is merged):
+
+```powershell
+gh variable set MAIL_GUARD_REQUIRED --body true
+gh workflow run uptime-watchdog.yml
+Start-Sleep -Seconds 15
+$run = gh run list --workflow uptime-watchdog.yml --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId'
+gh run watch $run
+gh run view $run --log | Select-String "mail guard"
+```
+
+Expected: the run succeeds and the log has `ok: mail guard state ok, checked at
+...` (or `state warn` while a mailbox is paused). If it says `unreadable`,
+`missing` or `has stopped running`, report the line: the status filter or the
+nginx location is not working.
+
+### Reading the status
+
+The public file (anyone can read it; it never holds an address):
+
+| Field | Meaning |
+|-------|---------|
+| `state` | `ok`; `warn` = a mailbox is paused or a blocklist did not answer; `fail` = the last run failed, or the IP or domain is listed |
+| `checkedAt` | When it was written (UTC). Older than 20 minutes: the guard is not running |
+| `pausedCount` | Mailboxes paused now |
+| `blocklists` | `listed`, `clear` or `unknown` for each list |
+| `reason` | Why it is `fail`: the kind of error and the list names only |
+
+The full picture, with addresses (on the server):
+
+```bash
+sudo murzak-mail-guard status
+sudo journalctl -u murzak-mail-guard --since "1 hour ago" --no-pager
+systemctl list-timers murzak-mail-guard.timer
+```
+
+In the `status` output:
+
+- `paused`: each paused address, with `reason`, `at` and `confirmed`.
+  `"confirmed": false` means the guard could not verify the change, so **the
+  mailbox may still be sending**: check it in the web admin.
+- `incidents`: every pause, with `opened`, `closed` and `closed_by`.
+- `exempt_hits`: crossed a limit but was not paused (platform sender, admin, no
+  matching mailbox, or an older pause record). Look by hand.
+- `failed_pauses`: the guard tried to pause and could not. Look at the log, then
+  pause by hand.
+- `ip_blocked`: senders over the policy-block limit at a time when the shared IP
+  looked blocked (3 or more of them at once, or the IP listed). None of them was
+  paused for it; the alert "the server IP appears to be blocked" names them.
+  Check the blocklists and recent bulk mail, and pause a sender by hand if it is
+  at fault.
+- `unpaused`: when each address was last unpaused. Mail it queued up to then
+  never counts toward a limit again; the entry is dropped after 4 days.
+- `mail_held_until`: set when the SMTP server refused the guard's sign-in
+  (wrong or expired `SMTP_PASSWORD`). Until then no mail at all is sent (no
+  alerts, no pause notices), so failed sign-ins cannot get this server's IP
+  banned, and every run ends in `fail` ("mail is held back"). Replace the app
+  password (step 4); mail resumes at the first run after that time, at most an
+  hour later. Alerts not sent meanwhile are sent then.
+
+`pause` and `unpause` change `state.json` at once; the public file catches up at
+the next run.
+
+### Unpausing a mailbox
+
+1. Find the address and the reason: `sudo murzak-mail-guard status`.
+2. Find out why before switching it back on. If it was taken over, change its
+   password, remove its app passwords, and check for forwarding or filter rules
+   you did not make. If it was a bulk mailing, agree with the customer that it
+   stops.
+3. **Delete its unwanted mail still queued, now,** in the Stalwart web admin
+   (the queue, filtered by this sender). A pause stops new sending only: mail
+   already queued is still delivered and retried for days, and the guard does
+   not touch the queue. The pause alert says this too.
+4. Unpause, replacing `ADDRESS` with the address exactly as listed under
+   `paused` (another alias of the same mailbox answers "is not paused"):
+
+   ```bash
+   sudo murzak-mail-guard unpause ADDRESS
+   ```
+
+   It puts back the permissions the mailbox had before, records who ran it, and
+   records the time for every address of the mailbox: mail queued up to that
+   time never counts toward a limit again, so the next run does not pause it
+   again for what you just looked at. If it is paused again later, it sent new
+   mail that crossed a limit.
+
+   If it prints `permissions NOT restored` (exit 1) instead of `unpaused ...`,
+   the mailbox no longer exists, or its id now belongs to a different mailbox.
+   The pause record is cleared, but nothing was switched back on: check the
+   address in the Stalwart web admin.
+
+To pause a mailbox by hand, with your own words after `--reason`:
+
+```bash
+sudo murzak-mail-guard pause ADDRESS --reason "why"
+```
+
+### Turning it off or removing it
+
+1. Stop new runs: `sudo systemctl disable --now murzak-mail-guard.timer`. If
+   step 9 was done, also run `gh variable set MAIL_GUARD_REQUIRED --body false`
+   on your computer, or the watchdog fails once the status is 20 minutes old
+   (with the timer off it does so anyway: `checkedAt` stops moving). Check
+   `systemctl is-active murzak-mail-guard.service`; if it says `activating`, wait
+   for that run to finish. Stopping here is enough to switch the guard off. Paused
+   mailboxes stay paused, and `checkedAt` stops moving.
+2. To remove it, first unpause everything listed by `sudo murzak-mail-guard
+   status` until it shows `"paused": {}`. Only the guard knows the old permissions.
+3. Undo the nginx change. Find the dated backup from step 7 with `sudo ls /root`,
+   put its name in the first line, and compare before restoring anything:
+
+   ```bash
+   BACKUP=/root/murzaktech.tech.nginx.YYYYMMDD-HHMMSS
+   sudo diff "$BACKUP" /etc/nginx/sites-available/murzaktech.tech
+   ```
+
+   If the only difference is the mail guard block, shown as added (`>`) lines,
+   run `sudo cp -a "$BACKUP" /etc/nginx/sites-available/murzaktech.tech`.
+   Otherwise (other changes, or no difference because that backup already has the
+   block) leave the backup alone and delete just that block with
+   `sudoedit /etc/nginx/sites-available/murzaktech.tech`. Then
+   `sudo nginx -t && sudo systemctl reload nginx`, and check
+   `curl -s https://murzaktech.tech/ | grep -c "Murzak Technologies"` is at least
+   `1`.
+4. Remove the program and units:
+
+   ```bash
+   sudo rm /etc/systemd/system/murzak-mail-guard.service /etc/systemd/system/murzak-mail-guard.timer /usr/local/bin/murzak-mail-guard
+   sudo systemctl daemon-reload
+   ```
+
+5. Delete the `mail guard` app password in the Account Manager of `alerts@`, then
+   `sudo rm /etc/murzak/mail-guard.env`. The state folder
+   `/var/lib/murzak/mail-guard` can stay as a record.
+
+To install a newer version, repeat steps 1 to 3 (the settings file and state are
+kept), then `sudo murzak-mail-guard run; echo "exit $?"`.

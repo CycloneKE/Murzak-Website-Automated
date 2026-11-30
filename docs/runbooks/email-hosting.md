@@ -28,9 +28,10 @@ payment the system builds everything, then tells the customer by email.
    produces a provisioning job for the `emailHosting` lane.
 3. **Provisioning job** (`backend/services/email/stalwartProvision.js`, state
    `paid`). Steps, each safe to repeat: domain gate, create the Stalwart domain,
-   create the mailboxes plus `postmaster` with the plan quota and the hourly send
-   limit, write the `webmail` CNAME (own domains: failure is tolerated, the
-   customer adds it), store the DNS record list (MX, SPF, DMARC, DKIM, webmail),
+   create the mailboxes plus `postmaster` with the plan quota (no per-mailbox send
+   limit: Stalwart accounts have none), write the `webmail` CNAME (own domains:
+   failure is tolerated, the customer adds it), store the DNS record list (MX, SPF,
+   DMARC, DKIM, webmail),
    set state `provisioned`, queue the webmail branding (one Bulwark restart shared
    by orders that arrive together), run one DNS check.
 4. **Go-live sweep** (`backend/services/email/mailLiveSweep.js`, every
@@ -70,7 +71,6 @@ commented block for them). Secrets are marked; never commit real values.
 | `BULWARK_APP_UUID` | Coolify application uuid inside that service; selects the address-list PATCH form | none | No (live-verify which form works) | No |
 | `BULWARK_MERGE_MS` | Window in which orders share one Bulwark restart | `20000` | No | No |
 | `BULWARK_CONTAINER_NAME` | Name used in the fallback address-list PATCH | `bulwark` | No | No |
-| `MAIL_OUTBOUND_PER_HOUR` | Outgoing messages per mailbox per hour | `100` | No | No |
 | `MAIL_RESERVED_DOMAINS` | Extra comma-separated domains customers may not use (`murzaktech.tech`, `murzaktech.com` and the `MAIL_HOST` domain are always reserved) | none | No | No |
 | `MAIL_DISK_GB` | Usable mail disk. **Unset or invalid DISABLES the disk gate** | none | Yes before real orders | No |
 | `MAIL_OVERCOMMIT` | How many times the disk the quotas may be promised | `3` | No | No |
@@ -182,9 +182,17 @@ and self-made samples, not from the real servers.
 
 - [ ] **Stalwart JMAP shapes** (`API_SHAPES`, samples in `backend/test/fixtures/stalwart/`):
       method names, arguments and responses for `x:Domain/get|set` and
-      `x:Account/get|set|query`; that `x:Domain/get` returns the domain
-      `description` (the `murzak-order:<order>` marker); how a Password credential
-      patch behaves when setting a password; the DKIM record call.
+      `x:Account/get|set|query`.
+      *Verified live 2026-11-26:* an account create needs a top-level
+      `"@type": "User"`, and accounts have no `outboundRateLimit` property.
+      **Found by a read-only check on 2026-11-28, NOT YET FIXED:** live domains have
+      no `dkimRecord` property (the DKIM records are inside `dnsZoneFile`), so
+      `getDkimRecord` fails and an order cannot get past the DNS record step.
+      Fix this before the dry run.
+      Still to confirm: that `x:Domain/get` returns the domain `description` (the
+      `murzak-order:<order>` marker); how a Password credential patch behaves when
+      setting a password. Once the DKIM read above is fixed, check the new read
+      against the live server too.
 - [ ] **Hostinger DNS zone shapes** for the `webmail` CNAME: GET
       `/api/dns/v1/zones/<zone>` response and the PUT body (`mailDns.js`
       `DNS_SHAPES`). Confirm the CNAME really appears and nothing else changed.

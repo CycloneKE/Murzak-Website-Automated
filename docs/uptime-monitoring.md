@@ -30,7 +30,7 @@ configured, and **no alert path has been tested end to end yet** — see
 ## Layer 1 — the GitHub Actions watchdog (done)
 
 [`.github/workflows/uptime-watchdog.yml`](../.github/workflows/uptime-watchdog.yml),
-every 10 minutes. Five checks:
+every 10 minutes. Six checks:
 
 1. **`murzaktech.tech` resolves to `187.124.217.78`** — asserts the *address*,
    not merely that it resolves. A lapsed domain on a parking IP resolves fine.
@@ -42,6 +42,14 @@ every 10 minutes. Five checks:
 5. **The TLS certificate has more than 7 days left**, with a warning under 21.
    Renewal attempts at 30 days, so crossing 7 means renewal has been failing
    silently for three weeks.
+6. **The mail guard is running and healthy**, read from its public status file
+   at `/.well-known/murzak-mail-guard.json`. Fails if the file is more than
+   20 minutes old (whatever state it reports), says `fail`, shows a blocklist
+   `listed`, is unreadable, or answers with any other non-200 status. Warns on
+   `unknown` blocklists and paused mailboxes. A 404, or the app's own page
+   answering the URL, means "not deployed yet" and only warns; so after
+   deployment, check the run log shows `ok: mail guard`, because losing the
+   nginx location later would also only warn.
 
 Failures open a **single** issue titled `🔴 Uptime watchdog: murzaktech.tech is
 failing checks` and comment on it thereafter, so a day-long outage produces one

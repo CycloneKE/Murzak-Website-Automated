@@ -1,0 +1,2018 @@
+#!/usr/bin/env python3
+"""murzak-mail-guard: pause mailboxes that abuse the shared sending IP.
+
+Reads Stalwart's log and keeps rolling per-sender delivery counters. A paused
+mailbox cannot send but still receives; only a person unpauses it. Stdlib only.
+"""
+import argparse
+import base64
+import contextlib
+import copy
+import ipaddress
+import json
+import os
+import re
+import smtplib
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+from pathlib import Path
+
+try:
+    import fcntl  # Linux; absent on Windows, where only the tests run
+except ImportError:
+    fcntl = None
+
+# ---- Errors ----
+
+
+class GuardError(Exception):
+    """A failure the guard reports. Messages never hold a secret."""
+
+
+class ConfigError(GuardError):
+    pass
+
+
+class ProtectedAccount(GuardError):
+    """A platform sender or admin account: alerted about, never paused."""
+
+
+# ---- Config ----
+
+DEFAULT_CONFIG = Path("/etc/murzak/mail-guard.env")
+DEFAULT_STATE_DIR = Path("/var/lib/murzak/mail-guard")
+# Platform senders: alerted about, never paused. EXEMPT_SENDERS can only add to them.
+# Every other address at exactly cfg.domain is exempt too (see is_exempt).
+DEFAULT_EXEMPT = frozenset({
+    "admin@murzaktech.tech", "alerts@murzaktech.tech", "postmaster@murzaktech.tech",
+})
+# STALWART_API_USER is also required for basic auth.
+_REQUIRED_KEYS = (
+    "STALWART_URL", "STALWART_API_KEY", "ADMIN_EMAILS",
+    "SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD",
+)
+# env key -> Config field, for values taken as written
+_TEXT_KEYS = {
+    "STALWART_URL": "stalwart_url",
+    "STALWART_API_KEY": "stalwart_key",
+    "STALWART_API_USER": "stalwart_user",
+    "SMTP_HOST": "smtp_host",
+    "SMTP_USER": "smtp_user",
+    "SMTP_PASSWORD": "smtp_password",
+    "ALERTS_FROM": "alerts_from",
+    "GUARD_IP": "ip",
+    "GUARD_DOMAIN": "domain",
+}
+# env key -> (Config field, smallest, largest). A threshold of 0 would pause every
+# sender, so they start at 1; YOUNG_DAYS=0 switches the young-mailbox rule off.
+_INTEGER_KEYS = {
+    "SMTP_PORT": ("smtp_port", 1, 65535),
+    "POLICY_BLOCKS": ("policy_blocks", 1, None),
+    "BOUNCE_MIN": ("bounce_min", 1, None),
+    "VOLUME_PER_HOUR": ("volume_per_hour", 1, None),
+    "YOUNG_DAYS": ("young_days", 0, 36500),
+    "YOUNG_VOLUME_PER_HOUR": ("young_volume_per_hour", 1, None),
+}
+# Every key a settings file may hold. Any other key is refused, so a misspelt
+# setting cannot be silently ignored.
+_KNOWN_KEYS = frozenset(_REQUIRED_KEYS) | frozenset(_TEXT_KEYS) | frozenset(_INTEGER_KEYS) | {
+    "STALWART_AUTH", "EXEMPT_SENDERS", "STATE_DIR", "BOUNCE_RATE",
+}
+_KEY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
+# One plain address: one "@" with text on both sides, and no space, quote, comment
+# or separator that would show the entry was meant as something else.
+_PLAIN_ADDRESS = re.compile(r"[^@\s\"'#;<>(),`]+@[^@\s\"'#;<>(),`]+")
+
+
+@dataclass
+class Config:
+    stalwart_url: str
+    stalwart_key: str = field(repr=False)
+    admin_emails: "list[str]"
+    smtp_host: str
+    smtp_user: str
+    smtp_password: str = field(repr=False)
+    stalwart_auth: str = "bearer"  # or "basic", which also needs stalwart_user
+    stalwart_user: str = ""
+    smtp_port: int = 465
+    alerts_from: str = "alerts@murzaktech.tech"
+    exempt: "frozenset[str]" = DEFAULT_EXEMPT
+    ip: str = "187.124.217.78"
+    domain: str = "murzaktech.tech"
+    state_dir: Path = DEFAULT_STATE_DIR
+    # Pause triggers, over the rolling WINDOW
+    policy_blocks: int = 3
+    bounce_min: int = 10
+    bounce_rate: float = 0.25
+    volume_per_hour: int = 200
+    young_days: int = 14
+    young_volume_per_hour: int = 60
+
+    def __post_init__(self):
+        added = frozenset(address.strip().lower() for address in self.exempt)
+        self.exempt = DEFAULT_EXEMPT | added
+
+
+def _read_env(path):
+    """The non-empty KEY=value settings of an env file.
+
+    A ConfigError names a key or a line number, never a value: an `export ` line,
+    an unknown key, or a line that is not a setting at all.
+    """
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = list(handle)
+    except OSError as error:
+        raise ConfigError("cannot read %s: %s" % (path, error.strerror)) from None
+    except UnicodeError:
+        raise ConfigError("%s is not UTF-8 text" % path) from None
+    env = {}
+    for number, line in enumerate(lines, 1):
+        key, equals, value = line.strip().partition("=")
+        if not equals or key.startswith("#"):
+            continue
+        key = key.strip()
+        words = key.split()
+        if len(words) == 2 and words[0] == "export" and _KEY_NAME.fullmatch(words[1]):
+            raise ConfigError("%s: remove \"export \" before %s" % (path, words[1]))
+        if not _KEY_NAME.fullmatch(key):
+            raise ConfigError("%s line %d is not a KEY=value setting" % (path, number))
+        if key not in _KNOWN_KEYS:
+            raise ConfigError("%s: unknown setting %s" % (path, key))
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        env[key] = value
+    return {key: value for key, value in env.items() if value}
+
+
+def _comma_list(text):
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def _address_list(env, key):
+    """The addresses of a comma-separated setting. Raises naming the key only."""
+    addresses = _comma_list(env.get(key, ""))
+    if not all(_PLAIN_ADDRESS.fullmatch(address) for address in addresses):
+        raise ConfigError("%s must be plain addresses separated by commas" % key)
+    return addresses
+
+
+def _number(env, key, convert, is_valid, wanted):
+    try:
+        number = convert(env[key])
+    except ValueError:
+        number = None
+    # Raised outside the handler, so no traceback can show the value.
+    if number is None or not is_valid(number):
+        raise ConfigError("%s must be %s" % (key, wanted))
+    return number
+
+
+def load_config(path):
+    """A Config from an env file. A ConfigError names keys, never values."""
+    env = _read_env(path)
+    auth = env.get("STALWART_AUTH", "bearer").lower()
+    if auth not in ("bearer", "basic"):
+        raise ConfigError("STALWART_AUTH must be bearer or basic")
+    admins = _address_list(env, "ADMIN_EMAILS")
+    if not admins:
+        env.pop("ADMIN_EMAILS", None)
+    required = _REQUIRED_KEYS + (("STALWART_API_USER",) if auth == "basic" else ())
+    missing = [key for key in required if key not in env]
+    if missing:
+        raise ConfigError("missing %s in %s" % (", ".join(missing), path))
+
+    settings = {name: env[key] for key, name in _TEXT_KEYS.items() if key in env}
+    settings["stalwart_url"] = settings["stalwart_url"].rstrip("/")
+    settings["stalwart_auth"] = auth
+    settings["admin_emails"] = admins
+    settings["exempt"] = frozenset(_address_list(env, "EXEMPT_SENDERS"))
+    if "STATE_DIR" in env:
+        settings["state_dir"] = Path(env["STATE_DIR"])
+    for key, (name, low, high) in _INTEGER_KEYS.items():
+        if key in env:
+            wanted = ("a whole number of at least %d" % low if high is None
+                      else "a whole number from %d to %d" % (low, high))
+            settings[name] = _number(
+                env, key, int,
+                lambda n: n >= low and (high is None or n <= high), wanted)
+    if "BOUNCE_RATE" in env:
+        settings["bounce_rate"] = _number(
+            env, "BOUNCE_RATE", float, lambda n: 0 < n <= 1,
+            "a number above 0 and at most 1")
+    return Config(**settings)
+
+
+def is_exempt(sender, cfg):
+    """True for a sender that is alerted about but never paused: the platform
+    senders, the guard's own alert sender, and every address whose domain is
+    exactly cfg.domain (a subdomain such as test.murzaktech.tech is not exempt)."""
+    sender = sender.strip().lower()
+    if sender in cfg.exempt or sender == cfg.alerts_from.strip().lower():
+        return True
+    local, at, domain = sender.rpartition("@")
+    return bool(at and local) and domain == cfg.domain.strip().lower()
+
+
+# ---- Log parsing ----
+
+_REJECTED = "delivery.message-rejected"
+
+# Stalwart event id -> Event.kind. The only place event wording lives, so a
+# Stalwart upgrade that renames events is a one-place fix.
+PATTERNS = {
+    "queue.authenticated-message-queued": "auth_queued",
+    "delivery.delivered": "delivered",
+    _REJECTED: "perm_fail",  # "temp_fail" when the remote server answered 4xx
+    "delivery.dsn-perm-fail": "perm_fail",
+    "delivery.dsn-temp-fail": "temp_fail",
+}
+
+# "<timestamp> <LEVEL> <description> (<event.id>) key = value, ..."
+# The description may hold no quote or "=", so text inside a value is never
+# mistaken for the event id.
+_LINE = re.compile(
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))"
+    r' +[A-Z]+ +[^()"=]*\(([a-z0-9-]+\.[a-z0-9-]+)\) *(.*)',
+    re.ASCII,
+)
+# One "key = value" pair. A quoted string ends at a quote followed by the next
+# pair or the end of the line, so a stray quote in a remote server's reply does
+# not cut the line short.
+_PAIR = re.compile(
+    r"(?:^|, )(\w+) = "
+    r'("(?:[^"\\]|\\.|"(?!, \w+ = |$))*"'  # string
+    r'|\[(?:"[^"\\]*(?:\\.[^"\\]*)*"|[^\]"])*\]'  # list
+    r'|[^,\["][^,]*)'  # bare
+    r"(?=, |$)",
+    re.ASCII,
+)
+_LIST_ITEM = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
+_ESCAPE = re.compile(r"\\(.)")
+_CODE = re.compile(r"[0-9]{3}")
+_CODE_IN_DETAILS = re.compile(r"\bCode: ([0-9]{3})\b")  # DSN lines have no code field
+
+
+@dataclass
+class Event:
+    ts: datetime  # UTC, aware
+    kind: str  # "auth_queued" | "delivered" | "perm_fail" | "temp_fail"
+    queue_id: str
+    queue_name: "str | None"
+    sender: str
+    recipients: "list[str]"
+    code: "int | None"
+    details: str
+    hostname: str = ""  # remote server, used by is_policy_block
+    # A rejection naming only a multi-address envelope list: which ones failed is unknown.
+    ambiguous: bool = False
+
+
+def _unescape(text):
+    return _ESCAPE.sub(lambda m: {"n": "\n", "r": "\r", "t": "\t"}.get(m[1], m[1]), text)
+
+
+def _fields(text):
+    """The leading key = value pairs of a line. The first occurrence of a key wins.
+
+    Delivery lines carry "to" twice, so the envelope list is returned as "to_list"
+    and the single recipient the line is about as "to".
+    """
+    fields = {}
+    position = 0
+    while True:
+        match = _PAIR.match(text, position)
+        if not match:
+            return fields
+        position = match.end()
+        key, raw = match.groups()
+        if raw.startswith("["):
+            value = [_unescape(item) for item in _LIST_ITEM.findall(raw)]
+            if key == "to":
+                key = "to_list"
+        elif raw.startswith('"'):
+            value = _unescape(raw[1:-1])
+        else:
+            value = raw.strip()
+        fields.setdefault(key, value)
+
+
+def parse_line(line):
+    """An Event for a line listed in PATTERNS, otherwise None. Never raises."""
+    match = _LINE.match(line.rstrip("\r\n"))
+    if not match:
+        return None
+    stamp, event_id, rest = match.groups()
+    kind = PATTERNS.get(event_id)
+    if kind is None:
+        return None
+    try:
+        ts = datetime.fromisoformat(stamp).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+    fields = _fields(rest)
+    queue_id = fields.get("queueId")
+    sender = fields.get("from")
+    recipient = fields.get("to")
+    recipients = [recipient] if isinstance(recipient, str) else fields.get("to_list")
+    if not (isinstance(queue_id, str) and queue_id.isdigit()
+            and isinstance(sender, str) and recipients):
+        return None
+
+    details = str(fields.get("details", ""))
+    code_field = str(fields.get("code", ""))
+    if _CODE.fullmatch(code_field):
+        code = int(code_field)
+    else:
+        found = _CODE_IN_DETAILS.search(details)
+        code = int(found[1]) if found else None
+    if event_id == _REJECTED and code is not None and 400 <= code < 500:
+        kind = "temp_fail"
+
+    queue_name = fields.get("queueName")
+    return Event(
+        ts=ts,
+        kind=kind,
+        queue_id=queue_id,
+        queue_name=None if queue_name is None else str(queue_name),
+        sender=sender.lower(),
+        recipients=[address.lower() for address in recipients],
+        code=code,
+        details=details,
+        hostname=str(fields.get("hostname", "")),
+        ambiguous=event_id == _REJECTED and len(recipients) > 1,
+    )
+
+
+# ---- Policy blocks ----
+
+_GREYLIST_WORDS = ("greylist", "graylist")
+_POLICY_WORDS = ("blocked", "spam", "unauthenticated")
+# Names a receiver quotes in its reply: URLs, email addresses, and dotted names with
+# any path after them. Each pattern starts only at the start of its token, which
+# keeps the search linear.
+_URL = re.compile(r'(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s<>()\[\]"]*')
+_ADDRESS = re.compile(r'(?<![^\s<>()\[\]",;:])[^\s<>()\[\]",;:@]*@[^\s<>()\[\]",;:]*')
+_DOTTED = re.compile(r'(?<![\w-])(?<![\w-]\.)([\w-]+(?:\.[\w-]+)+)(?:[/?#][^\s<>()\[\]"]*)?')
+# An enhanced status code class.subject.detail that is not part of an IP address.
+_STATUS = re.compile(r"(?<![0-9.])([45])\.([0-9]{1,3})\.[0-9]{1,3}(?!\.?[0-9])")
+_RECIPIENT_SUBJECTS = {"1", "2"}  # x.1.x bad address, x.2.x mailbox state
+_POLICY_SUBJECT = "7"  # x.7.x security or policy
+# Receivers whose 4.7.x deferrals are about our reputation (Google, Microsoft, Yahoo).
+_LARGE_PROVIDERS = (
+    "google.com", "googlemail.com",
+    "outlook.com", "hotmail.com", "microsoft.com", "mx.microsoft",
+    "yahoo.com", "yahoodns.net",
+)
+
+
+def _is_large_provider(hostname):
+    host = hostname.lower().rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in _LARGE_PROVIDERS)
+
+
+def _drop_hostname(match):
+    name = match[1]
+    last_label = name.rpartition(".")[2]
+    if _STATUS.match(name) or not any(char.isalpha() for char in last_label):
+        return match[0]  # a status code (perhaps run into a word), IP address or number
+    return " "
+
+
+def _strip_names(text):
+    """The reply without URLs, email addresses and hostnames: names are not reasons."""
+    text = _ADDRESS.sub(" ", _URL.sub(" ", text))
+    return _DOTTED.sub(_drop_hostname, text)
+
+
+def is_policy_block(code, details, hostname=""):
+    """True when a failure looks like a spam or policy block rather than a bad address."""
+    if code is None or code < 400:
+        return False
+    text = _strip_names(details.lower())
+    if any(word in text for word in _GREYLIST_WORDS):
+        return False
+    statuses = _STATUS.findall(text)
+    subjects = {subject for _, subject in statuses}
+    # A policy word does not outweigh a status saying the address or mailbox is at fault.
+    if not subjects & _RECIPIENT_SUBJECTS and any(word in text for word in _POLICY_WORDS):
+        return True
+    policy_classes = {cls for cls, subject in statuses if subject == _POLICY_SUBJECT}
+    if code >= 500:
+        return "5" in policy_classes
+    return "4" in policy_classes and _is_large_provider(hostname)
+
+
+# ---- Rolling counters ----
+#
+# counters = {sender: [[iso_ts, kind, n_recipients, policy_bool, key], ...],
+#             "_auth_queue_ids": {queue_id: iso_ts}}
+#
+# One "auth_queued" entry per message (key = queue_id, n_recipients = external
+# recipients) and one outcome entry per message and recipient
+# (key = "queue_id|recipient"), so reading a log line twice counts it once.
+# An ambiguous policy rejection adds only a "policy_only" marker for its message
+# (key = "queue_id|*"); the per-recipient failures come from the DSN lines.
+# "auth_queued" and marker entries carry a sixth item: the sorted recipient
+# domains of their line, which is where a marker's blocked domains come from.
+
+WINDOW = timedelta(minutes=60)
+AUTH_ID_RETENTION = timedelta(days=4)  # the queue retries for 3 days
+_AUTH_IDS = "_auth_queue_ids"
+_POLICY_ONLY = "policy_only"  # entry kind of the marker; never counted as an outcome
+# Higher replaces lower. The marker has its own key, so it only ever meets itself.
+_OUTCOME_RANK = {_POLICY_ONLY: 0, "temp_fail": 0, "delivered": 1, "perm_fail": 2}
+
+
+@dataclass
+class Stats:
+    attempts: int  # delivered + perm_fail
+    delivered: int
+    perm_fail: int
+    policy_blocks: int  # messages with at least one policy-blocked recipient
+    recipients: int  # external recipients submitted
+    policy_domains: int = 0  # distinct recipient domains of the blocked messages
+
+
+def _domains(recipients):
+    return sorted({r.rpartition("@")[2] for r in recipients if "@" in r})
+
+
+def _blocked_domains(counters, sender, entry):
+    """The recipient domains of a policy-flagged entry: its recipient's, or for a
+    marker those of its own line, else of its submission."""
+    queue_id, _, recipient = entry[4].partition("|")
+    if recipient != "*":
+        return {recipient.rpartition("@")[2]}
+    if len(entry) > 5 and entry[5]:
+        return set(entry[5])
+    submitted = next((e for e in counters.get(sender, [])
+                      if e[1] == "auth_queued" and e[4] == queue_id), None)
+    return set(submitted[5]) if submitted is not None and len(submitted) > 5 else set()
+
+
+def add_events(counters, events):
+    """Fold events into counters. Only mail submitted by a logged-in user counts."""
+    auth_ids = counters.setdefault(_AUTH_IDS, {})
+    known = {
+        (sender, entry[4]): entry
+        for sender, entries in counters.items() if sender != _AUTH_IDS
+        for entry in entries
+    }
+
+    def record(event, kind, key, n_recipients, policy, domains=None):
+        stamp = event.ts.isoformat()
+        entry = known.get((event.sender, key))
+        if entry is None:
+            entry = [stamp, kind, n_recipients, policy, key]
+            if domains is not None:
+                entry.append(domains)
+            known[event.sender, key] = entry
+            counters.setdefault(event.sender, []).append(entry)
+        elif kind != "auth_queued":
+            if _OUTCOME_RANK[kind] > _OUTCOME_RANK[entry[1]]:
+                entry[0], entry[1] = stamp, kind
+            elif kind == entry[1]:
+                entry[0] = max(entry[0], stamp)
+            entry[3] = entry[3] or policy
+
+    # Submissions first, so an outcome is attributed whatever the order of the batch.
+    for event in sorted(events, key=lambda e: e.kind != "auth_queued"):
+        if "@" not in event.sender:  # null sender; also protects the reserved key
+            continue
+        if event.kind == "auth_queued":
+            auth_ids.setdefault(event.queue_id, event.ts.isoformat())
+            own_domain = event.sender.rpartition("@")[2]
+            external = sum(r.rpartition("@")[2] != own_domain for r in event.recipients)
+            record(event, event.kind, event.queue_id, external, False,
+                   _domains(event.recipients))
+        elif event.queue_name == "remote" and event.queue_id in auth_ids:
+            policy = event.kind != "delivered" and is_policy_block(
+                event.code, event.details, event.hostname)
+            if not event.ambiguous:
+                for recipient in event.recipients:
+                    key = "%s|%s" % (event.queue_id, recipient)
+                    record(event, event.kind, key, 1, policy)
+            elif policy:
+                record(event, _POLICY_ONLY, "%s|*" % event.queue_id, 0, True,
+                       _domains(event.recipients))
+
+
+def prune(counters, now, window):
+    """Drop entries older than the window, and queue ids older than their retention."""
+    auth_ids = counters.get(_AUTH_IDS, {})
+    for queue_id, stamp in list(auth_ids.items()):
+        if datetime.fromisoformat(stamp) < now - AUTH_ID_RETENTION:
+            del auth_ids[queue_id]
+    for sender in [key for key in counters if key != _AUTH_IDS]:
+        kept = [e for e in counters[sender] if datetime.fromisoformat(e[0]) >= now - window]
+        if kept:
+            counters[sender] = kept
+        else:
+            del counters[sender]
+
+
+def _queued_at(counters, entry):
+    """When the message an entry belongs to was queued, or None if unknown."""
+    if entry[1] == "auth_queued":
+        return datetime.fromisoformat(entry[0])
+    stamp = counters.get(_AUTH_IDS, {}).get(entry[4].partition("|")[0])
+    return None if stamp is None else datetime.fromisoformat(stamp)
+
+
+def sender_stats(counters, sender, now, unpaused_at=None):
+    """What one sender did in the last WINDOW.
+
+    With unpaused_at (aware), entries of messages queued at or before it never
+    count, nor do outcomes whose queue time is unknown: a person unpaused the
+    sender after that mail, and the queue may keep retrying it for days.
+    """
+    sender = sender.lower()
+    delivered = perm_fail = recipients = 0
+    blocked_messages, blocked_domains = set(), set()
+    for entry in counters.get(sender, []):
+        stamp, kind, n_recipients, policy, key = entry[:5]
+        if datetime.fromisoformat(stamp) < now - WINDOW:
+            continue
+        if unpaused_at is not None:
+            queued_at = _queued_at(counters, entry)
+            if queued_at is None or queued_at <= unpaused_at:
+                continue
+        if kind == "auth_queued":
+            recipients += n_recipients
+            continue
+        delivered += kind == "delivered"
+        perm_fail += kind == "perm_fail"
+        if policy:
+            blocked_messages.add(key.partition("|")[0])
+            blocked_domains |= _blocked_domains(counters, sender, entry)
+    return Stats(
+        attempts=delivered + perm_fail,
+        delivered=delivered,
+        perm_fail=perm_fail,
+        policy_blocks=len(blocked_messages),
+        recipients=recipients,
+        policy_domains=len(blocked_domains),
+    )
+
+
+# ---- Pause triggers ----
+
+
+@dataclass
+class Trigger:
+    name: str  # "policy_blocks" | "bounce_surge" | "young_volume" | "volume"
+    detail: str  # counts only: no addresses
+
+
+# Blocks from one receiving domain may be that receiver's own quirk (or a forged
+# reply from a server anyone can run), so the policy trigger needs two.
+POLICY_DOMAINS = 2
+# This many senders over the policy trigger in one run, or the IP on a blocklist,
+# means the shared IP is blocked: the policy trigger then pauses nobody.
+IP_BLOCK_SENDERS = 3
+
+
+def crosses_policy(stats, cfg):
+    """True when a sender's Stats cross the policy-block trigger."""
+    return stats.policy_blocks >= cfg.policy_blocks and stats.policy_domains >= POLICY_DOMAINS
+
+
+def decide(stats, created_at, cfg, now, policy=True):
+    """The first trigger one sender's Stats cross, or None.
+
+    created_at is when the mailbox was made (aware), or None if unknown, which
+    counts as not young. policy=False leaves out the policy-block trigger.
+    """
+    if policy and crosses_policy(stats, cfg):
+        return Trigger(
+            "policy_blocks",
+            "%d messages to %d recipient domains blocked by policy in 60 min"
+            % (stats.policy_blocks, stats.policy_domains))
+    # bounce_min is at least 1, so attempts is not 0 when the division is reached.
+    if (stats.perm_fail >= cfg.bounce_min
+            and stats.perm_fail / stats.attempts >= cfg.bounce_rate):
+        return Trigger(
+            "bounce_surge",
+            "%d of %d delivery attempts failed permanently in 60 min"
+            % (stats.perm_fail, stats.attempts))
+    young = created_at is not None and now - created_at < timedelta(days=cfg.young_days)
+    if young and stats.recipients >= cfg.young_volume_per_hour:
+        return Trigger(
+            "young_volume",
+            "%d external recipients in 60 min from a new mailbox" % stats.recipients)
+    if stats.recipients >= cfg.volume_per_hour:
+        return Trigger("volume", "%d external recipients in 60 min" % stats.recipients)
+    return None
+
+
+# ---- Stalwart API ----
+#
+# Management is JMAP at {STALWART_URL}/jmap; server objects have "x:" methods.
+# Live facts (Stalwart v0.16.27, read-only x:*/get on 2026-11-25): an account's
+# "permissions" is {"@type": "Inherit"} by default, and roles carry
+# "enabledPermissions" / "disabledPermissions" maps of permission -> true.
+# "aliases" was {} on every live account, so the entry shape is not yet seen;
+# {name, domainId} entries, or address strings, in a map or a list are accepted.
+
+JMAP_USING = ["urn:ietf:params:jmap:core"]
+HTTP_TIMEOUT = 20
+
+# Verified live 2026-11-26 (murzak-mail-guard-probe on Stalwart v0.16.27):
+# submission is then refused (550 5.7.1) while IMAP sign-in and inbound delivery
+# keep working, and {"@type": "Inherit"} restores sending. The server accepts
+# "Merge" and "Replace" permissions and rejects "Custom".
+PAUSED_PERMISSIONS = {"@type": "Merge", "enabledPermissions": {},
+                      "disabledPermissions": {"emailSend": True}}
+_SEND = "emailSend"
+_KEPT_TYPES = ("Merge", "Replace")  # whose other entries a pause keeps
+
+
+class StalwartError(GuardError):
+    pass
+
+
+def paused_permissions(current):
+    """The permissions value that pauses a mailbox whose permissions are `current`.
+
+    "Merge" and "Replace" permissions keep their other entries, with emailSend
+    moved from the enabled map to the disabled one. Anything else (Inherit, a
+    "Custom" the server would refuse, unknown) gives PAUSED_PERMISSIONS. Only
+    shapes the server accepts come out.
+    """
+    if not (isinstance(current, dict) and current.get("@type") in _KEPT_TYPES):
+        return copy.deepcopy(PAUSED_PERMISSIONS)
+    value = copy.deepcopy(current)
+    enabled = value.get("enabledPermissions")
+    value["enabledPermissions"] = dict(enabled) if isinstance(enabled, dict) else {}
+    value["enabledPermissions"].pop(_SEND, None)
+    disabled = value.get("disabledPermissions")
+    value["disabledPermissions"] = dict(disabled) if isinstance(disabled, dict) else {}
+    value["disabledPermissions"][_SEND] = True
+    return value
+
+
+def _same_permissions(wanted, found):
+    """True when two permissions values mean the same: the server may add empty
+    maps or list permissions set to false."""
+    def normal(value):
+        if not isinstance(value, dict):
+            return value
+        out = {}
+        for key, item in value.items():
+            if isinstance(item, dict) and key != "@type":
+                item = {k for k, v in item.items() if v is True}
+                if not item:
+                    continue
+            out[key] = item
+        return out
+    return normal(wanted) == normal(found)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect would resend the Authorization header to another address.
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _urlopen(request, timeout=None):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    return opener.open(request, timeout=timeout)
+
+
+def _items(value):
+    """The entries of a map or a list."""
+    if isinstance(value, dict):
+        return list(value.values())
+    if isinstance(value, list):
+        return value
+    return []
+
+
+def _addresses(account, domains):
+    """An account's address and aliases, lowercase. domains = {domain id: name}."""
+    addresses = {str(account.get("emailAddress", "")).lower()}
+    for alias in _items(account.get("aliases")):
+        if isinstance(alias, str):
+            addresses.add(alias.lower())
+        elif isinstance(alias, dict) and isinstance(alias.get("name"), str):
+            name = alias["name"].lower()
+            domain = domains.get(alias.get("domainId", account.get("domainId")))
+            addresses.add(name if "@" in name else "%s@%s" % (name, domain))
+    return addresses
+
+
+class StalwartApi:
+    """The few admin calls the guard needs. Errors never hold the API key."""
+
+    def __init__(self, cfg, opener=_urlopen):
+        self._url = cfg.stalwart_url.rstrip("/") + "/jmap"
+        self._opener = opener
+        key = cfg.stalwart_key
+        if cfg.stalwart_auth == "basic":
+            blob = base64.b64encode(("%s:%s" % (cfg.stalwart_user, key)).encode("utf-8"))
+            self._authorization = "Basic " + blob.decode("ascii")
+        else:
+            self._authorization = "Bearer " + key
+        self._secrets = [s for s in (key, self._authorization) if s]
+
+    def __repr__(self):
+        return "StalwartApi(%r)" % self._url
+
+    def _scrub(self, text):
+        text = str(text)
+        for secret in self._secrets:
+            text = text.replace(secret, "<redacted>")
+        return text
+
+    def call(self, method_calls):
+        """POST method calls; their responses. Raises StalwartError."""
+        body = json.dumps({"using": JMAP_USING, "methodCalls": method_calls}).encode("utf-8")
+        request = urllib.request.Request(self._url, data=body, method="POST", headers={
+            "Authorization": self._authorization,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        })
+        problem = None
+        try:
+            with self._opener(request, timeout=HTTP_TIMEOUT) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            problem = "HTTP %d" % error.code
+        except (OSError, ValueError) as error:  # URLError, timeouts, TLS
+            problem = self._scrub("%s: %s" % (type(error).__name__, error))
+        # Raised outside the handlers, so no chained traceback can show request data.
+        if problem:
+            raise StalwartError("Stalwart API: " + problem)
+        try:
+            responses = json.loads(raw.decode("utf-8"))["methodResponses"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            responses = None
+        if not isinstance(responses, list):
+            raise StalwartError("Stalwart API: malformed response")
+        return responses
+
+    def _method(self, name, args):
+        """One method call's result. A JMAP error raises with its type only."""
+        responses = self.call([[name, args, "c0"]])
+        first = responses[0] if responses else None
+        if not (isinstance(first, list) and len(first) >= 2 and isinstance(first[1], dict)):
+            raise StalwartError("Stalwart %s: malformed response" % name)
+        if first[0] == "error":
+            kind = first[1].get("type")
+            raise StalwartError("Stalwart %s: %s" % (
+                name, self._scrub(kind) if isinstance(kind, str) else "error"))
+        return first[1]
+
+    def _list(self, name, args):
+        found = self._method(name, args).get("list")
+        if not isinstance(found, list):
+            raise StalwartError("Stalwart %s: no list in the response" % name)
+        return [item for item in found if isinstance(item, dict)]
+
+    def _domain_names(self):
+        return {d.get("id"): str(d.get("name", "")).lower()
+                for d in self._list("x:Domain/get", {"ids": None})}
+
+    def find_account(self, address):
+        """The account whose address or an alias is `address` (any case), or None."""
+        want = address.strip().lower()
+        domains = self._domain_names()
+        for item in self._list("x:Account/get", {"ids": None}):
+            if want in _addresses(item, domains):
+                return item
+        return None
+
+    def get_account(self, account_id):
+        """The account with this id, or None when the server says there is none.
+
+        An answer that says neither raises: a failed lookup is not a missing account.
+        """
+        result = self._method("x:Account/get", {"ids": [account_id]})
+        found = result.get("list")
+        if isinstance(found, list):
+            for item in found:
+                if isinstance(item, dict) and item.get("id") == account_id:
+                    return item
+            if account_id in (result.get("notFound") or []):
+                return None
+        raise StalwartError(
+            "Stalwart x:Account/get: account neither returned nor reported missing")
+
+    def account_addresses(self, account):
+        """Every address of an account find_account returned."""
+        return _addresses(account, self._domain_names())
+
+    def set_permissions(self, account_id, value):
+        """Set an account's permissions and read them back. Raises on a mismatch."""
+        result = self._method("x:Account/set", {"update": {account_id: {"permissions": value}}})
+        refused = (result.get("notUpdated") or {}).get(account_id)
+        if refused is not None or account_id not in (result.get("updated") or {}):
+            kind = refused.get("type") if isinstance(refused, dict) else None
+            raise StalwartError("Stalwart refused the permissions update: %s" % (
+                self._scrub(kind) if isinstance(kind, str) else "not reported as updated"))
+        found = self._list("x:Account/get", {"ids": [account_id]})
+        now = next((i.get("permissions") for i in found if i.get("id") == account_id), None)
+        if not _same_permissions(value, now):
+            raise StalwartError("Stalwart kept different permissions than were set")
+
+
+# ---- State ----
+
+
+def _new_state():
+    return {
+        "cursor": None,  # timestamp of the newest log line read
+        "counters": {},
+        # address -> {"previous", "reason", "at", "account_id", "confirmed",
+        #             "created_at" (the account's createdAt, if it had one)}
+        "paused": {},
+        "incidents": [],
+        "runs": 0,
+        "alerts": {},
+        "exempt_hits": {},
+        "failed_pauses": {},  # address -> trigger name
+        "blocklists": {},
+        # address -> when a person unpaused its account: mail queued up to then
+        # never counts again (see sender_stats). Kept for UNPAUSE_MEMORY.
+        "unpaused": {},
+        # After the SMTP server refuses the guard's sign-in, no mail is sent until
+        # then (ISO time), so failed sign-ins cannot get this server's IP banned.
+        "mail_held_until": None,
+        # Senders over the policy trigger while the shared IP looks blocked: none
+        # is paused for it; one alert names them (replaced each run).
+        "ip_blocked": [],
+    }
+
+
+def load_state(path):
+    """The saved state with any missing key filled in; the defaults if there is no file.
+
+    A file that cannot be read raises GuardError. Starting afresh would lose the
+    saved permissions of paused mailboxes.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+    except FileNotFoundError:
+        return _new_state()
+    except OSError as error:
+        problem = error.strerror or type(error).__name__
+    except ValueError:  # not JSON, or not UTF-8
+        problem = "not valid JSON"
+    else:
+        if isinstance(saved, dict):
+            return dict(_new_state(), **saved)
+        problem = "not a JSON object"
+    # Raised outside the handlers, so no traceback can show the file's content.
+    raise GuardError("cannot load %s: %s" % (path, problem))
+
+
+def save_atomic(path, obj, mode=0o600):
+    """Write obj as JSON so a reader sees the old file or the new one, never a part."""
+    path = Path(path)
+    data = (json.dumps(obj) + "\n").encode("utf-8")
+    descriptor, temp = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            os.chmod(temp, mode)  # explicit, whatever the umask
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+# ---- Mail ----
+
+SMTP_TIMEOUT = 30
+# How long no mail at all is sent after the SMTP server refused the sign-in.
+# Stalwart bans an IP after repeated failed sign-ins, and that IP is this server's.
+MAIL_HOLD = timedelta(hours=1)
+
+
+class MailAuthError(GuardError):
+    """The SMTP server refused the guard's sign-in."""
+
+
+@dataclass
+class Mail:
+    to: "list[str]"
+    subject: str
+    body: str
+
+
+def _mail_problem(error):
+    """The kind of a mail failure: a server's reply could hold the password."""
+    problem = type(error).__name__
+    code = getattr(error, "smtp_code", None)
+    if isinstance(code, int):
+        problem += " (SMTP %d)" % code
+    return problem
+
+
+def _message(cfg, mail):
+    message = EmailMessage()
+    message["From"] = cfg.alerts_from
+    message["To"] = ", ".join(mail.to)
+    message["Subject"] = mail.subject
+    message["Date"] = formatdate()
+    message["Message-ID"] = make_msgid(domain=cfg.domain)
+    message["Auto-Submitted"] = "auto-generated"
+    message.set_content(mail.body)
+    return message
+
+
+def send_mails(cfg, mails, smtp_factory=smtplib.SMTP_SSL):
+    """Send plain-text mails from cfg.alerts_from over one verified TLS
+    connection and one sign-in.
+
+    Returns, for each mail, None when it was sent or the kind of failure. Raises
+    MailAuthError when the server refuses the sign-in (nothing is sent), and
+    GuardError when no connection or sign-in could be made. Messages name the
+    kind of failure only.
+    """
+    mails = list(mails)
+    if not mails:
+        return []
+    results = []
+    problem = None
+    refused = False
+    try:
+        with smtp_factory(cfg.smtp_host, cfg.smtp_port, timeout=SMTP_TIMEOUT,
+                          context=ssl.create_default_context()) as smtp:
+            try:
+                smtp.login(cfg.smtp_user, cfg.smtp_password)
+            except smtplib.SMTPAuthenticationError:
+                refused = True
+                raise
+            for mail in mails:
+                try:
+                    smtp.send_message(_message(cfg, mail))
+                except (OSError, ValueError) as error:  # SMTP and TLS errors are OSErrors
+                    results.append(_mail_problem(error))
+                else:
+                    results.append(None)
+    except (OSError, ValueError) as error:
+        if len(results) < len(mails):  # a failure closing a finished batch is no matter
+            problem = _mail_problem(error)
+    # Raised outside the handlers, so no chained traceback can show a secret.
+    if problem:
+        raise (MailAuthError if refused else GuardError)("could not send mail: " + problem)
+    return results
+
+
+def send_mail(cfg, to, subject, body, smtp_factory=smtplib.SMTP_SSL):
+    """Send one mail on its own connection. Raises GuardError (see send_mails)."""
+    [problem] = send_mails(cfg, [Mail(list(to), subject, body)], smtp_factory)
+    if problem:
+        raise GuardError("could not send mail: " + problem)
+
+
+def _mail_held(state, now):
+    """Until when mail is held back after a refused sign-in, or None."""
+    until = _aware(state.get("mail_held_until"))
+    return until if until is not None and now < until else None
+
+
+def _hold_mail(state, now):
+    state["mail_held_until"] = (now + MAIL_HOLD).isoformat()
+
+
+# ---- Pause and unpause ----
+
+GUARD_ACTOR = "mail-guard"  # closed_by of an incident the guard closes itself
+PAUSE_NOTICE_SUBJECT = "Sending from your mailbox has been paused"
+# No thresholds or counts: they would tell an abuser how to stay under them.
+PAUSE_NOTICE_BODY = """\
+Hello,
+
+Sending from your mailbox has been paused because of unusual activity.
+
+Receiving still works: new mail will keep arriving in your mailbox.
+
+Please contact support@murzaktech.tech so we can check the mailbox with you and
+switch sending back on.
+"""
+
+
+def _sending_disabled(permissions):
+    """True when an account's permissions already stop it sending."""
+    disabled = permissions.get("disabledPermissions")
+    if isinstance(disabled, dict) and disabled.get(_SEND) is True:
+        return True
+    return _same_permissions(PAUSED_PERMISSIONS, permissions)
+
+
+def _send_pause_notice(cfg, state, address, mailer, now):
+    """Tell the mailbox, on a connection of its own. A failure is only logged:
+    the pause stands. While mail is held back nothing is tried; a refused
+    sign-in holds it back."""
+    held = _mail_held(state, now)
+    if held is not None:
+        why = ("mail is held back until %s after the SMTP server refused the sign-in"
+               % held.isoformat())
+    else:
+        try:
+            [problem] = mailer(cfg, [Mail([address], PAUSE_NOTICE_SUBJECT, PAUSE_NOTICE_BODY)])
+        except MailAuthError as error:
+            _hold_mail(state, now)
+            why = "%s; no mail is sent for an hour" % error
+        except Exception as error:
+            # Only a GuardError's message is known to hold no secret.
+            why = str(error) if isinstance(error, GuardError) else type(error).__name__
+        else:
+            if problem is None:
+                return
+            why = "could not send mail: %s" % problem
+    print("pause notice to %s was not sent: %s" % (address, why), file=sys.stderr)
+
+
+def _open_incidents(state, address):
+    return [incident for incident in state["incidents"]
+            if incident["type"] == "pause" and incident["address"] == address
+            and incident["closed"] is None]
+
+
+def _ensure_incident(state, address, reason, now):
+    """Open a pause incident for the address unless one is open already."""
+    if not _open_incidents(state, address):
+        state["incidents"].append({
+            "id": uuid.uuid4().hex,
+            "type": "pause",
+            "address": address,
+            "reason": reason,
+            "opened": now.isoformat(),
+            "alerted": None,
+            "closed": None,
+        })
+
+
+def _drop_record(state, address, closed_by, now):
+    """Forget a pause and close its incident."""
+    del state["paused"][address]
+    for incident in _open_incidents(state, address):
+        incident["closed"] = now.isoformat()
+        incident["closed_by"] = closed_by
+
+
+def _is_original(record, account):
+    """True when `account` is the one a pause record was made for.
+
+    Stalwart may give a deleted account's id to a new one, so a record also holds
+    the account's createdAt. Only a readable createdAt at a different instant
+    shows a different account: one written differently (".000Z", "+00:00"), or
+    missing or unreadable on either side, matches by id.
+    """
+    if account is None or account.get("id") != record["account_id"]:
+        return False
+    saved, found = _aware(record.get("created_at")), _aware(account.get("createdAt"))
+    return saved is None or found is None or saved == found
+
+
+def _original_exists(api, record):
+    """True while the account a record was made for still exists."""
+    return _is_original(record, api.get_account(record["account_id"]))
+
+
+def _confirm_previous(api, account_id, previous):
+    """True only once the account is seen to hold `previous`, restoring it if needed."""
+    try:
+        account = api.get_account(account_id)
+        if account is not None and _same_permissions(previous, account.get("permissions")):
+            return True
+    except Exception:
+        pass  # unreadable: restoring reads the account back too
+    try:
+        api.set_permissions(account_id, previous)
+    except Exception:
+        return False
+    return True
+
+
+def pause(api, cfg, state, address, reason, now, mailer=send_mails, persist=None):
+    """Stop one mailbox sending. True when this call paused it.
+
+    False when it is already paused or cannot send anyway. A record whose change
+    was never verified is applied again, keeping the permissions saved first. A
+    record is closed only once its account no longer exists; one whose account
+    exists but no longer holds the address is left alone (False). Raises
+    ProtectedAccount for a platform sender or admin account, and GuardError when
+    there is no such mailbox or the pause fails. A failed pause is rolled back; if
+    that cannot be confirmed, the record and an incident stay.
+
+    persist() saves the state. It is called before the permissions change, so a
+    crash cannot lose the previous ones, and again once the outcome is known.
+    """
+    address = address.strip().lower()
+    if is_exempt(address, cfg):
+        raise ProtectedAccount("%s is a platform sender and is never paused" % address)
+    save = persist or (lambda: None)
+
+    account = api.find_account(address)
+    if account is not None and not account.get("id"):
+        raise GuardError("cannot read the account of %s" % address)
+    record = state["paused"].get(address)
+    if record is not None and not _is_original(record, account):
+        # Stale only if its account is gone (or its id now names a newer account).
+        # While it exists, dropping the record would lose the permissions that
+        # bring it back.
+        if _original_exists(api, record):
+            return False
+        _drop_record(state, address, GUARD_ACTOR, now)
+        save()
+    if account is None:
+        raise GuardError("no mailbox found for %s" % address)
+    account_id = account["id"]
+
+    # A record under this id made for an older account that had it: that one is gone.
+    stale = [other for other, held in state["paused"].items()
+             if held["account_id"] == account_id and not _is_original(held, account)]
+    for other in stale:
+        _drop_record(state, other, GUARD_ACTOR, now)
+    if stale:
+        save()
+
+    # One record per account, whichever of its addresses it was made under: a second
+    # would save the paused value as "previous".
+    key = next((other for other, held in state["paused"].items()
+                if held["account_id"] == account_id), None)
+    record = None if key is None else state["paused"][key]
+    if record is not None and record["confirmed"]:
+        return False  # even if a person has switched sending back on
+
+    _protect(api, cfg, account, address)
+
+    new = record is None
+    if new:
+        previous = account.get("permissions")
+        if not (isinstance(previous, dict) and "@type" in previous):
+            raise GuardError("cannot read the permissions of %s" % address)
+        if _sending_disabled(previous):
+            return False
+        key = address
+        record = state["paused"][key] = {
+            "previous": copy.deepcopy(previous),
+            "reason": reason,
+            "at": now.isoformat(),
+            "account_id": account_id,
+            "confirmed": False,
+        }
+        if isinstance(account.get("createdAt"), str):
+            record["created_at"] = account["createdAt"]
+    try:
+        save()
+    except BaseException:
+        if new:
+            del state["paused"][key]  # nothing was changed
+        raise
+    _apply_pause(api, cfg, state, key, record, now, mailer, save, notify=key)
+    return True
+
+
+def _protect(api, cfg, account, address):
+    """Raise ProtectedAccount for an admin account or one holding a platform sender."""
+    if (account.get("roles") or {}).get("@type") == "Admin":
+        raise ProtectedAccount("%s is an admin account and is never paused" % address)
+    if any(is_exempt(other, cfg) for other in api.account_addresses(account)):
+        raise ProtectedAccount(
+            "%s belongs to a platform sender and is never paused" % address)
+
+
+def retry_pause(api, cfg, state, address, now, mailer=send_mails, persist=None):
+    """Apply an unconfirmed pause record again, through its account id.
+
+    True when the pause is now confirmed. A record already confirmed is left
+    alone (False); one whose account no longer exists, or whose id now names a
+    newer account, is closed (False) and that account is never touched. Unlike
+    pause, this works after the address has left the account: the notice then
+    goes to the account's own address. Raises like pause.
+    """
+    record = state["paused"].get(address)
+    if record is None or record.get("confirmed"):
+        return False
+    save = persist or (lambda: None)
+    account = api.get_account(record["account_id"])
+    if not _is_original(record, account):
+        _drop_record(state, address, GUARD_ACTOR, now)
+        save()
+        return False
+    _protect(api, cfg, account, address)
+    addresses = api.account_addresses(account)
+    own = str(account.get("emailAddress", "")).strip().lower()
+    notify = address if address in addresses else (own if "@" in own else None)
+    _apply_pause(api, cfg, state, address, record, now, mailer, save, notify=notify)
+    return True
+
+
+def _apply_pause(api, cfg, state, key, record, now, mailer, save, notify):
+    """Set the paused permissions for a saved record and verify them.
+
+    On failure, see pause. On success the record is confirmed, saved, and
+    `notify` (an address, or None) is told.
+    """
+    account_id = record["account_id"]
+    previous = record["previous"]
+    try:
+        api.set_permissions(account_id, paused_permissions(previous))
+    except BaseException:
+        # The server may have applied it all the same.
+        if _confirm_previous(api, account_id, previous):
+            _drop_record(state, key, GUARD_ACTOR, now)
+        else:
+            _ensure_incident(state, key, record["reason"], now)
+        save()
+        raise
+    record["confirmed"] = True
+    _ensure_incident(state, key, record["reason"], now)
+    try:
+        save()
+    finally:  # the mailbox is paused now, so it is told even if saving fails
+        if notify:
+            _send_pause_notice(cfg, state, notify, mailer, now)
+
+
+def unpause(api, state, address, actor, now):
+    """Restore the permissions saved by pause and close the incident.
+
+    True when the permissions were restored. False when there was nothing to
+    restore: the account no longer exists, or its id now names a newer account
+    (never touched); the record is cleared all the same. Raises GuardError if
+    the address is not paused. When the account cannot be looked up or restored,
+    the record and the incident stay as they were.
+    """
+    address = address.strip().lower()
+    record = state["paused"].get(address)
+    if record is None:
+        raise GuardError("%s is not paused" % address)
+    account = api.get_account(record["account_id"])
+    restored = _is_original(record, account)
+    marked = {address}
+    if restored:
+        marked |= api.account_addresses(account)
+        api.set_permissions(record["account_id"], record["previous"])
+    _drop_record(state, address, actor, now)
+    # Its queued mail keeps logging outcomes and a held cursor re-reads old lines:
+    # without this the next run would pause it again for what was just looked at.
+    for other in marked:
+        if "@" in other:
+            state["unpaused"][other] = now.isoformat()
+    return restored
+
+
+# ---- Blocklists ----
+
+IP_LISTS = ("zen.spamhaus.org", "b.barracudacentral.org", "bl.spamcop.net",
+            "dnsbl-1.uceprotect.net")
+DOMAIN_LISTS = ("dbl.spamhaus.org",)
+DNS_TIMEOUT = 15  # seconds; the system resolver takes no timeout of its own
+# A list answers with a 127.x address. One in 127.255.255.x means it refused the
+# query (Spamhaus does this to public resolvers), so it says nothing either way.
+_LIST_ANSWERS = ipaddress.ip_network("127.0.0.0/8")
+_REFUSALS = ipaddress.ip_network("127.255.255.0/24")
+
+
+def _dnsbl_verdict(query, resolve):
+    try:
+        answers = [ipaddress.IPv4Address(text) for text in resolve(query)[2]]
+    except socket.gaierror as error:
+        return "clear" if error.errno == socket.EAI_NONAME else "unknown"
+    except Exception:  # whatever else goes wrong is no evidence either way
+        return "unknown"
+    if any(ip in _LIST_ANSWERS and ip not in _REFUSALS for ip in answers):
+        return "listed"
+    return "unknown"
+
+
+def dnsbl_lookup(query, resolve=socket.gethostbyname_ex):
+    """One blocklist query name's verdict: "listed", "clear" or "unknown".
+
+    "clear" only when the name does not exist. A failed lookup, or one still
+    running after DNS_TIMEOUT, is "unknown"; a hung thread is left behind and ends
+    with the process.
+    """
+    found = []
+    worker = threading.Thread(
+        target=lambda: found.append(_dnsbl_verdict(query, resolve)), daemon=True)
+    worker.start()
+    worker.join(DNS_TIMEOUT)
+    return found[0] if found else "unknown"
+
+
+def check_blocklists(cfg, resolve=socket.gethostbyname_ex):
+    """{list name: verdict} for cfg.ip on IP_LISTS and cfg.domain on DOMAIN_LISTS."""
+    try:
+        reversed_ip = ".".join(reversed(str(ipaddress.IPv4Address(cfg.ip)).split(".")))
+    except ValueError:
+        # A made-up query would not exist, which would read as "clear".
+        results = dict.fromkeys(IP_LISTS, "unknown")
+    else:
+        results = {name: dnsbl_lookup("%s.%s" % (reversed_ip, name), resolve)
+                   for name in IP_LISTS}
+    for name in DOMAIN_LISTS:
+        results[name] = dnsbl_lookup("%s.%s" % (cfg.domain, name), resolve)
+    return results
+
+
+# ---- Alerts and public status ----
+
+REMINDER = timedelta(hours=24)
+_VERDICTS = ("listed", "clear", "unknown")
+# The exception class a run error starts with: "StalwartError: ...".
+_ERROR_NAME = re.compile(r"[A-Z][A-Za-z]{0,40}(?:Error|Expired)(?=:|$)")
+
+
+def _public_reason(error, listed):
+    """Why the state is "fail", or None. Anyone can read this.
+
+    Of an error only the exception class is used: its message can name files,
+    hosts, mailboxes or secrets.
+    """
+    parts = []
+    if error is not None:
+        name = _ERROR_NAME.match(error)
+        parts.append("guard run failed" + (": " + name.group() if name else ""))
+    if listed:
+        parts.append("listed on " + ", ".join(listed))
+    return "; ".join(parts) or None
+
+
+def build_status(state, blocklists, error, now):
+    """The public status. It never holds an address or a secret.
+
+    Every text in it is the guard's own wording, a known list name or an
+    exception class: only those list names and verdicts are copied over.
+    `error` is the run's failure as "ExceptionClass: message", or None.
+    """
+    lists = {name: verdict if verdict in _VERDICTS else "unknown"
+             for name, verdict in blocklists.items()
+             if name in IP_LISTS + DOMAIN_LISTS}
+    listed = [name for name, verdict in lists.items() if verdict == "listed"]
+    paused = len(state["paused"])
+    if error is not None or listed:
+        level = "fail"
+    elif paused or "unknown" in lists.values():
+        level = "warn"
+    else:
+        level = "ok"
+    return {
+        "state": level,
+        "checkedAt": now.isoformat(),
+        "pausedCount": paused,
+        "blocklists": lists,
+        "reason": _public_reason(error, listed),
+    }
+
+
+@dataclass
+class Alert:
+    key: str  # what it is about; state["alerts"] holds when it was last sent
+    subject: str
+    body: str
+
+    def __post_init__(self):
+        # A line break would make the mail unsendable, on every run.
+        self.subject = " ".join(self.subject.split())
+
+
+def _reminder_due(sent, now):
+    """True if never sent, or last sent a REMINDER or more ago."""
+    return sent is None or now - datetime.fromisoformat(sent) >= REMINDER
+
+
+def _incident_alert(key, incident, record):
+    """About an open pause incident. record = its entry in state["paused"], or None."""
+    address = incident["address"]
+    if record is not None and not record.get("confirmed"):
+        subject = "pause NOT confirmed for %s" % address
+        what = ("The guard tried to pause %s but could not confirm the change.\n"
+                "The mailbox may still be able to send. Check it by hand." % address)
+    else:
+        subject = "sending paused for %s" % address
+        what = "Sending from %s is paused. It can still receive." % address
+    return Alert(
+        key,
+        "Mail guard%s: %s" % (
+            "" if incident["alerted"] is None else " reminder", subject),
+        "%s\n\nReason: %s\nSince: %s\n\n"
+        "Mail this sender had already queued is NOT stopped by the pause: it is\n"
+        "still being delivered (and retried for days). Check the Stalwart queue for\n"
+        "this sender and delete it from the queue now (runbook: deploy/vps/README.md,\n"
+        "\"Mail guard\", \"Unpausing a mailbox\").\n\n"
+        "Paused mailboxes: sudo murzak-mail-guard status\n"
+        "After checking this one: sudo murzak-mail-guard unpause %s\n"
+        % (what, incident["reason"], incident["opened"], address))
+
+
+def alerts_due(state, blocklists, error, now):
+    """The alerts to send now. Each is due at first and then every REMINDER.
+
+    An open incident is told until it closes. A listing seen "clear" is forgotten,
+    so that it is new if it comes back; an "unknown" answer changes nothing. A run
+    error, an exempt hit and a failed pause may come and go between runs, so their
+    sent times are kept: at most one mail a REMINDER for each. A failed pause has
+    its own mail, as an earlier error mail may be holding back the run error.
+    """
+    sent = state["alerts"]
+    due = []
+    if error is not None and _reminder_due(sent.get("error"), now):
+        due.append(Alert(
+            "error", "Mail guard: a run failed",
+            "A mail guard run failed:\n\n%s\n\n"
+            "Log: sudo journalctl -u murzak-mail-guard\n" % error))
+    for incident in state["incidents"]:
+        if incident["closed"] is not None:
+            continue
+        key = "incident:%s" % incident["id"]
+        if (incident["alerted"] is None
+                or _reminder_due(sent.get(key, incident["alerted"]), now)):
+            record = state["paused"].get(incident["address"])
+            due.append(_incident_alert(key, incident, record))
+    for name, verdict in blocklists.items():
+        key = "bl:%s" % name
+        if verdict == "clear":
+            sent.pop(key, None)
+        elif verdict == "listed" and _reminder_due(sent.get(key), now):
+            due.append(Alert(
+                key, "Mail guard: listed on %s" % name,
+                "The blocklist %s lists our sending IP or domain.\n"
+                "Mail may be refused until it is removed. Find the sender at fault,\n"
+                "then ask the list to remove the entry.\n" % name))
+    blocked = [s for s in state.get("ip_blocked") or [] if isinstance(s, str)]
+    if blocked and _reminder_due(sent.get("ip_blocked"), now):
+        listed = [name for name in IP_LISTS if blocklists.get(name) == "listed"]
+        why = ("our sending IP is listed on %s" % ", ".join(listed) if listed else
+               "%d senders crossed the policy-block limit in the same run" % len(blocked))
+        due.append(Alert(
+            "ip_blocked",
+            "Mail guard%s: the server IP appears to be blocked" % (
+                "" if sent.get("ip_blocked") is None else " reminder"),
+            "Receivers are refusing mail for policy reasons and the cause looks like\n"
+            "the shared sending IP, not one mailbox: %s.\n\n"
+            "The guard paused nobody for policy blocks (other limits still pause).\n"
+            "Senders over the policy-block limit:\n%s\n\n"
+            "Check the blocklists and recent bulk mail. If one sender is at fault,\n"
+            "pause it by hand: sudo murzak-mail-guard pause ADDRESS --reason <text>\n"
+            % (why, "\n".join("  " + s for s in blocked))))
+    for address, trigger in state["exempt_hits"].items():
+        key = "exempt:%s:%s" % (address, trigger)
+        if _reminder_due(sent.get(key), now):
+            due.append(Alert(
+                key, "Mail guard: %s crossed a limit and was not paused" % address,
+                "%s crossed the %s trigger and was NOT paused.\n\n"
+                "The guard does not pause platform senders or admin accounts, and\n"
+                "cannot pause an address with no matching mailbox or with an older\n"
+                "pause record. Check it by hand.\n" % (address, trigger)))
+    for address, trigger in state["failed_pauses"].items():
+        key = "failed:%s:%s" % (address, trigger)
+        if _reminder_due(sent.get(key), now):
+            due.append(Alert(
+                key, "Mail guard: could NOT pause %s" % address,
+                "The guard tried and could NOT pause %s,\n"
+                "which crossed the %s trigger. It may still be sending.\n\n"
+                "Pause it by hand: sudo murzak-mail-guard pause %s --reason <text>\n"
+                "Log: sudo journalctl -u murzak-mail-guard\n"
+                % (address, trigger, address)))
+    return due
+
+
+def _redact(cfg, text):
+    """text without the configured secrets, also as sent for basic auth."""
+    basic = "%s:%s" % (cfg.stalwart_user, cfg.stalwart_key)
+    for secret in (base64.b64encode(basic.encode("utf-8")).decode("ascii"),
+                   cfg.stalwart_key, cfg.smtp_password):
+        if secret:
+            text = text.replace(secret, "<redacted>")
+    return text
+
+
+def send_alerts(cfg, state, alerts, now, mailer=send_mails):
+    """Mail the alerts to the admins in one batch (one sign-in), and record each
+    once it is sent.
+
+    An alert that could not be sent stays due, and GuardError is raised. A
+    refused sign-in holds back all mail for MAIL_HOLD; while it is held back
+    nothing is tried and GuardError is raised on every call, even with no alert
+    due, so each run in that hour fails where the watchdog can see it.
+    """
+    alerts = list(alerts)
+    held = _mail_held(state, now)
+    if held is not None:
+        raise GuardError(
+            "%d of %d alerts were not sent: mail is held back until %s after the SMTP "
+            "server refused the sign-in" % (len(alerts), len(alerts), held.isoformat()))
+    if not alerts:
+        return
+    mails = [Mail(list(cfg.admin_emails), _redact(cfg, alert.subject),
+                  _redact(cfg, alert.body)) for alert in alerts]
+    results, reason = None, None
+    try:
+        results = mailer(cfg, mails)
+    except MailAuthError as error:
+        _hold_mail(state, now)
+        reason = "%s; no mail is sent for an hour" % error
+    except Exception as error:
+        # Only a GuardError's message is known to hold no secret.
+        reason = str(error) if isinstance(error, GuardError) else type(error).__name__
+    if reason is None and not (isinstance(results, list) and len(results) == len(mails)):
+        results, reason = None, "the mailer gave no result for each mail"
+    # Raised outside the handlers, so no chained traceback can show a secret.
+    if results is None:
+        raise GuardError("%d of %d alerts were not sent: %s" % (
+            len(alerts), len(alerts), reason))
+    failed = set()
+    for alert, problem in zip(alerts, results):
+        if problem is not None:
+            failed.add("could not send mail: %s" % problem)
+            continue
+        state["alerts"][alert.key] = now.isoformat()
+        for incident in state["incidents"]:
+            if alert.key == "incident:%s" % incident["id"] and incident["alerted"] is None:
+                incident["alerted"] = now.isoformat()
+    count = sum(problem is not None for problem in results)
+    if count:
+        raise GuardError("%d of %d alerts were not sent: %s" % (
+            count, len(alerts), "; ".join(sorted(failed))))
+
+
+# ---- Docker log ----
+
+STALWART_IMAGE = "stalwartlabs/stalwart"
+DOCKER_TIMEOUT = 120  # seconds, for each docker command
+_REGISTRY_PREFIXES = ("docker.io/", "index.docker.io/", "registry-1.docker.io/")
+_LEADING_STAMP = re.compile(
+    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", re.ASCII)
+
+
+def _docker(runner, args):
+    """Run one docker command; its CompletedProcess. Raises GuardError."""
+    problem = None
+    try:
+        result = runner(["docker"] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, timeout=DOCKER_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        problem = "timed out after %d s" % DOCKER_TIMEOUT
+    except OSError as error:
+        problem = error.strerror or type(error).__name__
+    if problem:
+        raise GuardError("docker %s: %s" % (args[0], problem))
+    if result.returncode != 0:
+        raise GuardError("docker %s exited with status %d" % (args[0], result.returncode))
+    return result
+
+
+def _lines(data):
+    """Lines split on "\\n" only: a remote server's reply may hold other line breaks
+    (U+2028, form feed) that must not start a forged log line."""
+    if isinstance(data, bytes):
+        data = data.decode("utf-8", "replace")
+    lines = [line[:-1] if line.endswith("\r") else line for line in (data or "").split("\n")]
+    return [line for line in lines if line]
+
+
+def _image_repository(image):
+    """The repository of an image reference, without tag, digest or Docker Hub host."""
+    name = image.split("@", 1)[0]
+    if name.rfind(":") > name.rfind("/"):
+        name = name[:name.rfind(":")]
+    name = name.lower()
+    for prefix in _REGISTRY_PREFIXES:
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name
+
+
+def find_stalwart_container(runner=subprocess.run):
+    """The name of the one running container of the Stalwart image.
+
+    Found by image, never by name: Coolify suffixes names. None or more than one
+    raises GuardError: reading the wrong container's log would hide a sender.
+    """
+    result = _docker(runner, ["ps", "--format", "{{.Names}} {{.Image}}"])
+    found = []
+    for line in _lines(result.stdout):
+        name, _, image = line.strip().partition(" ")
+        if name and _image_repository(image.strip()) == STALWART_IMAGE:
+            found.append(name)
+    if len(found) != 1:
+        raise GuardError("%d running containers of %s; expected one" % (
+            len(found), STALWART_IMAGE))
+    return found[0]
+
+
+def read_log(container, since, runner=subprocess.run):
+    """The container's log lines since `since`. Stalwart writes to stderr."""
+    stamp = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    result = _docker(runner, ["logs", "--since", stamp, container])
+    return _lines(result.stdout) + _lines(result.stderr)
+
+
+def _newest_stamp(lines):
+    """The newest leading timestamp of any line, or None."""
+    newest = None
+    for line in lines:
+        match = _LEADING_STAMP.match(line)
+        if not match:
+            continue
+        try:
+            ts = datetime.fromisoformat(match.group()).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            continue
+        newest = ts if newest is None or ts > newest else newest
+    return newest
+
+
+def _aware(text):
+    """An ISO timestamp as aware UTC, or None. A naive one is read as UTC."""
+    if not isinstance(text, str):
+        return None
+    try:
+        when = datetime.fromisoformat(text.strip())  # reads a trailing "Z" (3.11+)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc)
+
+
+# ---- Run ----
+
+LOCK_TIMEOUT = 120  # seconds a command waits for another to finish
+BLOCKLIST_EVERY = 6  # runs; 30 minutes on the 5-minute timer
+
+
+@contextlib.contextmanager
+def state_lock(directory):
+    """Hold cfg.state_dir/.lock, so a CLI action and a timer run never interleave.
+
+    Without fcntl (not Linux: only the tests run there) there is nothing to hold.
+    """
+    if fcntl is None:
+        yield
+        return
+    path = Path(directory) / ".lock"
+    try:
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as error:
+        problem = error.strerror or type(error).__name__
+    else:
+        problem = None
+    if problem:
+        raise GuardError("cannot open %s: %s" % (path, problem))
+    try:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                busy = time.monotonic() >= deadline
+            if busy:
+                raise GuardError("another mail guard command still holds %s" % path)
+            time.sleep(1)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _error_text(cfg, error):
+    """A run error as "ClassName: message", without the configured secrets."""
+    return _redact(cfg, "%s: %s" % (type(error).__name__, error))
+
+
+def _report(cfg, error):
+    """Log one error to stderr (the journal). A bug's location is added."""
+    text = _error_text(cfg, error)
+    if not isinstance(error, GuardError) and error.__traceback__ is not None:
+        frame = traceback.extract_tb(error.__traceback__)[-1]
+        text += " (at line %d, in %s)" % (frame.lineno, frame.name)
+    print("murzak-mail-guard: " + text, file=sys.stderr)
+
+
+def _write_status(status_path, state, error_text, now):
+    blocklists = state.get("blocklists")
+    status = build_status(state if isinstance(state.get("paused"), dict) else _new_state(),
+                          blocklists if isinstance(blocklists, dict) else {},
+                          error_text, now)
+    save_atomic(status_path, status, mode=0o644)
+
+
+def _fail_status(state_path, status_path, error_text, now):
+    """Write a "fail" status when no run could be made. Never raises."""
+    try:
+        state = load_state(state_path)
+    except Exception:
+        state = _new_state()
+    try:
+        _write_status(status_path, state, error_text, now)
+    except Exception as error:
+        print("murzak-mail-guard: cannot write %s: %s" % (status_path, type(error).__name__),
+              file=sys.stderr)
+
+
+UNPAUSE_MEMORY = AUTH_ID_RETENTION  # after this no queued message can still log an outcome
+
+
+def _prune_unpaused(state, now):
+    """Forget unpause times that can no longer matter."""
+    for address, stamp in list(state["unpaused"].items()):
+        when = _aware(stamp)
+        if when is None or when < now - UNPAUSE_MEMORY:
+            del state["unpaused"][address]
+
+
+def _cursor_since(cursor, now):
+    """Where to start reading: the cursor, or the last WINDOW if it is unset or
+    unusable (a cursor in the future would read nothing, ever)."""
+    since = _aware(cursor)
+    if since is None or since > now:
+        return now - WINDOW
+    return since
+
+
+def _handle_senders(cfg, state, api, now, mailer, persist):
+    """Pause each sender over a trigger. Returns (errors, account ids tried)."""
+    counters = state["counters"]
+    exempt_hits, failed = {}, {}
+    errors, tried = [], set()
+    every = {sender: sender_stats(counters, sender, now,
+                                  unpaused_at=_aware(state["unpaused"].get(sender)))
+             for sender in sorted(key for key in counters if key != _AUTH_IDS)}
+    # Many senders blocked at once, or the IP listed, is the shared IP being
+    # blocked: pausing them would not help, and would stop legitimate mail.
+    over = [s for s, stats in every.items()
+            if crosses_policy(stats, cfg) and not is_exempt(s, cfg)]
+    lists = state["blocklists"] if isinstance(state["blocklists"], dict) else {}
+    ip_listed = any(lists.get(name) == "listed" for name in IP_LISTS)
+    ip_blocked = bool(over) and (len(over) >= IP_BLOCK_SENDERS or ip_listed)
+    state["ip_blocked"] = over if ip_blocked else []
+    for sender, stats in every.items():
+        trigger = decide(stats, None, cfg, now, policy=not ip_blocked)
+        maybe_young = cfg.young_days > 0 and stats.recipients >= cfg.young_volume_per_hour
+        if trigger is None and not maybe_young:
+            continue  # cannot cross a trigger: no lookup
+        if is_exempt(sender, cfg):
+            if trigger is not None:
+                exempt_hits[sender] = trigger.name
+            continue
+        # Until the account is read, a young-only candidate may be over "young_volume".
+        name = trigger.name if trigger is not None else "young_volume"
+        try:
+            account = api.find_account(sender)
+            if account is None:
+                if trigger is not None:
+                    exempt_hits[sender] = name  # nothing to pause
+                continue
+            trigger = decide(stats, _aware(account.get("createdAt")), cfg, now,
+                             policy=not ip_blocked)
+            if trigger is None:
+                continue
+            name = trigger.name
+            tried.add(account.get("id"))
+            try:
+                paused = pause(api, cfg, state, sender, trigger.detail, now,
+                               mailer=mailer, persist=persist)
+            except ProtectedAccount:
+                exempt_hits[sender] = name
+                continue
+            record = state["paused"].get(sender)
+            if not paused and record is not None and record["account_id"] != account.get("id"):
+                exempt_hits[sender] = name  # its record is another account's
+        except Exception as error:
+            failed[sender] = name
+            errors.append(error)
+    state["exempt_hits"] = exempt_hits
+    state["failed_pauses"] = failed
+    return errors, tried
+
+
+def _retry_unconfirmed(cfg, state, api, now, mailer, persist, tried):
+    """Apply again each pause never verified, by its account id. Returns errors."""
+    errors = []
+    for address, record in list(state["paused"].items()):
+        if record.get("confirmed") or record.get("account_id") in tried:
+            continue
+        try:
+            retry_pause(api, cfg, state, address, now, mailer=mailer, persist=persist)
+        except ProtectedAccount:
+            pass  # its open incident asks a person to look
+        except Exception as error:
+            errors.append(error)
+    for address, record in state["paused"].items():
+        if not record.get("confirmed"):
+            _ensure_incident(state, address, record.get("reason", ""), now)
+    return errors
+
+
+def run(cfg, state_path, status_path, now, api, runner=subprocess.run,
+        resolve=socket.gethostbyname_ex, mailer=send_mails):
+    """One guard run. 0 if all went well; 1 otherwise, with a "fail" status.
+
+    A failure in one step does not stop the later ones. The cursor moves on only
+    when the log was read and every sender handled; counting is idempotent, so a
+    re-read changes nothing.
+    """
+    state_path, status_path = Path(state_path), Path(status_path)
+    try:
+        with state_lock(state_path.parent):
+            return _run_locked(cfg, state_path, status_path, now, api, runner, resolve,
+                               mailer)
+    except Exception as error:  # the lock, or a state file that cannot be read
+        _report(cfg, error)
+        _fail_status(state_path, status_path, _error_text(cfg, error), now)
+        return 1
+
+
+def _run_locked(cfg, state_path, status_path, now, api, runner, resolve, mailer):
+    state = load_state(state_path)  # raises: never overwrite what could not be read
+    errors = []
+
+    def fail(error):
+        errors.append(error)
+        _report(cfg, error)
+
+    def persist():
+        save_atomic(state_path, state)
+
+    newest = None
+    try:
+        lines = read_log(find_stalwart_container(runner),
+                         _cursor_since(state["cursor"], now), runner)
+        add_events(state["counters"], [e for e in map(parse_line, lines) if e is not None])
+        newest = _newest_stamp(lines)
+    except Exception as error:
+        fail(error)
+    tried = set()
+    try:
+        prune(state["counters"], now, WINDOW)
+        _prune_unpaused(state, now)
+        sender_errors, tried = _handle_senders(cfg, state, api, now, mailer, persist)
+        for error in sender_errors:
+            fail(error)
+    except Exception as error:
+        fail(error)
+    try:
+        for error in _retry_unconfirmed(cfg, state, api, now, mailer, persist, tried):
+            fail(error)
+    except Exception as error:
+        fail(error)
+    handled = not errors
+
+    if state["runs"] % BLOCKLIST_EVERY == 0:
+        try:
+            state["blocklists"] = check_blocklists(cfg, resolve)
+        except Exception as error:
+            fail(error)
+    blocklists = state["blocklists"] if isinstance(state["blocklists"], dict) else {}
+    state["runs"] += 1
+
+    def error_text():
+        if not errors:
+            return None
+        more = len(errors) - 1
+        return _error_text(cfg, errors[0]) + (" (and %d more)" % more if more else "")
+
+    try:
+        send_alerts(cfg, state, alerts_due(state, blocklists, error_text(), now), now,
+                    mailer=mailer)
+    except Exception as error:
+        fail(error)
+
+    if handled and newest is not None:  # also when only alerting failed
+        newest = min(newest, now)
+        old = _aware(state["cursor"])
+        if old is None or old > now or newest > old:
+            state["cursor"] = newest.isoformat()
+    try:
+        persist()
+    except Exception as error:
+        fail(error)
+    try:
+        _write_status(status_path, state, error_text(), now)
+    except Exception as error:
+        fail(error)
+    return 1 if errors else 0
+
+
+# ---- CLI ----
+
+
+class _UsageError(Exception):
+    pass
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print("%s: error: %s" % (self.prog, message), file=sys.stderr)
+        raise _UsageError()
+
+
+def _parser():
+    parser = _Parser(prog="murzak-mail-guard",
+                     description="Pause mailboxes that abuse the shared sending IP.")
+    parser.add_argument("--config", type=Path, default=None,
+                        help="env file (default %s)" % DEFAULT_CONFIG)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    common = {"default": argparse.SUPPRESS, "type": Path, "help": argparse.SUPPRESS}
+    sub = commands.add_parser("run", help="one guard run (the timer calls this)")
+    sub.add_argument("--config", **common)
+    sub = commands.add_parser("status", help="print the state, with addresses")
+    sub.add_argument("--config", **common)
+    sub = commands.add_parser("pause", help="stop a mailbox sending")
+    sub.add_argument("address")
+    sub.add_argument("--reason", required=True)
+    sub.add_argument("--config", **common)
+    sub = commands.add_parser("unpause", help="restore a paused mailbox")
+    sub.add_argument("address")
+    sub.add_argument("--config", **common)
+    return parser
+
+
+def _command_run(config_path, now):
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as error:
+        print("murzak-mail-guard: %s" % error, file=sys.stderr)
+        _fail_status(DEFAULT_STATE_DIR / "state.json", DEFAULT_STATE_DIR / "status.json",
+                     "ConfigError: %s" % error, now)
+        return 1
+    directory = Path(cfg.state_dir)
+    return run(cfg, directory / "state.json", directory / "status.json", now,
+               StalwartApi(cfg), runner=subprocess.run, resolve=socket.gethostbyname_ex,
+               mailer=send_mails)
+
+
+def _command(args, now):
+    cfg = load_config(args.config)
+    state_path = Path(cfg.state_dir) / "state.json"
+    if args.command == "status":
+        state = load_state(state_path)
+        print(json.dumps(state, indent=2, sort_keys=True))
+        return 0
+    api = StalwartApi(cfg)
+    with state_lock(state_path.parent):
+        state = load_state(state_path)
+        address = args.address.strip().lower()
+        if args.command == "pause":
+            done = pause(api, cfg, state, address, args.reason, now, mailer=send_mails,
+                         persist=lambda: save_atomic(state_path, state))
+            save_atomic(state_path, state)
+            print("paused %s" % address if done else
+                  "%s was not paused: it is already paused or cannot send" % address)
+        else:
+            actor = os.environ.get("SUDO_USER") or os.environ.get("USER") or "unknown"
+            restored = unpause(api, state, address, actor, now)
+            save_atomic(state_path, state)
+            if not restored:
+                print("murzak-mail-guard: %s: permissions NOT restored. Its mailbox no "
+                      "longer exists, or its id now belongs to a different mailbox; the "
+                      "pause record was cleared. Check the address in the Stalwart web "
+                      "admin." % address, file=sys.stderr)
+                return 1
+            print("unpaused %s (by %s)" % (address, actor))
+    return 0
+
+
+def main(argv=None):
+    """Exit status: 0 done, 1 failed, 2 usage error."""
+    try:
+        args = _parser().parse_args(sys.argv[1:] if argv is None else argv)
+    except _UsageError:
+        return 2
+    except SystemExit as done:  # --help
+        return done.code if isinstance(done.code, int) else 0
+    args.config = args.config or DEFAULT_CONFIG
+    now = datetime.now(timezone.utc)
+    if args.command == "run":
+        return _command_run(args.config, now)
+    try:
+        return _command(args, now)
+    except GuardError as error:  # its message holds no secret
+        print("murzak-mail-guard: %s" % error, file=sys.stderr)
+    except Exception as error:
+        print("murzak-mail-guard: failed: %s" % type(error).__name__, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -16,12 +16,14 @@ const crypto = require("crypto");
  * API_SHAPES: every JMAP method name, argument builder and response parser this
  * module uses. Nothing outside this table knows the wire format.
  *
- * UNVERIFIED-LIVE: confirm against the real server in the Task 15 dry run.
+ * Each entry is marked. UNVERIFIED-LIVE: written from documentation and
+ * self-made samples, not yet checked against the real server (confirm in the
+ * Task 15 dry run). VERIFIED-LIVE <date>: checked against the real server; the
+ * entry was changed where the server differed from the original guess.
  * Stalwart 0.16+ removed the REST management API; management is JMAP at
  * POST {STALWART_URL}/jmap with server-object methods prefixed "x:".
- * The argument and response shapes below follow standard JMAP /get and /set
- * semantics and the field names in the Task 3 brief. Stalwart's docs could not be
- * fetched, so none of it is confirmed. accountId is omitted, and so are the
+ * The unverified shapes follow standard JMAP /get and /set semantics and the
+ * field names in the Task 3 brief; Stalwart's docs could not be fetched. accountId is omitted, and so are the
  * exact "x:Domain/get" properties. If any of that differs, only this table changes.
  * Samples these shapes are based on: backend/test/fixtures/stalwart/.
  * ------------------------------------------------------------------------- */
@@ -81,12 +83,14 @@ const API_SHAPES = Object.freeze({
         quotaBytes: a.quotas && a.quotas.maxDiskQuota,
       })),
   },
-  // UNVERIFIED-LIVE
+  // VERIFIED-LIVE 2026-11-26 (Stalwart 0.16): the top-level "@type" is required;
+  // without it the create fails ("Missing or invalid '@type' property in object").
   accountCreate: {
     method: "x:Account/set",
     args: ({ localPart, domainId, secret, quotaBytes }) => ({
       create: {
         k1: {
+          "@type": "User",
           name: localPart,
           domainId,
           credentials: { 0: { "@type": "Password", secret } },
@@ -102,7 +106,6 @@ const API_SHAPES = Object.freeze({
     args: (id, patch) => ({ update: { [id]: patch } }),
     parse: (r, id) => assertUpdated(r, id),
     passwordPatch: ({ secret }) => ({ credentials: { 0: { "@type": "Password", secret } } }),
-    outboundPatch: ({ perHour }) => ({ outboundRateLimit: { perHour } }),
   },
   // UNVERIFIED-LIVE
   accountDestroy: {
@@ -299,10 +302,6 @@ function createStalwartClient(opts = {}) {
       const d = API_SHAPES.accountDestroy;
       d.parse(await jmap(d.method, d.args(accountId)), accountId);
     },
-    async setOutboundLimit(accountId, perHour) {
-      const u = API_SHAPES.accountUpdate;
-      u.parse(await jmap(u.method, u.args(accountId, u.outboundPatch({ perHour }))), accountId);
-    },
     async getDkimRecord(domainId) {
       const s = API_SHAPES.domainDkim;
       return s.parse(await jmap(s.method, s.args(domainId)));
@@ -311,7 +310,7 @@ function createStalwartClient(opts = {}) {
 
   /* ---------------- mock implementation (in-memory, idempotent) ---------------- */
   const domains = new Map(); // id -> { id, name }
-  const accounts = new Map(); // id -> { id, address, domainId, localPart, quotaBytes, outboundPerHour, passwordSet }
+  const accounts = new Map(); // id -> { id, address, domainId, localPart, quotaBytes, passwordSet }
   let seq = 0;
   const mockStore = {
     async ensureDomain({ name, description }) {
@@ -331,7 +330,7 @@ function createStalwartClient(opts = {}) {
       if (!dom) throw new Error(`Stalwart mock: unknown domain ${domainId}`);
       for (const a of accounts.values()) if (a.domainId === domainId && a.localPart === localPart) return { id: a.id, created: false };
       const id = `mock-account-${++seq}`;
-      accounts.set(id, { id, address: `${localPart}@${dom.name}`, domainId, localPart, quotaBytes, outboundPerHour: null, passwordSet: true });
+      accounts.set(id, { id, address: `${localPart}@${dom.name}`, domainId, localPart, quotaBytes, passwordSet: true });
       return { id, created: true };
     },
     async listAccounts(domainId) {
@@ -349,11 +348,6 @@ function createStalwartClient(opts = {}) {
     },
     async deleteAccount(accountId) {
       accounts.delete(accountId);
-    },
-    async setOutboundLimit(accountId, perHour) {
-      const a = accounts.get(accountId);
-      if (!a) throw new Error("Stalwart mock: unknown account");
-      a.outboundPerHour = perHour;
     },
     async getDkimRecord(domainId) {
       const dom = domains.get(domainId);
@@ -383,7 +377,6 @@ function createStalwartClient(opts = {}) {
     setPassword: guard((id, pw) => impl.setPassword(id, pw)),
     findAccount: guard((addr) => impl.findAccount(addr)),
     deleteAccount: guard((id) => impl.deleteAccount(id)),
-    setOutboundLimit: guard((id, perHour) => impl.setOutboundLimit(id, perHour)),
     listAccounts: guard((domainId) => impl.listAccounts(domainId)),
     getDkimRecord: guard((domainId) => impl.getDkimRecord(domainId)),
   };
@@ -435,7 +428,6 @@ const ensureAccount = (args) => defaultClient().ensureAccount(args);
 const setPassword = (id, pw) => defaultClient().setPassword(id, pw);
 const findAccount = (addr) => defaultClient().findAccount(addr);
 const deleteAccount = (id) => defaultClient().deleteAccount(id);
-const setOutboundLimit = (id, perHour) => defaultClient().setOutboundLimit(id, perHour);
 const listAccounts = (domainId) => defaultClient().listAccounts(domainId);
 const getDkimRecord = (domainId) => defaultClient().getDkimRecord(domainId);
 
@@ -450,7 +442,6 @@ module.exports = {
   setPassword,
   findAccount,
   deleteAccount,
-  setOutboundLimit,
   listAccounts,
   getDkimRecord,
   __resetMockForTests,

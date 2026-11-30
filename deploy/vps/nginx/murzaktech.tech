@@ -47,6 +47,15 @@ server {
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
 
+    # The mail guard's public status (no addresses, no secrets), read by the
+    # off-box watchdog. An exact match beats the snippet's "location /", so only
+    # this one URL is served from disk; state.json beside it is never exposed.
+    location = /.well-known/murzak-mail-guard.json {
+        alias /var/lib/murzak/mail-guard/status.json;
+        default_type application/json;
+        add_header Cache-Control "no-store";
+    }
+
     # Same proxy body the customer app vhosts use: it is host-agnostic
     # (proxy_ssl_name is $host), so Traefik receives murzaktech.tech as SNI
     # and routes on the Host header exactly as it does for an apps host.

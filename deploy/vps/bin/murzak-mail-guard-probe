@@ -1,0 +1,1066 @@
+#!/usr/bin/env python3
+#
+# murzak-mail-guard-probe
+#
+# One-off live check for murzak-mail-guard, run once by the owner as root on the
+# VPS. It answers two questions the guard cannot answer from documentation:
+#   1. pauseValue: which account "permissions" value turns off sending only
+#      (the mailbox can still sign in and still receives mail)?
+#   2. cap: is a per-account outboundRateLimit {perHour: 3} stored, and enforced?
+#
+# It creates two throwaway mailboxes, guardprobe@ and guardprobe2@ under
+# test.murzaktech.tech, with random in-memory passwords, adds the alias
+# guardalias@ to guardprobe (to learn the live "aliases" shape), sends mail only
+# between them, and deletes both at the end (the alias goes with its account).
+#
+# USAGE (from Windows PowerShell 5.1 on the dev box; one command per line)
+#   Check that sudo needs no password (prints 0):
+#     ssh -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78 'sudo -n true; echo $?'
+#   Copy, run, keep the report, show the exit code, remove the copy:
+#     scp -i $HOME\.ssh\murzak_vps <path to this file> ubuntu@187.124.217.78:/tmp/murzak-mail-guard-probe
+#     ssh -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78 'sudo -n python3 /tmp/murzak-mail-guard-probe' | Set-Content -Encoding ascii guard-probe-report.json
+#     $LASTEXITCODE
+#     ssh -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78 'rm -f /tmp/murzak-mail-guard-probe'
+#   Single quotes keep PowerShell from expanding $?. The report is ASCII JSON
+#   (non-ASCII is escaped), so -Encoding ascii loses nothing and writes no BOM.
+#   Progress (stderr) shows on screen.
+#   If sudo asks for a password (the check prints 1), do not use `ssh -t` with the
+#   pipe above (a terminal would mix the prompt into the report). Instead sign in
+#   with `ssh -t -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78`, run
+#   `sudo python3 /tmp/murzak-mail-guard-probe > ~/guard-probe-report.json; echo $?`
+#   there, then fetch it with
+#   `scp -i $HOME\.ssh\murzak_vps ubuntu@187.124.217.78:guard-probe-report.json .`
+#
+#   Credentials come from `docker exec <platform container> printenv` (the
+#   container whose name starts with m97a6sejlizhpmvk5b77dhib), or:
+#     --env-file PATH      STALWART_URL, STALWART_API_KEY, STALWART_AUTH,
+#                          STALWART_API_USER (basic only), MAIL_HOST (optional)
+#     --container NAME     another container to read them from
+#     --mail-host HOST     SMTP/IMAP host (default MAIL_HOST, else the URL host)
+#     --candidate JSON     try only these permissions values (repeatable)
+#   Progress goes to stderr, one JSON report to stdout.
+#
+# SAFETY
+#   - Refuses to run (creating nothing) if guardprobe@, guardprobe2@ or
+#     guardalias@test.murzaktech.tech already exists (as an address, a name in
+#     that domain, or an alias), or the domain or account list cannot be read.
+#   - Changes and deletes only the two accounts this run created, and deletes one
+#     only after reading it back as its probe address. An id that reads back as
+#     another account is never touched and is listed in "leftBehind".
+#     No server-wide setting is changed. Cleanup also runs after errors, Ctrl-C,
+#     SIGTERM and a dropped SSH session (SIGHUP).
+#   - The API key, the generated passwords and every encoded form of them are
+#     replaced by <redacted> in the report and on stderr. Other accounts' data is
+#     never reported.
+#   - Failed SMTP/IMAP logins count towards Stalwart's automatic IP ban, and the
+#     client IP here is the server's own (187.124.217.78). Its threshold was not
+#     checked, so the run stops (and cleans up) after 3 failed logins in total.
+#     Run it once, not in a loop. To check for a ban afterwards, read the
+#     x:BlockedIp objects ({address, reason, createdAt, expiresAt, id}; read-only
+#     x:BlockedIp/get) for 187.124.217.78, or look at the web admin's blocked IPs.
+#     To lift one, delete that entry in the web admin or with
+#     x:BlockedIp/set {"destroy": ["<id>"]} (an owner action; not done by this script).
+#
+# REPORT
+#   {"pauseValue": {...} | null, "blockedAt": {"stage", "code"} | null,
+#    "aliasShape": <raw aliases value> | null, "aliasAttempts": [...],
+#    "cap": {"stored", "enforced", "fourth", "outcomes", "priorSends", ...},
+#    "candidates": [...], "baseline": {...}, "authFailures": n, "notes": [...],
+#    "leftBehind": [...], "refused": null | "why", "stopped": null | "why"}
+#   pauseValue prefers a value refused at mail_from/rcpt_to/data over one refused
+#   at sign-in. cap.stored is true only if it reads back as {"perHour": 3}.
+#
+# Exit codes: 0 a pause value was found, nothing left behind
+#             0 also when the run stopped early but had found one (see "stopped")
+#             1 no pause value found (or stopped early), nothing left behind
+#             2 not configured or refused to run; nothing was created
+#             3 an account may need a look by hand: see "leftBehind" (wins over 0/1)
+#
+# Standard library only.
+
+import argparse
+import base64
+import contextlib
+import copy
+import imaplib
+import json
+import secrets
+import signal
+import smtplib
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+
+DOMAIN = "test.murzaktech.tech"
+PROBE = "guardprobe"
+PROBE2 = "guardprobe2"
+ALIAS = "guardalias"  # added to guardprobe only, to learn the live aliases shape
+PLATFORM_CONTAINER_PREFIX = "m97a6sejlizhpmvk5b77dhib"
+USING = ["urn:ietf:params:jmap:core"]
+INHERIT = {"@type": "Inherit"}
+SEND = "emailSend"
+CANDIDATES = (
+    {"@type": "Custom", "disabledPermissions": {SEND: True}},
+    {"@type": "Custom", "enabledPermissions": {}, "disabledPermissions": {SEND: True}},
+    {"@type": "Merge", "enabledPermissions": {}, "disabledPermissions": {SEND: True}},
+    {"@type": "Merge", "disabledPermissions": {SEND: True}},
+)  # plus {"@type": "Replace", enabledPermissions: the User role's, minus emailSend}
+CAP_PER_HOUR = 3
+QUOTA_BYTES = 50 * 1024 * 1024
+MASK = "<redacted>"
+HTTP_TIMEOUT = 20
+NET_TIMEOUT = 30
+ARRIVAL_WAIT = 45  # seconds to wait for a message to show up over IMAP
+POLL_EVERY = 3
+HELD_RECHECK = 180  # a message held past ARRIVAL_WAIT is looked for again this long
+MAX_AUTH_FAILURES = 3  # failed SMTP/IMAP logins in one run before it stops
+SUBMIT_STAGES = ("mail_from", "rcpt_to", "data")  # refusals after a good sign-in
+ENV_KEYS = ("STALWART_URL", "STALWART_API_KEY", "STALWART_AUTH", "STALWART_API_USER", "MAIL_HOST")
+
+
+class ProbeError(Exception):
+    pass
+
+
+class ConfigError(ProbeError):
+    pass
+
+
+class AuthFailureLimit(ProbeError):
+    pass
+
+
+# ---------------------------------------------------------------- redaction --
+
+class Vault:
+    """Every secret of this run, in each form it could be echoed back."""
+
+    def __init__(self):
+        self.values = []
+
+    def add(self, secret, user=None):
+        if not secret:
+            return
+        forms = [secret, b64(secret), urllib.parse.quote(secret, safe=""),
+                 json.dumps(secret)[1:-1], repr(secret)[1:-1]]
+        if user:
+            forms += [b64("\0%s\0%s" % (user, secret)), b64("%s:%s" % (user, secret)),
+                      b64("%s\0%s" % (user, secret))]
+        for form in forms + [f.rstrip("=") for f in forms]:
+            if len(form) >= 4 and form not in self.values:
+                self.values.append(form)
+        self.values.sort(key=len, reverse=True)
+
+    def clean(self, value):
+        if isinstance(value, str):
+            for secret in self.values:
+                value = value.replace(secret, MASK)
+            return value
+        if isinstance(value, dict):
+            return {self.clean(k): self.clean(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.clean(v) for v in value]
+        if isinstance(value, bytes):
+            return self.clean(value.decode("utf-8", "replace"))
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        return self.clean(str(value))
+
+
+def b64(text):
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def same_permissions(wanted, found):
+    """Same meaning: the server may add empty maps or permissions set to false."""
+    def normal(value):
+        if not isinstance(value, dict):
+            return value
+        out = {}
+        for key, item in value.items():
+            if isinstance(item, dict) and key != "@type":
+                item = {k for k, v in item.items() if v is True}
+                if not item:
+                    continue
+            out[key] = item
+        return out
+    return normal(wanted) == normal(found)
+
+
+# ------------------------------------------------------------------- config --
+
+@dataclass(frozen=True)
+class Config:
+    url: str
+    api_key: str
+    auth: str
+    api_user: str
+    mail_host: str
+
+    def __repr__(self):
+        return "Config(url=%r, auth=%r, mail_host=%r)" % (self.url, self.auth, self.mail_host)
+
+
+def parse_env(text):
+    env = {}
+    for line in text.splitlines():
+        key, equals, value = line.strip().partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if not equals or key.startswith("#") or key not in ENV_KEYS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        env[key] = value
+    return env
+
+
+def env_from_container(run, name=None):
+    """The ENV_KEYS of the platform container. Nothing it prints is ever shown."""
+    if name is None:
+        listing = run(["docker", "ps", "--format", "{{.Names}}"])
+        if listing is None:
+            raise ConfigError("cannot list docker containers")
+        names = [n for n in listing.split() if n.startswith(PLATFORM_CONTAINER_PREFIX)]
+        if len(names) != 1:
+            raise ConfigError("expected one running container named %s*, found %d; "
+                              "pass --container or --env-file"
+                              % (PLATFORM_CONTAINER_PREFIX, len(names)))
+        name = names[0]
+    output = run(["docker", "exec", name, "printenv"])
+    if output is None:
+        raise ConfigError("cannot read the environment of container %s" % name)
+    return parse_env(output)
+
+
+def run_command(argv):
+    """stdout of a command, or None. Its output is never logged."""
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,
+                              timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    return done.stdout.decode("utf-8", "replace")
+
+
+def make_config(env, mail_host=None):
+    auth = (env.get("STALWART_AUTH") or "bearer").lower()
+    if auth not in ("bearer", "basic"):
+        raise ConfigError("STALWART_AUTH must be bearer or basic")
+    required = ["STALWART_URL", "STALWART_API_KEY"] + (["STALWART_API_USER"] if auth == "basic" else [])
+    missing = [key for key in required if not env.get(key)]
+    if missing:
+        raise ConfigError("missing %s" % ", ".join(missing))
+    url = env["STALWART_URL"].rstrip("/")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ConfigError("STALWART_URL must be an http(s) URL")
+    host = mail_host or env.get("MAIL_HOST") or parsed.hostname
+    return Config(url, env["STALWART_API_KEY"], auth, env.get("STALWART_API_USER", ""), host)
+
+
+# --------------------------------------------------------------- transports --
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect would resend the Authorization header somewhere else.
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def urllib_http(url, headers, body):
+    """(status, parsed JSON or text)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers=dict({"Accept": "application/json", "Content-Type": "application/json"}, **headers))
+    try:
+        with opener.open(request, timeout=HTTP_TIMEOUT) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, b""
+    text = raw.decode("utf-8", "replace")
+    try:
+        return status, json.loads(text)
+    except ValueError:
+        return status, text
+
+
+def open_smtp(host, port, timeout, context=None):
+    if context is not None:
+        return smtplib.SMTP_SSL(host, port, timeout=timeout, context=context)
+    return smtplib.SMTP(host, port, timeout=timeout)
+
+
+def open_imap(host, port, timeout, context):
+    return imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=timeout)
+
+
+@dataclass
+class Reply:
+    result: "dict | None"  # the method result; never reported whole
+    error: "str | None"    # safe to report
+    uncertain: bool = False  # the server may have acted although we got no answer
+
+
+class Api:
+    def __init__(self, config, http, vault):
+        self.url = config.url + "/jmap"
+        self.http = http
+        self.vault = vault
+        if config.auth == "basic":
+            self._authorization = "Basic " + b64("%s:%s" % (config.api_user, config.api_key))
+        else:
+            self._authorization = "Bearer " + config.api_key
+        vault.add(config.api_key, user=config.api_user or None)
+        vault.add(self._authorization)
+
+    def call(self, method, args):
+        body = {"using": USING, "methodCalls": [[method, args, "c0"]]}
+        try:
+            status, parsed = self.http(self.url, {"Authorization": self._authorization}, body)
+        except Exception as e:
+            return Reply(None, self.vault.clean("transport: %s: %s" % (type(e).__name__, e)), True)
+        if status >= 300:
+            return Reply(None, "http %d" % status, status >= 500)
+        entries = parsed.get("methodResponses") if isinstance(parsed, dict) else None
+        first = entries[0] if isinstance(entries, list) and entries else None
+        if not (isinstance(first, list) and len(first) >= 2 and isinstance(first[1], dict)):
+            return Reply(None, "malformed response", True)
+        if first[0] == "error":
+            return Reply(None, describe_set_error(first[1], self.vault),
+                         first[1].get("type") == "serverPartialFail")
+        return Reply(first[1], None)
+
+
+def describe_set_error(error, vault):
+    """"type: description" of a JMAP error object, cleaned and shortened."""
+    if not isinstance(error, dict):
+        return "error"
+    text = str(error.get("type") or "error")
+    if error.get("description"):
+        text += ": %s" % error["description"]
+    if error.get("properties"):
+        text += " (properties: %s)" % ", ".join(map(str, error["properties"]))
+    return vault.clean(text)[:600]
+
+
+# --------------------------------------------------------------- interrupts --
+
+class Interrupts:
+    """Ctrl-C, SIGTERM and SIGHUP raise, except while a create is in flight or
+    during cleanup."""
+
+    def __init__(self, log):
+        self.log = log
+        self.depth = 0
+        self.pending = False
+        self.shielded = False
+
+    def handle(self, signum, frame):
+        if self.shielded:
+            self.log("signal ignored: cleaning up first")
+        elif self.depth:
+            self.pending = True
+        else:
+            self._stop()
+
+    def _stop(self):
+        self.shielded = True  # a second signal cannot land before cleanup starts
+        raise KeyboardInterrupt
+
+    @contextlib.contextmanager
+    def held(self):
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+        if not self.depth and self.pending and not self.shielded:
+            self._stop()
+
+
+# ------------------------------------------------------------------- mail --
+
+class Mail:
+    """SMTP and IMAP as the probe mailboxes. Results are dicts safe to report."""
+
+    def __init__(self, host, smtp_factory, imap_factory, vault, clock, sleep):
+        self.host = host
+        self.smtp_factory, self.imap_factory = smtp_factory, imap_factory
+        self.vault, self.clock, self.sleep = vault, clock, sleep
+        self.auth_failures = 0
+
+    def _check_limit(self):
+        """Stop the run once MAX_AUTH_FAILURES logins have failed: each one counts
+        towards Stalwart's automatic ban of the client IP, here the server's own."""
+        if self.auth_failures >= MAX_AUTH_FAILURES:
+            raise AuthFailureLimit("stopped after %d failed logins" % self.auth_failures)
+
+    def _describe(self, e):
+        code = getattr(e, "smtp_code", None)
+        if code is None:
+            text = "%s: %s" % (type(e).__name__, e)
+        else:
+            text = "%s %s %s" % (type(e).__name__, code, self.vault.clean(getattr(e, "smtp_error", b"")))
+        return self.vault.clean(text)[:400]
+
+    @staticmethod
+    def _close(smtp):
+        try:
+            smtp.quit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                smtp.close()
+
+    @staticmethod
+    def message(sender, recipient, token):
+        message = EmailMessage()
+        message["From"] = sender
+        message["To"] = recipient
+        message["Subject"] = "murzak-mail-guard-probe %s" % token
+        message["Date"] = formatdate()
+        message["Message-ID"] = make_msgid(domain=DOMAIN)
+        message.set_content("Probe message %s. Safe to delete.\n" % token)
+        return message.as_string()
+
+    def send(self, sender, secret, recipient, token, port=465):
+        """Send one message. With a secret: implicit TLS and AUTH; without one:
+        port 25, STARTTLS if offered, no AUTH."""
+        result = {"port": port, "from": sender, "to": recipient, "token": token,
+                  "result": "error", "stage": "connect", "code": None, "detail": ""}
+        context = ssl.create_default_context()
+        try:
+            smtp = self.smtp_factory(self.host, port, timeout=NET_TIMEOUT,
+                                     context=context if secret else None)
+        except Exception as e:
+            result["detail"] = self._describe(e)
+            return result
+        try:
+            smtp.ehlo()
+            if secret:
+                result["stage"] = "login"
+                smtp.login(sender, secret)
+            elif smtp.has_extn("starttls"):
+                smtp.starttls(context=context)
+                smtp.ehlo()
+            result["stage"] = "send"
+            refused = smtp.sendmail(sender, [recipient], self.message(sender, recipient, token))
+            if refused:
+                raise smtplib.SMTPRecipientsRefused(refused)
+            result.update(result="sent", stage="done")
+        except smtplib.SMTPAuthenticationError as e:
+            self.auth_failures += 1
+            result.update(result="auth_failed", code=e.smtp_code, detail=self._describe(e))
+        except smtplib.SMTPSenderRefused as e:
+            result.update(result="refused", stage="mail_from", code=e.smtp_code, detail=self._describe(e))
+        except smtplib.SMTPRecipientsRefused as e:
+            codes = [v[0] for v in e.recipients.values() if isinstance(v, tuple)]
+            result.update(result="refused", stage="rcpt_to", code=codes[0] if codes else None,
+                          detail=self._describe(e))
+        except smtplib.SMTPDataError as e:
+            result.update(result="refused", stage="data", code=e.smtp_code, detail=self._describe(e))
+        except Exception as e:
+            result["detail"] = self._describe(e)
+        finally:
+            self._close(smtp)
+        self._check_limit()
+        return result
+
+    def imap_search(self, user, secret, tokens):
+        """("ok", tokens found) | ("auth_failed", ...) | ("error", ...)."""
+        outcome = self._imap_search(user, secret, tokens)
+        if outcome[0] == "auth_failed":
+            self.auth_failures += 1
+        self._check_limit()
+        return outcome
+
+    def _imap_search(self, user, secret, tokens):
+        context = ssl.create_default_context()
+        try:
+            imap = self.imap_factory(self.host, 993, NET_TIMEOUT, context)
+        except Exception as e:
+            return "error", set(), self._describe(e)
+        try:
+            try:
+                imap.login(user, secret)
+            except imaplib.IMAP4.error as e:
+                return "auth_failed", set(), self._describe(e)
+            imap.select("INBOX", readonly=True)
+            found = set()
+            for token in tokens:
+                status, data = imap.search(None, '(SUBJECT "%s")' % token)
+                if status == "OK" and data and data[0] and data[0].split():
+                    found.add(token)
+            return "ok", found, ""
+        except Exception as e:
+            return "error", set(), self._describe(e)
+        finally:
+            with contextlib.suppress(Exception):
+                imap.logout()
+
+    def wait_for(self, user, secret, tokens, wait=ARRIVAL_WAIT):
+        """Poll the mailbox until every token arrived or the wait is over."""
+        deadline = self.clock() + wait
+        while True:
+            state, found, detail = self.imap_search(user, secret, tokens)
+            if state != "ok" or found >= set(tokens) or self.clock() >= deadline:
+                return {"imapLogin": state, "arrived": sorted(found),
+                        "missing": sorted(set(tokens) - found), "detail": detail}
+            self.sleep(POLL_EVERY)
+
+
+# -------------------------------------------------------------------- probe --
+
+def address(name):
+    return "%s@%s" % (name, DOMAIN)
+
+
+def entries(value):
+    if isinstance(value, dict):
+        return list(value.values())
+    if isinstance(value, list):
+        return value
+    return []
+
+
+class Probe:
+    def __init__(self, api, mail, vault, interrupts, log, candidates=None):
+        self.api, self.mail, self.vault = api, mail, vault
+        self.interrupts, self.log = interrupts, log
+        self.fixed_candidates = candidates
+        self.domain_id = None
+        self.ids = {}        # name -> id, only accounts this run created
+        self.secrets = {}    # name -> password
+        self.unanswered = []  # names whose create got no usable answer
+        self.user_role = None
+        self.sent_by = {}     # name -> authenticated messages accepted from it
+        self.dropped = []     # names whose given id turned out to be another account
+        self.report = {"pauseValue": None, "blockedAt": None, "aliasShape": None,
+                       "aliasAttempts": [], "createAttempts": {}, "authFailures": 0, "cap": {"stored": None, "enforced": None, "messages": []},
+                       "candidates": [], "baseline": None, "notes": [], "leftBehind": [],
+                       "refused": None, "stopped": None}
+
+    def note(self, text):
+        text = self.vault.clean(text)
+        self.report["notes"].append(text)
+        self.log(text)
+
+    # -- object access: reads anything, changes only what this run created
+
+    def update_own(self, name, patch):
+        ident = self.ids[name]  # KeyError for anything we did not create
+        reply = self.api.call("x:Account/set", {"update": {ident: patch}})
+        if reply.error:
+            return reply.error
+        refused = (reply.result.get("notUpdated") or {}).get(ident)
+        if refused is not None:
+            return describe_set_error(refused, self.vault)
+        if ident not in (reply.result.get("updated") or {}):
+            return "not reported as updated"
+        return None
+
+    def read_own(self, name):
+        ident = self.ids[name]
+        reply = self.api.call("x:Account/get", {"ids": [ident]})
+        found = reply.result.get("list") if reply.result else None
+        return next((i for i in found or [] if isinstance(i, dict) and i.get("id") == ident), None)
+
+    # -- steps
+
+    def preflight(self):
+        """Find the domain and make sure no probe account exists. False = refuse."""
+        reply = self.api.call("x:Domain/get", {"ids": None})
+        domains = reply.result.get("list") if reply.result else None
+        if not isinstance(domains, list):
+            self.report["refused"] = "cannot read the domain list (%s); nothing was created" % reply.error
+            return False
+        names = {d.get("id"): str(d.get("name", "")).lower() for d in domains if isinstance(d, dict)}
+        self.domain_id = next((i for i, n in names.items() if n == DOMAIN), None)
+        if self.domain_id is None:
+            self.report["refused"] = "domain %s not found; nothing was created" % DOMAIN
+            return False
+        reply = self.api.call("x:Account/get", {"ids": None})
+        accounts = reply.result.get("list") if reply.result else None
+        if not isinstance(accounts, list):
+            self.report["refused"] = "cannot read the account list (%s); nothing was created" % reply.error
+            return False
+        probes = {address(PROBE), address(PROBE2), address(ALIAS)}
+        for item in accounts:
+            if not isinstance(item, dict):
+                continue
+            found = {str(item.get("emailAddress", "")).lower()}
+            if item.get("domainId") == self.domain_id:
+                found.add(address(str(item.get("name", "")).lower()))
+            for alias in entries(item.get("aliases")):
+                if isinstance(alias, str):
+                    found.add(alias.lower())
+                elif isinstance(alias, dict):
+                    found.add("%s@%s" % (str(alias.get("name", "")).lower(),
+                                         names.get(alias.get("domainId", item.get("domainId")))))
+            if found & probes:
+                self.report["refused"] = (
+                    "%s already exists; nothing was created. Check where it came from "
+                    "and delete it by hand before running again" % ", ".join(sorted(found & probes)))
+                return False
+        reply = self.api.call("x:Role/get", {"ids": None})
+        for role in (reply.result or {}).get("list") or []:
+            if isinstance(role, dict) and role.get("description") == "User":
+                self.user_role = role
+        return True
+
+    def create(self, name):
+        """Create one probe account. Live facts (v0.16.27): an account object needs
+        a top-level "@type" ("User" on live accounts, else invalidPatch "Missing or
+        invalid '@type'"); a Password credential is {"@type", "secret"} as on live
+        accounts. The quotas shape is unproven (live accounts have {}), so later
+        shapes leave it out. Every attempt and its server error is reported."""
+        password = secrets.token_urlsafe(24)
+        self.vault.add(password, user=address(name))
+        self.vault.add(password, user=name)
+        base = {"@type": "User", "name": name, "domainId": self.domain_id,
+                "credentials": {"0": {"@type": "Password", "secret": password}}}
+        shapes = (
+            ("User with quota", dict(base, quotas={"maxDiskQuota": QUOTA_BYTES})),
+            ("User", base),
+            ("User with User role", dict(base, roles={"@type": "User"})),
+        )
+        attempts = self.report["createAttempts"].setdefault(name, [])
+        for label, obj in shapes:
+            with self.interrupts.held():
+                reply = self.api.call("x:Account/set", {"create": {"k1": obj}})
+                created = ((reply.result or {}).get("created") or {}).get("k1")
+                refused = ((reply.result or {}).get("notCreated") or {}).get("k1")
+                if isinstance(created, dict) and created.get("id"):
+                    self.ids[name], self.secrets[name] = created["id"], password
+                elif reply.uncertain or (reply.result is not None and refused is None):
+                    self.unanswered.append(name)
+            if name in self.ids:
+                attempts.append({"shape": label, "error": None})
+                self.note("created %s (%s shape)" % (address(name), label))
+                return True
+            error = reply.error or (describe_set_error(refused, self.vault) if refused is not None
+                                    else "no id and no error in the answer")
+            attempts.append({"shape": label, "error": error})
+            if name in self.unanswered:
+                break  # it may exist: never create it twice
+        self.note("could not create %s: %s" % (address(name), "; ".join(
+            "%s: %s" % (a["shape"], a["error"]) for a in attempts)))
+        return False
+
+    def check_created(self, name):
+        item = self.read_own(name)
+        if item is None:
+            self.note("cannot read back %s" % address(name))
+            return False
+        email = str(item.get("emailAddress", "")).lower()
+        role = (item.get("roles") or {}).get("@type")
+        if email != address(name):
+            # Not ours: never change or delete it. Its address is not reported.
+            ident = self.ids.pop(name)
+            self.dropped.append(name)
+            self.leave(name, ident, "the id the server gave for this create reads back as "
+                       "another account; it was not changed or deleted: check by hand")
+            self.note("the new %s reads back as another address; stopping" % address(name))
+            return False
+        self.note("%s reads back with roles %s, permissions %s"
+                  % (address(name), role, json.dumps(item.get("permissions"))))
+        if role == "Admin":
+            self.note("the probe account has the Admin role; stopping")
+            return False
+        return True
+
+    def token(self):
+        return secrets.token_hex(8)
+
+    def add_alias(self):
+        """Add guardalias@ to guardprobe and report the aliases value it reads back as."""
+        entry = {"name": ALIAS, "domainId": self.domain_id}
+        shapes = (
+            ("map of {name, domainId}", {"aliases": {"0": dict(entry)}}),
+            ("map with enabled", {"aliases": {"0": dict(entry, enabled=True)}}),
+            ("list of {name, domainId}", {"aliases": [dict(entry)]}),
+            ("list of addresses", {"aliases": [address(ALIAS)]}),
+            # Live sets are maps of key -> true (Domain subjectAlternativeNames, roleIds).
+            ("set of addresses", {"aliases": {address(ALIAS): True}}),
+        )
+        for label, patch in shapes:
+            attempt = {"shape": label, "patch": patch, "error": self.update_own(PROBE, patch)}
+            self.report["aliasAttempts"].append(attempt)
+            if attempt["error"]:
+                continue
+            aliases = (self.read_own(PROBE) or {}).get("aliases")
+            if ALIAS in json.dumps(aliases).lower():
+                self.report["aliasShape"] = aliases
+                self.note("alias added with the %s shape; it reads back as %s"
+                          % (label, json.dumps(aliases)))
+                return
+            attempt["error"] = "accepted, but reads back as %s" % json.dumps(aliases)
+        self.note("no alias shape was accepted; the aliases shape stays unknown")
+
+    def baseline(self):
+        token = self.token()
+        sent = self.submit(PROBE, PROBE2, token)
+        arrival = (self.mail.wait_for(address(PROBE2), self.secrets[PROBE2], [token])
+                   if sent["result"] == "sent" else None)
+        self.report["baseline"] = {"send": sent, "arrival": arrival}
+        ok = sent["result"] == "sent" and bool(arrival) and arrival["missing"] == []
+        self.note("baseline send %s -> %s: %s" % (PROBE, PROBE2, "ok" if ok else "FAILED"))
+        return ok
+
+    def candidates(self):
+        if self.fixed_candidates:
+            return [copy.deepcopy(c) for c in self.fixed_candidates]
+        found = [copy.deepcopy(c) for c in CANDIDATES]
+        enabled = (self.user_role or {}).get("enabledPermissions")
+        if isinstance(enabled, dict) and enabled.get(SEND):
+            found.append({"@type": "Replace",
+                          "enabledPermissions": {k: v for k, v in enabled.items() if k != SEND},
+                          "disabledPermissions": {}})
+        return found
+
+    def restore(self, row):
+        error = self.update_own(PROBE, {"permissions": INHERIT})
+        back = (self.read_own(PROBE) or {}).get("permissions")
+        row["restored"] = error is None and same_permissions(INHERIT, back)
+        if not row["restored"]:
+            row["restoreError"] = error or "read back %s" % json.dumps(back)
+        return row["restored"]
+
+    def try_candidate(self, value):
+        row = {"value": value, "setError": None, "readBack": None, "stuck": False}
+        self.report["candidates"].append(row)
+        row["setError"] = self.update_own(PROBE, {"permissions": value})
+        if row["setError"]:
+            self.note("candidate %s refused: %s" % (json.dumps(value)[:120], row["setError"]))
+            return False
+        row["readBack"] = (self.read_own(PROBE) or {}).get("permissions")
+        row["stuck"] = same_permissions(value, row["readBack"])
+        if not row["stuck"]:
+            self.note("candidate %s accepted but reads back as %s"
+                      % (json.dumps(value)[:120], json.dumps(row["readBack"])[:200]))
+            if not self.restore(row):
+                raise ProbeError("could not restore Inherit")
+            return False
+
+        out_token, in_token = self.token(), self.token()
+        row["send"] = self.submit(PROBE, PROBE2, out_token)
+        if row["send"]["result"] == "sent":  # accepted: was it held back after all?
+            row["sentArrival"] = self.mail.wait_for(address(PROBE2), self.secrets[PROBE2], [out_token])
+        inbound = self.mail.send(address(PROBE2), None, address(PROBE), in_token, port=25)
+        row["inbound"] = {"port25": inbound}
+        if inbound["result"] != "sent":
+            in_token = self.token()
+            row["inbound"]["submission"] = self.submit(PROBE2, PROBE, in_token)
+        row["inbound"]["arrival"] = self.mail.wait_for(address(PROBE), self.secrets[PROBE], [in_token])
+
+        # Only a refusal counts: mail accepted while paused but not yet delivered may
+        # still go out later, which is no pause.
+        blocked = row["send"]["result"] in ("refused", "auth_failed")
+        if row["send"]["result"] == "sent" and row["sentArrival"]["missing"]:
+            row["acceptedButNotDelivered"] = True
+        receives = row["inbound"]["arrival"]["imapLogin"] == "ok" and not row["inbound"]["arrival"]["missing"]
+        row["sendingBlocked"], row["stillReceives"] = blocked, receives
+
+        if not self.restore(row):
+            self.note("could not restore Inherit after %s; stopping candidates" % json.dumps(value)[:120])
+            raise ProbeError("restore failed")
+        again = self.token()
+        row["sendAfterRestore"] = self.submit(PROBE, PROBE2, again)
+        if row["sendAfterRestore"]["result"] == "sent":
+            row["arrivalAfterRestore"] = self.mail.wait_for(address(PROBE2), self.secrets[PROBE2], [again])
+        works_again = (row["sendAfterRestore"]["result"] == "sent"
+                       and row.get("arrivalAfterRestore", {}).get("missing") == [])
+        row["sendsAfterRestore"] = works_again
+        verdict = blocked and receives and works_again
+        self.note("candidate %s: sending blocked=%s, still receives=%s, sends after restore=%s"
+                  % (json.dumps(value)[:120], blocked, receives, works_again))
+        return verdict
+
+    def cap(self):
+        """outboundRateLimit on guardprobe2, which has sent (almost) nothing yet:
+        the limit counts what an account sent in the last hour, and guardprobe's
+        earlier test messages would use it up."""
+        cap = self.report["cap"]
+        prior = self.sent_by.get(PROBE2, 0)
+        cap["sender"], cap["priorSends"] = address(PROBE2), prior
+        cap["setError"] = self.update_own(PROBE2, {"outboundRateLimit": {"perHour": CAP_PER_HOUR}})
+        item = self.read_own(PROBE2) or {}
+        cap["readBack"] = item.get("outboundRateLimit")
+        cap["stored"] = (cap["setError"] is None
+                         and cap["readBack"] == {"perHour": CAP_PER_HOUR})
+        if not cap["stored"]:
+            self.note("cap not stored (set: %s, reads back as %s); nothing was sent for it"
+                      % (cap["setError"] or "accepted", json.dumps(cap["readBack"])))
+            return
+        tokens = [self.token() for _ in range(CAP_PER_HOUR + 1)]
+        cap["messages"] = [self.submit(PROBE2, PROBE, token) for token in tokens]
+        accepted = [m["token"] for m in cap["messages"] if m["result"] == "sent"]
+        arrival = self.mail.wait_for(address(PROBE), self.secrets[PROBE], accepted) if accepted else None
+        cap["arrival"] = arrival
+        arrived = set(arrival["arrived"]) if arrival else set()
+        held = [token for token in accepted if token not in arrived]
+        if held and arrival["imapLogin"] == "ok":
+            # Slow delivery is not a cap: look again, for longer.
+            cap["recheckSeconds"] = HELD_RECHECK
+            recheck = self.mail.wait_for(address(PROBE), self.secrets[PROBE], held, wait=HELD_RECHECK)
+            cap["recheck"] = recheck
+            arrived |= set(recheck["arrived"])
+        outcomes = []
+        for message in cap["messages"]:
+            if message["result"] == "sent":
+                outcomes.append("delivered" if message["token"] in arrived else "held")
+            else:
+                outcomes.append(message["result"])
+        cap["outcomes"], cap["fourth"] = outcomes, outcomes[CAP_PER_HOUR]
+        allowed = max(CAP_PER_HOUR - prior, 0)
+        stopped = {"refused", "auth_failed", "held"}
+        if arrival is not None and arrival["imapLogin"] != "ok" or "error" in outcomes:
+            cap["enforced"] = None
+        elif outcomes == ["delivered"] * len(outcomes):
+            cap["enforced"] = False
+        elif (outcomes[:allowed] == ["delivered"] * allowed
+              and all(o in stopped for o in outcomes[allowed:])):
+            cap["enforced"] = True
+        else:
+            cap["enforced"] = None
+        if cap["enforced"] is None:
+            self.note("cap test inconclusive: outcomes %s" % ", ".join(outcomes))
+        self.note("cap: stored=%s enforced=%s" % (cap["stored"], cap["enforced"]))
+
+    def find_pause_value(self, fallback):
+        """Try candidates until one is refused after sign-in. Values refused only at
+        sign-in are appended to `fallback`. Once one exists, no candidate is tried
+        that could reach MAX_AUTH_FAILURES, so the cap test can still run."""
+        tested = []  # read-backs of values that stuck: an equal value is not retried
+        for value in self.candidates():
+            if fallback and self.mail.auth_failures >= MAX_AUTH_FAILURES - 1:
+                self.note("stopped trying candidates: one more failed login would reach "
+                          "the limit of %d" % MAX_AUTH_FAILURES)
+                return
+            if any(same_permissions(value, done) for done in tested):
+                self.note("skipped %s: the same as a value already tested" % json.dumps(value)[:120])
+                continue
+            works = self.try_candidate(value)
+            if self.report["candidates"][-1]["stuck"]:
+                tested.append(self.report["candidates"][-1]["readBack"])
+            if not works:
+                continue
+            row = self.report["candidates"][-1]
+            if row["send"]["stage"] in SUBMIT_STAGES:
+                self.choose(row)
+                return
+            fallback.append(row)
+
+    def choose(self, row):
+        self.report["pauseValue"] = row["value"]
+        self.report["blockedAt"] = {"stage": row["send"]["stage"], "code": row["send"]["code"]}
+
+    def submit(self, sender, recipient, token):
+        """Authenticated submission from one probe mailbox to the other."""
+        result = self.mail.send(address(sender), self.secrets[sender], address(recipient), token)
+        if result["result"] == "sent":
+            self.sent_by[sender] = self.sent_by.get(sender, 0) + 1
+        return result
+
+    def run(self):
+        stopped = ""
+        try:
+            if not self.preflight():
+                self.log("refused: " + self.report["refused"])
+                return
+            if not (self.create(PROBE) and self.create(PROBE2)):
+                return
+            if not (self.check_created(PROBE) and self.check_created(PROBE2)):
+                return
+            if not self.baseline():
+                self.note("sending did not work before any change; nothing else was tried")
+                return
+            self.add_alias()
+            fallback = []  # values that work but are refused only at sign-in
+            try:
+                self.find_pause_value(fallback)
+            except AuthFailureLimit as e:
+                # Keep what was found; no more logins, so no cap test.
+                stopped = str(e)
+            if self.report["pauseValue"] is None and fallback:
+                self.note("only a refusal at sign-in was found: a paused mailbox could "
+                          "not sign in to SMTP at all")
+                self.choose(fallback[0])
+            if self.report["pauseValue"] is None:
+                self.note("no candidate turned off sending only")
+            if not stopped:
+                self.cap()
+        except KeyboardInterrupt:
+            stopped = "interrupted"
+        except Exception as e:
+            stopped = "probe error: %s: %s" % (type(e).__name__, e)
+        finally:
+            self.interrupts.shielded = True
+            self.report["authFailures"] = self.mail.auth_failures
+            if stopped:
+                self.report["stopped"] = stopped
+                self.note("stopped: %s; cleaning up" % stopped)
+            self.cleanup()
+
+    # -- cleanup
+
+    def destroy(self, name):
+        """Delete one probe account, after reading it back as the probe address.
+        None once it is gone; otherwise why it was left."""
+        ident = self.ids[name]
+        reply = self.api.call("x:Account/get", {"ids": [ident]})
+        if reply.error:
+            return ("cannot read it back to confirm it is the probe account (%s); "
+                    "not deleted: check by hand" % reply.error)
+        found = [i for i in reply.result.get("list") or []
+                 if isinstance(i, dict) and i.get("id") == ident]
+        if not found:
+            return None  # already gone
+        if str(found[0].get("emailAddress", "")).lower() != address(name):
+            return "reads back as another account; not deleted: check by hand"
+        for retry in (True, False):
+            reply = self.api.call("x:Account/set", {"destroy": [ident]})
+            result = reply.result or {}
+            refused = (result.get("notDestroyed") or {}).get(ident)
+            if reply.error is None and ident in (result.get("destroyed") or []):
+                return None
+            if isinstance(refused, dict) and refused.get("type") == "notFound":
+                return None
+            if reply.error:
+                error = reply.error
+            elif refused is not None:
+                error = describe_set_error(refused, self.vault)
+            else:
+                error = "not reported as destroyed"
+            if not (reply.uncertain and retry):
+                return error
+            self.mail.sleep(POLL_EVERY)
+        return error
+
+    def cleanup(self):
+        for name in list(self.ids):
+            try:
+                error = self.destroy(name)
+            except Exception as e:
+                error = "%s: %s" % (type(e).__name__, e)
+            if error:
+                self.leave(name, self.ids[name], error)
+            else:
+                self.log("deleted %s" % address(name))
+        leftover = [n for n in self.unanswered if n not in self.ids]
+        if leftover or self.ids or self.dropped:
+            # Confirm by address: catches creates that happened without an answer.
+            reply = self.api.call("x:Account/get", {"ids": None})
+            listed = reply.result.get("list") if reply.result else None
+            if not isinstance(listed, list):
+                for name in leftover:
+                    self.leave(name, None, "a create got no answer and the list cannot be re-read")
+                return
+            still = {str(i.get("emailAddress", "")).lower(): i.get("id")
+                     for i in listed if isinstance(i, dict)}
+            for name in set(leftover) | set(self.ids) | set(self.dropped):
+                if address(name) in still and not any(
+                        left["address"] == address(name) for left in self.report["leftBehind"]):
+                    self.leave(name, still[address(name)], "still listed after cleanup")
+
+    def leave(self, name, ident, reason):
+        item = {"address": address(name), "id": ident, "reason": self.vault.clean(str(reason))}
+        self.report["leftBehind"].append(item)
+        self.log("LEFT BEHIND: %s id=%s: %s" % (item["address"], ident, item["reason"]))
+
+
+# --------------------------------------------------------------------- main --
+
+def main(argv=None, *, http=None, smtp_factory=None, imap_factory=None, run=None,
+         stdout=None, stderr=None, sleep=time.sleep, clock=time.monotonic):
+    stdout = stdout or sys.stdout
+    stderr = stderr or sys.stderr
+    vault = Vault()
+
+    def log(text):
+        with contextlib.suppress(Exception):  # a dropped SSH session must not stop cleanup
+            stderr.write("murzak-mail-guard-probe: %s\n" % vault.clean(str(text)))
+            stderr.flush()
+
+    def emit(report):
+        with contextlib.suppress(Exception):
+            stdout.write(json.dumps(vault.clean(report), indent=2) + "\n")
+            stdout.flush()
+
+    parser = argparse.ArgumentParser(prog="murzak-mail-guard-probe", add_help=True)
+    parser.add_argument("--env-file")
+    parser.add_argument("--container")
+    parser.add_argument("--mail-host")
+    parser.add_argument("--candidate", action="append", default=[])
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    try:
+        candidates = [json.loads(c) for c in args.candidate]
+        if not all(isinstance(c, dict) and "@type" in c for c in candidates):
+            raise ValueError
+    except ValueError:
+        log("--candidate must be a JSON object with an @type")
+        return 2
+    try:
+        if args.env_file:
+            try:
+                with open(args.env_file, encoding="utf-8-sig") as handle:
+                    env = parse_env(handle.read())
+            except (OSError, UnicodeError):
+                raise ConfigError("cannot read %s" % args.env_file) from None
+        else:
+            env = env_from_container(run or run_command, args.container)
+        config = make_config(env, args.mail_host)
+    except ConfigError as e:
+        log("not configured: %s" % e)
+        emit({"pauseValue": None, "cap": None, "refused": "not configured: %s" % e, "leftBehind": []})
+        return 2
+
+    interrupts = Interrupts(log)
+    api = Api(config, http or urllib_http, vault)
+    mail = Mail(config.mail_host, smtp_factory or open_smtp, imap_factory or open_imap,
+                vault, clock, sleep)
+    probe = Probe(api, mail, vault, interrupts, log, candidates or None)
+    previous = {}
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) != signal.SIG_IGN:
+            with contextlib.suppress(ValueError, OSError):
+                previous[number] = signal.signal(number, interrupts.handle)
+    try:
+        try:
+            probe.run()
+        except BaseException as e:  # never a raw traceback with request data
+            log("probe crashed: %s" % type(e).__name__)
+            for name, ident in probe.ids.items():
+                if not any(left["id"] == ident for left in probe.report["leftBehind"]):
+                    probe.leave(name, ident, "the probe crashed; check for it by hand")
+        emit(probe.report)
+    finally:
+        for number, handler in previous.items():
+            with contextlib.suppress(ValueError, OSError, TypeError):
+                signal.signal(number, handler)
+    report = probe.report
+    if report["leftBehind"]:
+        return 3
+    if report["refused"]:
+        return 2
+    return 0 if report["pauseValue"] is not None else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
