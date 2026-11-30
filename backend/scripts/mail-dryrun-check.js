@@ -189,9 +189,25 @@ async function checkStalwart() {
       pass("Domain object property names", keys.join(", "));
       if (list.length && !("description" in sample)) warn("Domain objects have no 'description' property", "The ownership marker (murzak-order:<order>) cannot be read back; the lane then relies on mailSetup.stalwartDomainId only. Acceptable, but record it.");
       else if (list.length) pass("Domain 'description' is readable (ownership marker can be verified)");
-      if (list.length && !("dkimRecord" in sample)) warn("Domain objects have no 'dkimRecord' property", "API_SHAPES.domainDkim reads d.dkimRecord. Find where this server exposes the DKIM TXT record and change that one entry.");
-      else if (list.length) pass("Domain 'dkimRecord' property exists (value not shown)");
     }
+  }
+  const mailHostDomain = env("MAIL_HOST").split(".").slice(-2).join(".").toLowerCase();
+
+  // DKIM: the same per-domain read and parse that provisioning uses.
+  if (domains.length) {
+    const dk = API_SHAPES.domainDkim;
+    const target = domains.find((x) => String(x.name || "").toLowerCase() === mailHostDomain) || domains[0];
+    const r = await timed(() => jmapCall(base, headers, API_SHAPES.using, dk.method, dk.args(target.id)), 30000).catch((e) => ({ error: e.message }));
+    try {
+      if (r.error) throw new Error(r.error);
+      const records = dk.parse(r.result);
+      const kinds = records.map((x) => (/\bk=([a-z0-9]+)/i.exec(x.value) || [])[1] || "unknown").sort();
+      pass("DKIM records read from 'dnsZoneFile' (values not shown)", `${target.name}: ${records.length} record(s): ${kinds.join(", ")}`);
+    } catch (e) {
+      fail("DKIM records could not be read: a paid mail order would fail at the DNS record step", `${target.name}: ${e.message}\nCheck API_SHAPES.domainDkim and parseDkimRecords in services/email/stalwartClient.js.`);
+    }
+  } else if (!d.error) {
+    skip("DKIM read", "No domain in Stalwart to read.");
   }
 
   // Accounts.
@@ -221,7 +237,6 @@ async function checkStalwart() {
   }
 
   // The Murzak domain itself should exist and be healthy.
-  const mailHostDomain = env("MAIL_HOST").split(".").slice(-2).join(".").toLowerCase();
   if (mailHostDomain && domains.length) {
     if (domains.some((x) => String(x.name || "").toLowerCase() === mailHostDomain)) pass(`Domain ${mailHostDomain} exists in Stalwart (reserved: customers cannot take it)`);
     else warn(`Domain ${mailHostDomain} not found in Stalwart`, "Expected for a Murzak mail host. Check MAIL_HOST.");
