@@ -354,7 +354,13 @@ report_mail() {   # what became of ${mail_cmd}
   case "$mail_rc" in
     0) ;;
     3) log "NOTE: shop email is not configured on this host (${mail_cmd} exit 3); ${SITE} cannot send reset or notification email yet" ;;
-    *) log "WARNING: could not set up outgoing email on ${SITE} (${mail_cmd} exit ${mail_rc}); the site is built and usable. Fix it, then run: ${mail_cmd}" ;;
+    *)
+      # murzak-shop-mail replaces whatever sender the site has by then.
+      mail_check=""
+      case "$mail_cmd" in
+        murzak-shop-mail*) mail_check=". It replaces any sender the site has: check first with: murzak-shop-mail --status ${SITE}" ;;
+      esac
+      log "WARNING: could not set up outgoing email on ${SITE} (${mail_cmd} exit ${mail_rc}); the site is built and usable. Fix it, then run: ${mail_cmd}${mail_check}" ;;
   esac
 }
 mail_rc=0

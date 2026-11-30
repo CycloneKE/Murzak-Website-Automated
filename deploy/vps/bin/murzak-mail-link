@@ -19,14 +19,19 @@
 #   - A site sends as a domain only if the mail server's domain belongs to one of
 #     that account's own orders.
 #   - A site's default outgoing account is changed only when there is none, it
-#     is the shared sender, or the state record shows this script wrote it. A
-#     customer's own sender is never replaced.
+#     is the shared sender, or the state record shows this script wrote it (the
+#     same account name, and the same address in any case). A customer's own
+#     sender is never replaced.
 #   - The site gets its own app password, named murzak-erp:<site>, on the
 #     owner's mailbox. No password of any other name is ever deleted.
 #   - The default is read again immediately before any write to a site.
 #   - A write that reports failure is looked for on the site: if it is there it
 #     counts, and if the site cannot be read its new app password is not deleted.
 #     A script that times out is stopped with everything it started.
+#   - A domain write is saved in the state record as an "attempt" before it is
+#     made. A later pass that finds that account name and address on the site
+#     records it as this script's, so a write nobody could confirm (or that
+#     committed late) still falls back when the email lapses.
 #   - If the website, the mail server or the site cannot be read, a site that
 #     has a sender is left as it is. A failed change is tried again after 30
 #     minutes.
@@ -40,7 +45,8 @@
 # CONFIG (environment overrides in brackets):
 #   /etc/murzak/frappe-api.env      [MURZAK_FRAPPE_ENV]  FRAPPE_BASE_URL,
 #       FRAPPE_API_KEY, FRAPPE_API_SECRET
-#   /etc/murzak/stalwart-admin.env  [MURZAK_STALWART_ENV]  mode 400 or 600.
+#   /etc/murzak/stalwart-admin.env  [MURZAK_STALWART_ENV]  owned by root, mode
+#       400 or 600.
 #       STALWART_URL, STALWART_API_KEY, STALWART_AUTH=bearer|basic,
 #       STALWART_API_USER (basic only), MAIL_HOST, MAIL_SMTP_PORT (465).
 #       Without the file no site is moved to a customer's domain; a site with no
@@ -100,6 +106,7 @@ KILL_GRACE = 5        # between SIGTERM and SIGKILL for a script that timed out
 BACKOFF_SECONDS = 1800
 ORDER_MARKER = "murzak-order:"     # a mail domain's description (stalwartProvision.js)
 CREDENTIAL_PREFIX = "murzak-erp:"  # an app password's description, then the site
+SECRET_FILE_OWNER = 0              # root must own stalwart-admin.env
 SITE_NAME = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])")
 
 
@@ -183,13 +190,24 @@ def sender_name(business_name: str, domain: str) -> str:
     return " ".join(kept.split())[:SENDER_NAME_MAX].rstrip() or domain
 
 
+def _same_address(first, second) -> bool:
+    """Whether two email addresses are the same. Case does not count (Frappe and
+    the mail server both keep what was typed); for anything that is not text,
+    plain equality."""
+    if isinstance(first, str) and isinstance(second, str):
+        return first.lower() == second.lower()
+    return first == second
+
+
 def _wrote(record: dict | None, current: dict | None) -> bool:
-    """Whether the state record proves `current` is the account this script saved."""
+    """Whether the state record proves `current` is the account this script saved.
+    The account name must match exactly; the address in any case."""
     if not record or not current:
         return False
     if "accountName" not in record or "emailId" not in record:
         return False
-    return current["name"] == record["accountName"] and current["emailId"] == record["emailId"]
+    return (current["name"] == record["accountName"]
+            and _same_address(current["emailId"], record["emailId"]))
 
 
 def plan_site(current: dict | None, record: dict | None, desired: MailOrder | None,
@@ -204,13 +222,14 @@ def plan_site(current: dict | None, record: dict | None, desired: MailOrder | No
 
     Returns "skip_customer", "noop", "apply_domain", "apply_shared" or "leave".
     """
-    on_shared = bool(shared_from) and current is not None and current["emailId"] == shared_from
+    on_shared = (bool(shared_from) and current is not None
+                 and _same_address(current["emailId"], shared_from))
     written = _wrote(record, current)
     if current is not None and not on_shared and not written:
         return "skip_customer"
     if desired is not None:
         address = f"{SENDER_LOCAL_PART}@{desired.domain}"
-        if written and current["emailId"] == address and credential_ok:
+        if written and _same_address(current["emailId"], address) and credential_ok:
             return "noop"
         return "apply_domain"
     if not shared_from:
@@ -434,8 +453,14 @@ class Stalwart:
 class State:
     """What was last written to each site, kept in a root-only JSON file:
     {site: {accountName, emailId, accountId, credentialId, orderName,
+            attempt: {accountName, emailId, accountId, credentialId},
             pendingRevoke: [{accountId, credentialId}], retryAfter}}
-    A record may hold only some of these. It never holds a secret."""
+    A record may hold only some of these. It never holds a secret.
+
+    A file that cannot be read raises OSError, so that only the site that needed
+    it fails and is tried again on a later pass; every record in it is kept. Only
+    a file whose content is not valid is set aside, as <name>.corrupt.<epoch>
+    (never over an earlier one), and treated as empty."""
 
     def __init__(self, path: Path, log: Callable[[str], None]):
         self._path = Path(path)
@@ -443,25 +468,37 @@ class State:
 
     def _load(self) -> dict:
         try:
-            records = json.loads(self._path.read_bytes().decode("utf-8"))
+            raw = self._path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        # Any other OSError is raised: a read error says nothing about the content.
+        try:
+            records = json.loads(raw.decode("utf-8"))
             if not isinstance(records, dict) or not all(
                     isinstance(record, dict) for record in records.values()):
                 raise ValueError("not an object of objects")
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError, RecursionError) as error:
+        except (ValueError, RecursionError) as error:  # UnicodeDecodeError included
             self._set_aside(type(error).__name__)
             return {}
         return records
 
+    def _aside_name(self) -> Path:
+        """A name for a set-aside copy that no earlier one has."""
+        stem = f"{self._path.name}.corrupt.{int(time.time())}"
+        aside, number = self._path.with_name(stem), 0
+        while os.path.lexists(aside):
+            number += 1
+            aside = self._path.with_name(f"{stem}.{number}")
+        return aside
+
     def _set_aside(self, problem: str) -> None:
-        aside = self._path.with_name(self._path.name + ".corrupt")
+        aside = self._aside_name()  # runs hold a lock, so nothing takes it meanwhile
         try:
             os.replace(self._path, aside)
             outcome = f"moved to {aside}"
         except OSError as error:
             outcome = f"it could not be moved to {aside} ({type(error).__name__})"
-        self._log(f"state file {self._path} is unreadable or invalid ({problem}); "
+        self._log(f"state file {self._path} is invalid ({problem}); "
                   f"{outcome}; treating it as empty")
 
     def get(self, site: str) -> dict | None:
@@ -849,21 +886,57 @@ def _queue(record: dict, account_id: str, credential_id: str) -> None:
         _set_pending(record, [*queued, entry])
 
 
-def _release(record: dict) -> bool:
-    """Move the record's own app password into the queue. False if it has none."""
+# A domain write is recorded as an "attempt" before it is made: the account name,
+# address, mailbox and app password id it is about to put on the site (never the
+# password). A write that cannot be proven at the time (a status that cannot be
+# read afterwards, a stop or kill after the bench committed, a timed-out write
+# that commits late) would otherwise leave a record describing the sender before
+# it, and the site would be "the customer's own" for ever. A later pass that finds
+# the attempt's name and address on the site adopts it (_adopt_attempt). A failed
+# write keeps it, since a late commit may still follow; a newer attempt replaces
+# it; a proven success or an adoption removes it.
+
+def _attempt(record: dict) -> dict | None:
+    """The record's attempt, if it is usable."""
+    attempt = record.get("attempt")
+    if not isinstance(attempt, dict):
+        return None
+    keys = ("accountName", "emailId", "accountId", "credentialId")
+    if not all(_text(attempt.get(key)) for key in keys):
+        return None
+    return {key: attempt[key] for key in keys}
+
+
+def _drop_attempt(record: dict, keep: tuple | None = None) -> bool:
+    """Remove the record's attempt and queue its app password for deletion, unless
+    that password is `keep` (accountId, credentialId). True if there was one."""
+    if "attempt" not in record:
+        return False
+    attempt = _attempt(record)
+    del record["attempt"]
+    if attempt and (attempt["accountId"], attempt["credentialId"]) != keep:
+        _queue(record, attempt["accountId"], attempt["credentialId"])
+    return True
+
+
+def _release(record: dict, keep: tuple | None = None) -> bool:
+    """Move the record's own app password, and its attempt's unless that one is
+    `keep`, into the queue. False if it has neither."""
+    released = _drop_attempt(record, keep)
     account_id = _text(record.get("accountId"))
     credential_id = _text(record.get("credentialId"))
     if not account_id or not credential_id:
-        return False
+        return released
     _queue(record, account_id, credential_id)
     del record["accountId"], record["credentialId"]
     return True
 
 
 def _successor(record: dict, applied: dict) -> dict:
-    """`applied`, still owing the deletion of every app password `record` knew of."""
+    """`applied`, still owing the deletion of every app password `record` knew of
+    except the one `applied` now uses. It carries no attempt."""
     old = dict(record)
-    _release(old)
+    _release(old, keep=(applied.get("accountId"), applied.get("credentialId")))
     _set_pending(applied, _pending(old))
     return applied
 
@@ -969,8 +1042,9 @@ def _save_applied(ctx: Ctx, site: str, record: dict) -> bool:
     except OSError as error:
         ids = {k: record[k] for k in ("accountId", "credentialId", "pendingRevoke") if k in record}
         ctx.log(f"WARNING: {site} now sends as {record['emailId']} but the state file could not "
-                f"be saved ({type(error).__name__}). It may now be treated as the customer's own "
-                f"sender, and these app passwords may not be cleaned up: {json.dumps(ids)}")
+                f"be saved ({type(error).__name__}). A later pass can still recognise it (a "
+                f"domain sender by the attempt saved before the write, the shared one by its "
+                f"address), but these app passwords may not be cleaned up: {json.dumps(ids)}")
         return False
     return True
 
@@ -982,7 +1056,8 @@ def _fresh_sender(ctx: Ctx, site: str) -> dict | None:
 
 
 def _is_sender(default: dict | None, name: str, address: str) -> bool:
-    return default is not None and (default["name"], default["emailId"]) == (name, address)
+    return (default is not None and default["name"] == name
+            and _same_address(default["emailId"], address))
 
 
 def _domain_write_landed(ctx: Ctx, site: str, before: dict | None, name: str,
@@ -1008,7 +1083,7 @@ def _shared_write_landed(ctx: Ctx, site: str) -> bool:
         after = _fresh_sender(ctx, site)
     except Exception:
         return False
-    return after is not None and after["emailId"] == ctx.shared_from
+    return after is not None and _same_address(after["emailId"], ctx.shared_from)
 
 
 def _log_landed(ctx: Ctx, site: str, error: Exception) -> None:
@@ -1109,6 +1184,22 @@ def _apply_domain(ctx: Ctx, site: str, sender: Sender, own: set[str], record: di
 
     name = sender_name(order.business_name, order.domain)
     address = f"{SENDER_LOCAL_PART}@{order.domain}"
+    # Remembered before the write, so that a write nobody can confirm is still
+    # recognised later. A newer attempt replaces an older one, whose password is
+    # queued for deletion.
+    _drop_attempt(record)
+    record["attempt"] = {"accountName": name, "emailId": address,
+                         "accountId": sender.account_id, "credentialId": credential_id}
+    try:
+        ctx.state.put(site, record)
+    except OSError:
+        # Then nothing is written: the new password is never used.
+        try:
+            ctx.stalwart.delete_credential(sender.account_id, credential_id)
+        except Exception as error:
+            ctx.log(f"{site}: could not delete the unused app password ({_why(error)}); "
+                    "the next attempt deletes it")
+        raise
     try:
         ctx.sites.apply_domain(
             site, name=name, address=address, login=f"{sender.local_part}@{order.domain}",
@@ -1165,6 +1256,27 @@ def _apply_shared(ctx: Ctx, site: str, record: dict) -> str:
     return "applied_shared"
 
 
+def _adopt_attempt(ctx: Ctx, site: str, record: dict, current: dict | None) -> dict:
+    """If the site's default is the record's attempt (the same account name, and the
+    same address in any case), record it as this script's: it can only be the
+    account the attempt wrote, since a write of that name over an account with
+    another address is refused. Returns the record to go on with."""
+    attempt = _attempt(record)
+    if attempt is None or not _is_sender(current, attempt["accountName"], attempt["emailId"]):
+        return record
+    if _wrote(record, current):
+        # The record already proves this default, so it cannot say which of the
+        # two app passwords is in use; the next domain write settles it.
+        return record
+    adopted = _successor(record, attempt)
+    ctx.state.put(site, adopted)
+    ctx.log(f"{site}: an earlier write of {attempt['emailId']} that could not be confirmed "
+            "is on the site; it is now recorded as this script's")
+    if _revoke_pending(ctx, site, adopted):
+        ctx.state.put(site, adopted)
+    return adopted
+
+
 def _link(ctx: Ctx, site: str, web_account: str, status) -> str:
     record = ctx.state.get(site) or {}
     if ctx.stalwart is not None and "pendingRevoke" in record:
@@ -1173,6 +1285,7 @@ def _link(ctx: Ctx, site: str, web_account: str, status) -> str:
             ctx.state.put(site, record)
 
     current = _current_sender(status)
+    record = _adopt_attempt(ctx, site, record, current)
     try:
         account = ctx.frappe.web_account(web_account)
         orders = good_orders(account, parse_orders(ctx.frappe.mail_orders(web_account)))
@@ -1240,7 +1353,14 @@ def sweep(ctx: Ctx) -> int:
     statuses = ctx.sites.status([site for site, _ in owned])
     results = Counter(link_site(ctx, site, account, statuses.get(site))
                       for site, account in owned)
-    for site in ctx.sites.dropped(ctx.state.sites()):
+    try:
+        recorded = ctx.state.sites()
+    except OSError as error:
+        ctx.log(f"the state file could not be read to find removed sites "
+                f"({type(error).__name__}: {error.strerror}); tried again next pass")
+        results["failed"] += 1
+        recorded = []
+    for site in ctx.sites.dropped(recorded):
         results[_contained(ctx, site, lambda: _forget(ctx, site))] += 1
     summary = ", ".join(f"{count} {result}" for result, count in sorted(results.items()))
     ctx.log(f"sweep done: {summary or 'no customer sites'}")
@@ -1331,13 +1451,19 @@ def _mail_server() -> tuple[Stalwart | None, dict]:
     (None, {}) when this host has no mail server file."""
     path = _setting("MURZAK_STALWART_ENV", "/etc/murzak/stalwart-admin.env")
     try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
+        info = os.stat(path)
     except FileNotFoundError:
         return None, {}
     except OSError as error:
         raise ConfigError(f"cannot read {path}: {type(error).__name__}") from None
+    mode = stat.S_IMODE(info.st_mode)
     if os.name == "posix" and mode not in (0o400, 0o600):
         raise ConfigError(f"{path} has mode {mode:o}; it holds a secret and must be 600")
+    # Whoever owns the file can change its mode, so it must be root's. Skipped
+    # where files have no owners (Windows, where only the tests run).
+    if hasattr(os, "getuid") and info.st_uid != SECRET_FILE_OWNER:
+        raise ConfigError(f"{path} is not owned by root; it holds a secret "
+                          f"(chown root:root {path})")
     keys = ("STALWART_URL", "STALWART_API_KEY", "STALWART_AUTH", "STALWART_API_USER",
             "MAIL_HOST", "MAIL_SMTP_PORT")
     values = _read_env(path, keys, _plain_value) or {}

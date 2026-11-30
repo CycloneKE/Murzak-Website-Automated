@@ -206,6 +206,20 @@ class PlanSiteTest(unittest.TestCase):
         rec = {"accountName": "Murzak POS", "emailId": SHARED}
         self.assertEqual(ml.plan_site(current, rec, order(), SHARED, True), "apply_domain")
 
+    def test_addresses_compare_without_case_and_names_with_it(self):
+        """Finding M6."""
+        rec = {"accountName": "Acme", "emailId": "accounts@acme.co.ke"}
+        upper = {"name": "Acme", "emailId": "Accounts@ACME.co.ke"}
+        self.assertEqual(ml.plan_site(upper, rec, order(), SHARED, True), "noop")
+        self.assertEqual(ml.plan_site(upper, rec, None, SHARED, True), "apply_shared")
+        shared_upper = {"name": "Murzak POS", "emailId": SHARED.upper()}
+        self.assertEqual(ml.plan_site(shared_upper, None, None, SHARED, False), "noop")
+        self.assertEqual(ml.plan_site(shared_upper, None, order(), SHARED, False), "apply_domain")
+        renamed = {"name": "ACME", "emailId": "accounts@acme.co.ke"}
+        self.assertEqual(ml.plan_site(renamed, rec, None, SHARED, True), "skip_customer")
+        self.assertTrue(ml._is_sender(upper, "Acme", "accounts@acme.co.ke"))
+        self.assertFalse(ml._is_sender(renamed, "Acme", "accounts@acme.co.ke"))
+
 
 def fixture(name):
     return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
@@ -546,11 +560,17 @@ class StateTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = pathlib.Path(folder.name)
         self.path = self.folder / "mail-link.json"
-        self.aside = self.folder / "mail-link.json.corrupt"
         self.logs = []
+        clock = mock.patch.object(ml.time, "time", lambda: 1700000000.5)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.aside = self.folder / "mail-link.json.corrupt.1700000000"
 
     def state(self):
         return ml.State(self.path, self.logs.append)
+
+    def asides(self):
+        return sorted(p.name for p in self.folder.iterdir() if ".corrupt." in p.name)
 
     def test_state_round_trip_and_corrupt_file(self):
         st = self.state()
@@ -561,7 +581,18 @@ class StateTest(unittest.TestCase):
         self.assertTrue(self.aside.exists())
         self.assertEqual(self.aside.read_text(), "{not json")
         self.assertEqual(len(self.logs), 1)
-        self.assertIn("mail-link.json.corrupt", self.logs[0])
+        self.assertIn("mail-link.json.corrupt.1700000000", self.logs[0])
+
+    def test_a_second_corrupt_file_never_overwrites_the_first(self):
+        """Finding I4: each set-aside copy is kept."""
+        for content in ("{first", "{second", "{third"):
+            self.path.write_text(content)
+            self.assertIsNone(self.state().get("s"))
+        names = self.asides()
+        self.assertEqual(len(names), 3)
+        self.assertEqual(sorted((self.folder / n).read_text() for n in names),
+                         ["{first", "{second", "{third"])
+        self.assertTrue(all(n.startswith("mail-link.json.corrupt.1700000000") for n in names))
 
     def test_missing_file_is_empty_and_quiet(self):
         self.assertIsNone(self.state().get("s"))
@@ -589,12 +620,27 @@ class StateTest(unittest.TestCase):
                 self.assertIsNone(self.state().get("a"))
                 self.assertFalse(self.path.exists())
                 self.assertEqual(self.aside.read_bytes(), content)
+                self.aside.unlink()
 
-    def test_unreadable_file_is_set_aside(self):
+    def test_a_read_error_is_raised_and_the_file_is_left_where_it_is(self):
+        """Finding I4: only invalid content is set aside. A file that cannot be read
+        is an error for whoever needed it, and every record in it is kept."""
         self.path.mkdir()  # reading a directory fails on every platform
-        self.assertIsNone(self.state().get("s"))
-        self.assertTrue(self.aside.is_dir())
-        self.assertEqual(len(self.logs), 1)
+        st = self.state()
+        for call in (lambda: st.get("s"), st.sites, lambda: st.put("s", {}),
+                     lambda: st.remove("s")):
+            with self.assertRaises(OSError):
+                call()
+        self.assertTrue(self.path.is_dir())
+        self.assertEqual(self.asides(), [])
+
+    def test_a_passing_read_error_loses_nothing(self):
+        self.state().put("s", {"emailId": "e"})
+        with mock.patch.object(pathlib.Path, "read_bytes", side_effect=OSError(5, "I/O error")):
+            with self.assertRaises(OSError):
+                self.state().get("s")
+        self.assertEqual(self.state().get("s"), {"emailId": "e"})
+        self.assertEqual(self.asides(), [])
 
     def test_put_after_a_corrupt_file(self):
         self.path.write_text("{not json")
@@ -604,9 +650,8 @@ class StateTest(unittest.TestCase):
 
     def test_a_file_that_cannot_be_moved_is_still_treated_as_empty(self):
         self.path.write_text("{not json")
-        self.aside.mkdir()
-        (self.aside / "in-the-way").write_text("x")
-        self.assertIsNone(self.state().get("s"))
+        with mock.patch.object(ml.os, "replace", side_effect=OSError(13, "Permission denied")):
+            self.assertIsNone(self.state().get("s"))
         self.assertEqual(len(self.logs), 1)
         self.assertIn("could not be moved", self.logs[0])
 
@@ -691,6 +736,9 @@ ACCOUNT = "WA-1"
 OURS = f"murzak-erp:{SITE}"
 SHARED_NOW = {"name": "Murzak POS", "emailId": SHARED}
 ENTRY_C1 = {"accountId": "h", "credentialId": "c1"}
+# What a domain write of the default order with app password c1 records first.
+ATTEMPT_C1 = {"accountName": "Acme Traders", "emailId": "accounts@acme.co.ke",
+              "accountId": "h", "credentialId": "c1"}
 
 
 def mail_row(name="CO-1", web_account=ACCOUNT, status="Paid",
@@ -1250,7 +1298,8 @@ class BackOffRulingTest(LinkCase):
         self.stalwart.fail("delete_credential", 1)
         self.assertEqual(self.link(), "failed")
         self.assertEqual(self.record(),
-                         {"pendingRevoke": [ENTRY_C1], "retryAfter": self.clock + 1800})
+                         {"pendingRevoke": [ENTRY_C1], "retryAfter": self.clock + 1800,
+                          "attempt": ATTEMPT_C1})
         self.assertEqual(self.link(), "backoff")  # the retry still runs while backing off
         self.assertEqual(self.stalwart.creds, {})
         self.assertNotIn("pendingRevoke", self.record())
@@ -1366,7 +1415,7 @@ class StateErrorRulingTest(LinkCase):
             with self.subTest(address=address):
                 self.setUp()
                 self.frappe.orders = orders
-                with self.put_calls_fail(from_call=2):
+                with self.put_calls_fail(from_call=2 if orders == [] else 3):
                     self.assertEqual(self.link(), "failed")
                 self.assertEqual(self.sites.default[SITE]["emailId"], address)
                 (warning,) = [line for line in self.logs if "WARNING" in line]
@@ -1375,13 +1424,16 @@ class StateErrorRulingTest(LinkCase):
                 self.assertNotIn("app-secret", self.log_text())
 
     def test_a_credential_in_use_survives_a_lost_save(self):
-        with self.put_calls_fail(from_call=2):
+        with self.put_calls_fail(from_call=3):
             self.link()
         self.assertEqual(len(self.stalwart.creds), 1)
+        # Finding I2: the attempt saved before the write still identifies it.
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.record()["credentialId"], "c1")
 
     def test_a_failed_save_while_backing_off_is_only_a_failure(self):
         self.sites.fail = True
-        with self.put_calls_fail(from_call=2):
+        with self.put_calls_fail(from_call=3):
             self.assertEqual(self.link(), "failed")
         self.assertEqual((self.sites.writes, self.stalwart.creds), ([], {}))
 
@@ -1583,6 +1635,14 @@ class SweepTest(LinkCase):
         self.assertEqual(ml.sweep(self.ctx), 1)
         self.assertEqual(self.sites.writes, [(OTHER, SHARED)])
 
+    def test_a_state_file_unreadable_for_the_cleanup_fails_only_the_cleanup(self):
+        """Finding I4: a read error while listing records for dropped-site cleanup."""
+        with mock.patch.object(self.state, "sites", side_effect=OSError(5, "Input/output error")):
+            self.assertEqual(ml.sweep(self.ctx), 1)
+        self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke"), (OTHER, SHARED)])
+        self.assertIn("state file", self.log_text())
+        self.assertIn("sweep done", self.log_text())
+
     def test_status_is_asked_once_for_all_sites_and_again_only_before_a_write(self):
         asked = []
         real = self.sites.status
@@ -1613,7 +1673,7 @@ class SenderlessSiteRulingTest(LinkCase):
         self.assertEqual(self.link(), "failed")
         self.assertEqual(self.sites.writes, [(SITE, SHARED)])
         self.assertEqual(self.stalwart.creds, {})
-        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800, "attempt": ATTEMPT_C1})
         self.assertEqual(self.link(), "backoff")
         self.assertEqual((self.stalwart.created, self.sites.writes), (1, [(SITE, SHARED)]))
         self.clock += 1801
@@ -1688,7 +1748,7 @@ class SenderlessSiteRulingTest(LinkCase):
         self.sites.fail = self.sites.fail_shared = True
         self.assertEqual(self.link(), "failed")
         self.assertEqual(self.sites.writes, [])
-        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800, "attempt": ATTEMPT_C1})
         self.assertIn("could not give it the shared sender", self.log_text())
         self.assertEqual(self.link(), "backoff")
 
@@ -1898,7 +1958,7 @@ class LandedWriteRulingTest(LinkCase):
         self.failing(lands=False)
         self.assertEqual(self.link(), "failed")
         self.assertEqual(self.stalwart.creds, {})
-        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800, "attempt": ATTEMPT_C1})
 
     def test_the_same_address_under_another_name_is_not_proof(self):
         def renamed(site, **kw):
@@ -1914,7 +1974,7 @@ class LandedWriteRulingTest(LinkCase):
         self.failing(unreadable=5)
         self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "failed")
         self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
-        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800, "attempt": ATTEMPT_C1})
         self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke")])  # no fallback
 
     def test_if_it_had_landed_the_password_survives_later_passes(self):
@@ -1923,9 +1983,11 @@ class LandedWriteRulingTest(LinkCase):
         undo()
         # The fallback's read shows the domain sender, so nothing is written over it.
         self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke")])
+        # Finding I2: the next pass recognises its own attempt (no longer
+        # "skipped_customer" for ever).
         for _ in range(2):
             self.clock += 1801
-            self.assertEqual(self.link(), "skipped_customer")
+            self.assertEqual(self.link(), "noop")
         self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
 
     def test_if_it_had_not_landed_the_kept_password_goes_at_the_next_attempt(self):
@@ -2006,6 +2068,146 @@ class LandedWriteRulingTest(LinkCase):
         self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "failed")
         self.assertIn(f"could not give it the shared sender either ({self.ERROR})",
                       self.log_text())
+
+
+class AttemptRulingTest(LinkCase):
+    """Finding I2: a domain write is remembered as an attempt before it is made, so
+    one that cannot be proven at the time is recognised once the site shows it."""
+
+    ERROR = LandedWriteRulingTest.ERROR
+    failing = LandedWriteRulingTest.failing
+    read = LandedWriteRulingTest.read
+    ATTEMPT = {"accountName": "Acme Traders", "emailId": "accounts@acme.co.ke",
+               "accountId": "h", "credentialId": "c1"}
+    ADOPTED = dict(ATTEMPT)
+
+    def unproven(self):
+        """A domain write over the shared sender that lands but cannot be checked."""
+        self.sites.default[SITE] = dict(SHARED_NOW)
+        first = self.read()
+        undo = self.failing(unreadable=5)
+        self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "failed")
+        undo()
+        self.assertEqual(self.record()["attempt"], self.ATTEMPT)
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
+
+    def test_the_attempt_is_saved_before_the_write_and_holds_no_secret(self):
+        seen = []
+
+        def write(site, **kw):
+            seen.append(self.record())
+            FakeSites.apply_domain(self.sites, site, **kw)
+
+        self.sites.apply_domain = write
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(seen[0]["attempt"], self.ATTEMPT)
+        self.assertNotIn("attempt", self.record())  # a proven success removes it
+        self.assertNotIn("app-secret", self.state_path.read_text())
+
+    def test_an_unproven_write_is_adopted_and_falls_back_when_the_email_lapses(self):
+        self.unproven()
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.record(), self.ADOPTED)
+        self.assertIn("recorded as this script's", self.log_text())
+        self.frappe.orders[0]["status"] = "Cancelled"
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.sites.retired, ["Murzak POS", "Acme Traders"])
+        self.assertEqual(self.record(), {"emailId": SHARED})
+
+    def test_a_lapse_found_with_the_attempt_falls_back_at_once(self):
+        self.unproven()
+        self.frappe.orders[0]["status"] = "Cancelled"
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.sites.default[SITE], SHARED_NOW)
+
+    def test_a_stop_after_the_bench_committed_is_adopted(self):
+        def stopped(site, **kw):
+            FakeSites.apply_domain(self.sites, site, **kw)
+            raise ml.Stopped(signal.SIGTERM)
+
+        self.sites.default[SITE] = dict(SHARED_NOW)
+        self.sites.apply_domain = stopped
+        with self.assertRaises(ml.Stopped):
+            self.link()
+        del self.sites.apply_domain
+        self.assertEqual(self.record()["attempt"], self.ATTEMPT)
+        self.frappe.orders[0]["status"] = "Cancelled"
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.stalwart.creds, {})
+
+    def test_a_write_that_commits_late_is_adopted_and_its_password_renewed(self):
+        self.sites.default[SITE] = dict(SHARED_NOW)
+        undo = self.failing(lands=False)
+        self.assertEqual(self.link(), "failed")
+        undo()
+        self.assertEqual(self.stalwart.creds, {})  # proven unused, so deleted
+        self.assertEqual(self.record()["attempt"], self.ATTEMPT)  # but not forgotten
+        self.sites.default[SITE] = {"name": "Acme Traders", "emailId": "accounts@acme.co.ke"}
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.stalwart.creds, {("h", "c2"): OURS})
+        self.assertEqual(self.link(), "noop")
+        self.frappe.orders[0]["status"] = "Cancelled"
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.stalwart.creds, {})
+
+    def test_only_the_same_name_and_address_are_adopted(self):
+        for current in ({"name": "Theirs", "emailId": "accounts@acme.co.ke"},
+                        {"name": "Acme Traders", "emailId": "me@gmail.com"},
+                        {"name": "ACME TRADERS", "emailId": "accounts@acme.co.ke"}):
+            with self.subTest(current=current):
+                self.setUp()
+                self.unproven()
+                self.sites.default[SITE] = dict(current)
+                self.assertEqual(self.link(), "skipped_customer")
+                self.assertEqual(self.record()["attempt"], self.ATTEMPT)
+                self.assertNotIn("accountName", self.record())
+                self.assertEqual(self.sites.default[SITE], current)
+
+    def test_the_address_is_matched_without_case(self):
+        self.unproven()
+        self.sites.default[SITE] = {"name": "Acme Traders", "emailId": "Accounts@ACME.co.ke"}
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.record(), self.ADOPTED)
+
+    def test_an_attempt_that_cannot_be_saved_changes_nothing(self):
+        for current in (SHARED_NOW, None):
+            with self.subTest(current=current):
+                self.setUp()
+                self.sites.default[SITE] = current
+                with self.put_calls_fail(from_call=2):
+                    self.assertEqual(self.link(), "failed")
+                self.assertEqual(self.sites.writes, [])
+                self.assertEqual(self.stalwart.creds, {})
+                self.assertEqual(self.sites.default[SITE], current)
+                self.assertNotIn("app-secret", self.log_text())
+
+    def test_a_dropped_site_releases_the_attempts_password(self):
+        self.unproven()
+        self.sites.owners = []
+        self.sites.gone = {SITE}
+        self.assertEqual(ml.sweep(self.ctx), 0)
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertIsNone(self.record())
+
+    def test_a_newer_attempt_replaces_it_and_the_older_password_goes(self):
+        self.unproven()
+        self.sites.default[SITE] = dict(SHARED_NOW)  # it had not landed after all
+        self.stalwart.mailboxes[("d-1", "accounts")] = {"id": "k", "aliases": []}
+        self.clock += 1801
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.stalwart.creds, {("k", "c2"): OURS})
+        self.assertNotIn("attempt", self.record())
+        self.assertNotIn("pendingRevoke", self.record())
+
+    def test_a_quiet_pass_on_the_shared_sender_releases_it(self):
+        self.unproven()
+        self.sites.default[SITE] = dict(SHARED_NOW)  # it had not landed after all
+        self.frappe.orders = []
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertNotIn("attempt", self.record())
 
 
 class RunInGroupTest(unittest.TestCase):
@@ -2444,8 +2646,11 @@ class MainCase(unittest.TestCase):
         self.http_calls = []
         self.run_fake = FakeRun(0, json.dumps({"site": SITE, "default": None}).encode())
         self.err = io.StringIO()
+        # The tests own their config files; on the server they run without sudo.
+        owner = os.getuid() if hasattr(os, "getuid") else 0
         for target, name, value in ((ml, "_urllib_http", self.http),
                                     (ml, "_run_in_group", self.run_fake),
+                                    (ml, "SECRET_FILE_OWNER", owner),
                                     (sys, "stderr", self.err)):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -2589,6 +2794,26 @@ class MainTest(MainCase):
                 self.refused()
         (self.tmp / "stalwart.env").chmod(0o400)
         self.assertIsNotNone(self.context().stalwart)
+
+    def test_a_stalwart_file_not_owned_by_root_is_refused(self):
+        """Finding M3. Faked so that it also runs where files have no owners."""
+        path = str(self.tmp / "stalwart.env")
+        real = os.stat
+
+        def fake_stat(target, *args, **kwargs):
+            found = real(target, *args, **kwargs)
+            if str(target) != path:
+                return found
+            return mock.Mock(st_mode=stat.S_IFREG | 0o600, st_uid=self.uid)
+
+        with mock.patch.object(ml.os, "stat", fake_stat), \
+                mock.patch.object(ml.os, "getuid", create=True, return_value=0), \
+                mock.patch.object(ml, "SECRET_FILE_OWNER", 0):
+            self.uid = 1000
+            self.refused()
+            self.assertIn("owned by root", self.err.getvalue())
+            self.uid = 0
+            self.assertIsNotNone(self.context().stalwart)
 
     def fake_fcntl(self, held):
         calls = []
@@ -2758,6 +2983,10 @@ class RealStopSignalTest(MainCase):
     """The script as the runner starts it, signalled while murzak-shop-mail runs."""
 
     def run_and_stop(self, prefix, send, expected):
+        # A separate process cannot be told whom to expect as the owner of the
+        # mail server file (it must be root), so it runs without one: the site,
+        # which has no sender, then needs only murzak-shop-mail.
+        (self.tmp / "stalwart.env").unlink(missing_ok=True)
         started, marker = self.tmp / "started", self.tmp / "saved"
         shop_mail = self.tmp / "slow-shop-mail"
         shop_mail.write_bytes(
@@ -2858,18 +3087,67 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(out.splitlines()[-1], "reached-the-end", err)
         return out, err
 
+    def run_runner(self, commands, rest):
+        """The runner's step 0d in strict mode, then `rest` standing in for the
+        remainder of a run. Returns (exit code, stdout, stderr)."""
+        text = (BIN / "murzak-bench-runner").read_text(encoding="utf-8")
+        begin, end = (text.index(marker) for marker in self.RUNNER)
+        with tempfile.TemporaryDirectory() as folder:
+            stubs = pathlib.Path(folder)
+            for name, code in commands.items():
+                stub = stubs / name
+                stub.write_bytes(f'#!/bin/sh\necho "ran {name} $*"\nexit {code}\n'.encode())
+                stub.chmod(0o755)
+            block = text[begin:end].replace("/usr/local/bin/", stubs.as_posix() + "/")
+            harness = ("set -euo pipefail\n"
+                       "log() { printf 'log: %s\\n' \"$*\" >&2; }\n"
+                       "die() { log \"FATAL: $*\"; exit 1; }\n"
+                       "timeout() { echo \"limit $1 $2 $3\" >&2; shift 3; \"$@\"; }\n"
+                       f"{block}\n{rest}\n")
+            done = subprocess.run([BASH], input=harness.encode(), capture_output=True, timeout=60)
+        return done.returncode, done.stdout.decode(), done.stderr.decode()
+
+    # Every way a run can end after step 0d: (the rest of the run, its exit code).
+    RUN_ENDINGS = {
+        "builds done": ('echo builds-done\nlog "run complete"', 0),
+        "no jobs": ('echo builds-done\n[ 0 -gt 0 ] || exit 0', 0),
+        "job query failed": ('echo builds-done\ndie "job query failed"', 1),
+        "a fetch that fails under set -e": ('echo builds-done\njobs_json="$(false)"', 1),
+        "a failure in the build loop": (
+            'echo builds-done\necho job | while IFS= read -r j; do false; done\necho not-reached', 1),
+        "subshells on the way": (
+            'x="$(echo hi)"\necho job | while IFS= read -r j; do :; done\necho builds-done', 0),
+    }
+
     @unittest.skipUnless(BASH, "bash is needed")
-    def test_the_runner_step(self):
-        out, err = self.run_block("murzak-bench-runner", self.RUNNER, {"murzak-mail-link": 0})
-        self.assertIn("ran murzak-mail-link sweep", out)
-        self.assertEqual(err.splitlines(), ["limit -k 30 600"])
-        for code in (1, 2, 124, 137, 143):
-            with self.subTest(exit=code):
-                _, err = self.run_block(
-                    "murzak-bench-runner", self.RUNNER, {"murzak-mail-link": code})
-                self.assertIn("builds are unaffected", err)
-        out, err = self.run_block("murzak-bench-runner", self.RUNNER, {})
-        self.assertEqual((out.splitlines(), err), (["reached-the-end"], ""))
+    def test_the_runner_step_runs_once_after_the_builds_on_every_ending(self):
+        """Finding I5: the mail sweep never delays a build, and still runs every pass."""
+        for ending, (rest, code) in self.RUN_ENDINGS.items():
+            for link in (0, 1, 2, 124, 137, 143):
+                with self.subTest(ending=ending, link=link):
+                    rc, out, err = self.run_runner({"murzak-mail-link": link}, rest)
+                    self.assertEqual(rc, code, err)  # the runner's own exit status
+                    self.assertEqual(out.splitlines(), ["builds-done", "ran murzak-mail-link sweep"])
+                    self.assertEqual(err.count("limit -k 30 600"), 1)
+                    self.assertEqual("builds are unaffected" in err, link != 0)
+                    self.assertNotIn("not-reached", out)
+
+    @unittest.skipUnless(BASH, "bash is needed")
+    def test_the_runner_step_without_mail_link(self):
+        for ending, (rest, code) in self.RUN_ENDINGS.items():
+            with self.subTest(ending=ending):
+                rc, out, err = self.run_runner({}, rest)
+                self.assertEqual((rc, out.splitlines()), (code, ["builds-done"]))
+                self.assertNotIn("limit", err)
+                self.assertNotIn("mail-link", err)
+
+    def test_the_runner_fetches_jobs_after_setting_up_the_step(self):
+        runner = (BIN / "murzak-bench-runner").read_text(encoding="utf-8")
+        step = runner.index(self.RUNNER[0])
+        self.assertLess(step, runner.index(self.RUNNER[1]))
+        # The sweep is called only from the exit handler, never inline before builds.
+        self.assertEqual(runner.count("/usr/local/bin/murzak-mail-link sweep"), 1)
+        self.assertIn("trap ", runner[step:runner.index(self.RUNNER[1])])
 
     def provision(self, exits, pos_host=""):
         out, err = self.run_block(
@@ -3008,6 +3286,8 @@ class WiringTest(unittest.TestCase):
                     self.assertTrue(logs[0].startswith("log: WARNING"), logs)
                     self.assertIn(f"(murzak-shop-mail {SITE} exit {code})", logs[0])
                     self.assertIn(f"run: murzak-shop-mail {SITE}", logs[0])
+                    # Finding M5: that command replaces any sender, so check first.
+                    self.assertIn(f"check first with: murzak-shop-mail --status {SITE}", logs[0])
 
     @unittest.skipUnless(BASH, "bash is needed")
     def test_an_unconfigured_shared_sender_is_a_note(self):
