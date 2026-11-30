@@ -29,6 +29,7 @@
 const { getServiceMeta, sumSelectedServicesMonthlyKes } = require("../provisioning/catalog");
 const { thresholdMb, effectiveFootprint } = require("../provisioning/capacity");
 const { assertOrderWithinCapacity } = require("../orderCapacity");
+const { assertDiskHasRoom } = require("../diskSpace");
 const { validateCompanions, computeBundle, footprintOf, BUNDLE_WINDOW_MS, withOrderLock, bundlesEnabled } = require("./bundles");
 
 const ORDER_DOCTYPE = "Checkout Order";
@@ -331,6 +332,7 @@ async function createOrder({
     // still true, which showed "at capacity" to someone buying a domain name.
     // Same exemption as assertFleetHasHeadroom in services/orderCapacity.js.
     if (ramMb > 0 && (Number(fleetReservedRamMb) || 0) + reserved + ramMb > thresholdMb()) throw capacityError();
+    await assertDiskHasRoom(footprint.diskGb);
 
     const payload = {
       web_account: webAccountName,
@@ -559,6 +561,8 @@ async function setCompanions({ client, webAccountName, orderId, companions, nowM
     // cannot push the box any further over, so it is never refused.
     const growsBy = footprint.ramMb - (Number(doc.ram_mb) || 0);
     if (growsBy > 0 && (Number(fleetReservedRamMb) || 0) + reserved + footprint.ramMb > thresholdMb()) throw capacityError();
+    // Disk likewise: only a change that makes this order take more of it.
+    if (footprint.diskGb > (Number(doc.disk_gb) || 0)) await assertDiskHasRoom(footprint.diskGb);
 
     const { bundle: _old, ...rest } = parseConfig(doc.config_json);
     const configJson = JSON.stringify(bundle ? { ...rest, bundle } : rest);
