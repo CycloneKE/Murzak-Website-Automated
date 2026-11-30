@@ -6,9 +6,9 @@
 # their account also has live Business Email, and fall back to the shared
 # Murzak no-reply sender when it no longer does.
 #
-# NOT RUNNABLE YET: this file holds only the decision rules. The mail server
-# adapter, the state file and the sweep are still to be added, and until then
-# running it does nothing and exits 2.
+# NOT RUNNABLE YET: this file holds the decision rules, the mail server adapter
+# and the state file. The sweep is still to be added, and until then running it
+# does nothing and exits 2.
 #
 # Design: docs/superpowers/specs/2026-11-25-business-email-erp-sender-design.md
 #
@@ -21,17 +21,29 @@
 #     is the shared sender, or the state record shows this script wrote it. A
 #     customer's own sender is never replaced.
 #
+# SECRETS: the mail server key and the app passwords are never logged, put on a
+# command line or into an error message, and the state file holds neither.
+#
 # Standard library only.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import re
 import sys
+import tempfile
 import unicodedata
+import urllib.error
+import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 SENDER_LOCAL_PART = "accounts"
 SENDER_NAME_MAX = 100
+HTTP_TIMEOUT = 15
 
 
 @dataclass(frozen=True)
@@ -149,8 +161,266 @@ def plan_site(current: dict | None, record: dict | None, desired: MailOrder | No
     return "noop" if on_shared else "apply_shared"
 
 
+# -------------------------------------------------------------- mail server --
+
+# What is sent to Stalwart (management is JMAP at <url>/jmap): method name and
+# arguments, copied from the exchanges recorded on the live server in
+# deploy/vps/test/fixtures/stalwart/.
+STALWART_SHAPES = {
+    "endpoint": "/jmap",
+    "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+    "domain_get": ("x:Domain/get", lambda: {"ids": None}),
+    "account_get": ("x:Account/get", lambda: {"ids": None}),
+    # Aliases are an index-keyed map; this writes the one index given.
+    "alias_add": ("x:Account/set", lambda account_id, index, local_part, domain_id: {
+        "update": {account_id: {f"aliases/{index}": {
+            "name": local_part, "domainId": domain_id, "enabled": True}}}}),
+    "credential_list": ("x:AppPassword/get", lambda account_id: {
+        "accountId": account_id, "ids": None}),
+    # The server generates the secret and returns it once, in created.k1.secret.
+    "credential_create": ("x:AppPassword/set", lambda account_id, description: {
+        "accountId": account_id, "create": {"k1": {"description": description}}}),
+    "credential_delete": ("x:AppPassword/set", lambda account_id, credential_id: {
+        "accountId": account_id, "destroy": [credential_id]}),
+}
+
+
+class StalwartError(Exception):
+    """A mail server call that failed. The message is the method and error type only."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect would resend the Authorization header somewhere else.
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _urllib_http(url: str, headers: dict, body: dict) -> tuple[int, dict]:
+    """POST body as JSON. A reply that is not 2xx comes back without its content."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Accept": "application/json", "Content-Type": "application/json", **headers})
+    try:
+        with opener.open(request, timeout=HTTP_TIMEOUT) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code, {}
+    try:
+        return status, json.loads(raw)
+    except (ValueError, RecursionError):
+        return status, None  # reported as a malformed response
+
+
+def _error_type(problem) -> str:
+    """The type of a JMAP error object and nothing else: the rest may echo the request."""
+    kind = problem.get("type") if isinstance(problem, dict) else None
+    if isinstance(kind, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", kind):
+        return kind
+    return "unknown"
+
+
+class Stalwart:
+    """The few management calls needed to let a site send as a customer's mailbox."""
+
+    def __init__(self, base_url: str, auth_header: str,
+                 http: Callable[[str, dict, dict], tuple[int, dict]] | None = None):
+        self._url = base_url.rstrip("/") + STALWART_SHAPES["endpoint"]
+        self._authorization = auth_header
+        self._http = http or _urllib_http
+
+    def _call(self, shape: str, *args) -> tuple[str, dict]:
+        """One JMAP method call: (method name, its result)."""
+        method, build = STALWART_SHAPES[shape]
+        body = {"using": STALWART_SHAPES["using"], "methodCalls": [[method, build(*args), "c0"]]}
+        try:
+            status, reply = self._http(self._url, {"Authorization": self._authorization}, body)
+        except Exception as error:
+            # The original message may quote the headers, so only its class is kept.
+            raise StalwartError(f"{method}: transport {type(error).__name__}") from None
+        if not 200 <= status < 300:
+            raise StalwartError(f"{method}: http {status}")
+        try:
+            name, result = reply["methodResponses"][0][:2]
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise StalwartError(f"{method}: malformed response") from None
+        if name == "error":
+            raise StalwartError(f"{method}: {_error_type(result)}")
+        if name != method or not isinstance(result, dict):
+            raise StalwartError(f"{method}: malformed response")
+        return method, result
+
+    def _list(self, shape: str, *args) -> list[dict]:
+        """The objects a /get returned, each with an id. notFound is ignored: listing
+        app passwords also reports there the id of the mailbox password."""
+        method, result = self._call(shape, *args)
+        found = result.get("list")
+        if not isinstance(found, list) or not all(
+                isinstance(item, dict) and _text(item.get("id")) for item in found):
+            raise StalwartError(f"{method}: malformed response")
+        return found
+
+    def _set(self, shape: str, refused_in: str, key: str, *args) -> tuple[str, dict, str | None]:
+        """A /set: (method, result, the error type if `key` was refused)."""
+        method, result = self._call(shape, *args)
+        refused = result.get(refused_in)
+        if isinstance(refused, dict) and key in refused:
+            return method, result, _error_type(refused[key])
+        return method, result, None
+
+    @staticmethod
+    def _require_ids(shape: str, *ids) -> None:
+        # A blank id must never be sent: an app password call without a usable
+        # accountId could act on the admin's own account.
+        if not all(_text(ident) for ident in ids):
+            raise StalwartError(f"{STALWART_SHAPES[shape][0]}: missing id")
+
+    def domain(self, name: str) -> dict | None:
+        """{"id", "description"} of the domain with this name, or None."""
+        wanted = name.lower()
+        for item in self._list("domain_get"):
+            if _text(item.get("name")).lower() == wanted:
+                return {"id": item["id"], "description": _text(item.get("description"))}
+        return None
+
+    def account(self, domain_id: str, local_part: str) -> dict | None:
+        """{"id", "aliases"} of the mailbox with this name (an alias does not count),
+        or None. "aliases" is the server's index-keyed map."""
+        wanted = local_part.lower()
+        for item in self._list("account_get"):
+            if item.get("domainId") == domain_id and _text(item.get("name")).lower() == wanted:
+                return {"id": item["id"], "aliases": item.get("aliases") or {}}
+        return None
+
+    def ensure_alias(self, account_id: str, domain_id: str, local_part: str) -> None:
+        """Make local_part@domain an address of the account. Existing aliases are
+        never rewritten, so a disabled one of that name is an error."""
+        self._require_ids("alias_add", account_id, domain_id)
+        item = next((a for a in self._list("account_get") if a["id"] == account_id), None)
+        method = STALWART_SHAPES["account_get"][0]
+        if item is None:
+            raise StalwartError(f"{method}: notFound")
+        aliases = item.get("aliases")
+        if aliases is None:
+            aliases = {}
+        if not isinstance(aliases, dict) or not all(isinstance(a, dict) for a in aliases.values()):
+            raise StalwartError(f"{method}: malformed response")
+        wanted = local_part.lower()
+        for entry in aliases.values():
+            if entry.get("domainId") == domain_id and _text(entry.get("name")).lower() == wanted:
+                if entry.get("enabled") is False:
+                    raise StalwartError(f"{method}: aliasDisabled")
+                return
+        index = 0
+        while str(index) in aliases:
+            index += 1
+        method, result, refused = self._set(
+            "alias_add", "notUpdated", account_id, account_id, index, local_part, domain_id)
+        updated = result.get("updated")
+        if refused or not isinstance(updated, dict) or account_id not in updated:
+            raise StalwartError(f"{method}: {refused or 'not updated'}")
+
+    def list_credentials(self, account_id: str) -> list[dict]:
+        """[{"id", "description"}] of the account's app passwords. Nothing else is
+        passed on: the reply also carries a secret field."""
+        self._require_ids("credential_list", account_id)
+        return [{"id": item["id"], "description": _text(item.get("description"))}
+                for item in self._list("credential_list", account_id)]
+
+    def create_credential(self, account_id: str, description: str) -> tuple[str, str]:
+        """A new app password for the account: (id, secret)."""
+        self._require_ids("credential_create", account_id)
+        method, result, refused = self._set(
+            "credential_create", "notCreated", "k1", account_id, description)
+        if refused:
+            raise StalwartError(f"{method}: {refused}")
+        created = result.get("created")
+        made = created.get("k1") if isinstance(created, dict) else None
+        if not isinstance(made, dict):
+            raise StalwartError(f"{method}: malformed response")
+        ident, secret = _text(made.get("id")), _text(made.get("secret"))
+        if ident and secret:
+            return ident, secret
+        if ident:  # useless without its secret, so do not leave it behind
+            with contextlib.suppress(StalwartError):
+                self.delete_credential(account_id, ident)
+        raise StalwartError(f"{method}: malformed response")
+
+    def delete_credential(self, account_id: str, credential_id: str) -> None:
+        """Delete an app password. One that is already gone counts as deleted."""
+        self._require_ids("credential_delete", account_id, credential_id)
+        method, result, refused = self._set(
+            "credential_delete", "notDestroyed", credential_id, account_id, credential_id)
+        # "Already gone" was not recorded on the live server; this is the standard
+        # JMAP reply, a notDestroyed entry of type notFound.
+        if refused == "notFound":
+            return
+        destroyed = result.get("destroyed")
+        if refused or not isinstance(destroyed, list) or credential_id not in destroyed:
+            raise StalwartError(f"{method}: {refused or 'not destroyed'}")
+
+
+# --------------------------------------------------------------- state file --
+
+class State:
+    """What was last written to each site, kept in a root-only JSON file:
+    {site: {accountName, emailId, accountId, credentialId, orderName,
+            pendingRevoke: [{accountId, credentialId}], retryAfter}}
+    A record may hold only some of these. It never holds a secret."""
+
+    def __init__(self, path: Path, log: Callable[[str], None]):
+        self._path = Path(path)
+        self._log = log
+
+    def _load(self) -> dict:
+        try:
+            records = json.loads(self._path.read_bytes().decode("utf-8"))
+            if not isinstance(records, dict) or not all(
+                    isinstance(record, dict) for record in records.values()):
+                raise ValueError("not an object of objects")
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, RecursionError) as error:
+            self._set_aside(type(error).__name__)
+            return {}
+        return records
+
+    def _set_aside(self, problem: str) -> None:
+        aside = self._path.with_name(self._path.name + ".corrupt")
+        try:
+            os.replace(self._path, aside)
+            outcome = f"moved to {aside}"
+        except OSError as error:
+            outcome = f"it could not be moved to {aside} ({type(error).__name__})"
+        self._log(f"state file {self._path} is unreadable or invalid ({problem}); "
+                  f"{outcome}; treating it as empty")
+
+    def get(self, site: str) -> dict | None:
+        return self._load().get(site)
+
+    def put(self, site: str, record: dict) -> None:
+        """Replace one site's record. Raises OSError if the file cannot be written."""
+        records = self._load()
+        records[site] = record
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        # mkstemp makes the file mode 0600; the rename swaps it in whole.
+        handle, temp = tempfile.mkstemp(
+            dir=self._path.parent, prefix=self._path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as out:
+                json.dump(records, out, indent=2, sort_keys=True)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, self._path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp)
+            raise
+
+
 def main(argv: list[str]) -> int:
-    print("murzak-mail-link is not runnable yet: only its decision rules exist", file=sys.stderr)
+    print("murzak-mail-link is not runnable yet: the sweep has not been added", file=sys.stderr)
     return 2
 
 
