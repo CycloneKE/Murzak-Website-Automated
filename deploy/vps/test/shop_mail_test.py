@@ -79,10 +79,19 @@ class Doc:
         self.__dict__.update(values)
 
     def save(self, ignore_permissions=False):
-        if self.smtp_server == 'reject.test':
-            raise RuntimeError('SMTP login failed with ' + self.password)
+        # validate() tests the SMTP login of an account that sends; an account
+        # seeded with smtp_dead has a password that no longer works.
+        if self.smtp_server == 'reject.test' or (self.smtp_dead and self.enable_outgoing):
+            raise RuntimeError('SMTP login failed with ' + (self.password or 'its stored password'))
         self.name = self.email_account_name
         db.rows[self.name] = {k: v for k, v in self.__dict__.items() if k != 'password'}
+        # EmailAccount.on_update -> there_must_be_only_one_default(): every other
+        # default outgoing account is loaded, un-defaulted and saved again.
+        if self.default_outgoing:
+            for other in [r for n, r in db.rows.items() if n != self.name and r.get('default_outgoing')]:
+                doc = Doc(dict(other))
+                doc.default_outgoing = 0
+                doc.save()
 
 def get_doc(doctype, name):
     return Doc(dict(db.rows[name]))
@@ -108,6 +117,10 @@ class DB:
     def commit(self):
         with open(os.path.join(_site, 'accounts.json'), 'w') as f:
             json.dump(self.rows, f)
+
+    def rollback(self):
+        with open(os.path.join(_site, 'accounts.json')) as f:
+            self.rows = json.load(f)
 
 db = DB()
 """
@@ -367,6 +380,39 @@ class FrappeProgramTest(Harness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.accounts()["Acme Traders"]["enable_outgoing"], 0)
         self.assertEqual(self.accounts()["Murzak POS"]["default_outgoing"], 1)
+
+    def test_a_retired_account_whose_password_is_dead_does_not_block_the_save(self):
+        """Finding I1: Frappe saves every other default account again when a default
+        one is saved, testing its SMTP login. The account being retired is taken out
+        of that first, so a dead password on it cannot fail the write."""
+        dead = {**account("Acme Traders", "accounts@acme.co.ke", default=1), "smtp_dead": 1}
+        mine = account("My Gmail", "me@gmail.com")
+        for mode in ("shared", "sender"):
+            with self.subTest(mode=mode):
+                self.seed(SITE, dead, mine)
+                if mode == "shared":
+                    r = self.run_script(SITE, env={**self.stub, **self.shared_env(),
+                                                   "SENDER_RETIRE_ACCOUNT": "Acme Traders"})
+                    new = "Murzak POS"
+                else:
+                    r = self.sender(SENDER_NAME="Acme Ltd", SENDER_RETIRE_ACCOUNT="Acme Traders")
+                    new = "Acme Ltd"
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = self.accounts()
+                self.assertEqual(got["Acme Traders"], {**dead, "enable_outgoing": 0, "default_outgoing": 0})
+                self.assertEqual((got[new]["enable_outgoing"], got[new]["default_outgoing"]), (1, 1))
+                self.assertEqual(got["My Gmail"], mine)
+
+    def test_only_the_named_account_is_taken_out_and_a_failed_save_keeps_it(self):
+        """Another default account is left to Frappe: if its login fails, the write
+        fails and the retired account's change is rolled back with it."""
+        retiring = account("Acme Traders", "accounts@acme.co.ke", default=1)
+        other = {**account("Other", "other@x.test", default=1), "smtp_dead": 1}
+        self.seed(SITE, retiring, other)
+        r = self.run_script(SITE, env={**self.stub, **self.shared_env(),
+                                       "SENDER_RETIRE_ACCOUNT": "Acme Traders"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.accounts(), {"Acme Traders": retiring, "Other": other})
 
     def test_rejected_sender_exits_1_keeps_the_old_account_and_hides_the_password(self):
         shared = account("Murzak POS", "no-reply@murzaktech.tech", default=1)

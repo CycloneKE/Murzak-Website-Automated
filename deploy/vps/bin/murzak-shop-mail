@@ -40,7 +40,9 @@
 # It refuses to touch an account of that name which has a different address.
 #
 # BOTH WRITING MODES: SENDER_RETIRE_ACCOUNT=<account name> (optional) stops that
-# one account sending, once the new one has saved.
+# one account sending. It is switched off just before the new one saves, in the
+# same uncommitted change, so a password on it that no longer works cannot fail
+# the save; if the save fails, the account is left as it was.
 #
 # The password goes to the bench user on STDIN, not in sudo's environment: sudo
 # logs ENV= for every command it runs, which is how secrets reached the journal
@@ -264,13 +266,23 @@ try:
         'track_email_status': 0,
     })
     doc.password = os.environ['SMTP_PW']
-    # save() opens a real SMTP connection (Email Account.validate_smtp_conn),
-    # so a bad host, login or key raises here.
-    doc.save(ignore_permissions=True)
     retire = (e.get('SHOP_RETIRE_ACCOUNT') or '').strip()
     # Account names compare without case in MariaDB: never retire the new one.
-    if retire and retire.lower() != doc.name.lower() and frappe.db.exists('Email Account', retire):
+    if retire and retire.lower() != name.strip().lower() and frappe.db.exists('Email Account', retire):
+        # Before the save, and not committed. Saving a default account makes Frappe
+        # load every other default outgoing account and save it again, which tests
+        # its SMTP login with its stored password. The account being retired may
+        # hold a password that no longer works, so it is taken out of that first.
+        # Only this one account: any other is left to Frappe. If the save fails,
+        # the rollback below undoes this too.
         frappe.db.set_value('Email Account', retire, {'enable_outgoing': 0, 'default_outgoing': 0})
+    try:
+        # save() opens a real SMTP connection (Email Account.validate_smtp_conn),
+        # so a bad host, login or key raises here.
+        doc.save(ignore_permissions=True)
+    except BaseException:
+        frappe.db.rollback()
+        raise
     frappe.db.commit()
     print(json.dumps({'state': 'applied', 'account': name}))
 finally:
