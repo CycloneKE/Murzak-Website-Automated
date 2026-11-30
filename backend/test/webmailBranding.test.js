@@ -19,6 +19,7 @@ delete process.env.BULWARK_MERGE_MS;
 delete process.env.BULWARK_KEEP_ADDRESSES;
 delete process.env.WEBMAIL_TARGET;
 
+const { isDeepStrictEqual: same } = require("util");
 const mod = require("../services/email/webmailBranding");
 const { buildBranding, loadActiveClients, enqueueDomain, mergeWindowMs } = mod;
 const { ORDER_DOCTYPE } = require("../services/checkout/orderStore");
@@ -40,7 +41,8 @@ function fakeTime() {
 /** Fake Coolify: an in-memory env list plus call recorders. */
 function fakeCoolify(initialEnvs = [], { restartFailures = 0 } = {}) {
   const state = {
-    envs: initialEnvs.map((e, i) => ({ uuid: `env-${i}`, key: e.key, value: e.value })),
+    envs: initialEnvs.map((e, i) => ({ uuid: `env-${i}`, ...e })),
+    payloads: [],
     created: [],
     updated: [],
     restarts: 0,
@@ -59,7 +61,9 @@ function fakeCoolify(initialEnvs = [], { restartFailures = 0 } = {}) {
         state.created.push(key);
         state.envs.push({ uuid: `env-${state.envs.length}`, key, value });
       },
-      async updateEnv(uuid, { key, value }) {
+      async updateEnv(uuid, payload) {
+        const { key, value } = payload;
+        state.payloads.push(payload);
         state.updated.push(key);
         const row = state.envs.find((e) => e.key === key);
         row.value = value;
@@ -126,7 +130,15 @@ function makeDeps({ envs = [], activeClients = [], fetchOpts, extra = {}, restar
   return { deps, cool, fetchCalls: f.calls, sleeps: t.sleeps };
 }
 
-const storedBranding = (clients) => JSON.stringify(clients.map((c) => ({ domain: c.domain, title: c.title })));
+/** A DOMAIN_BRANDING entry in the shape Bulwark reads (lib/admin/domain-branding.ts). */
+const entryFor = (c) => ({ host: `webmail.${c.domain}`, appName: c.title, loginCompanyName: c.title, loginWebsiteUrl: `https://${c.domain}` });
+const storedBranding = (clients) => JSON.stringify(clients.map(entryFor));
+const brandingOf = (cool) => JSON.parse(cool.state.envs.find((e) => e.key === BRANDING_KEY).value);
+const hostsOf = (cool) => brandingOf(cool).map((e) => e.host);
+const addressesOf = (cool) => (cool.state.addressWrites[0] || "").split(",");
+// The entry found on the live server on 2026-11-30: added by hand, not a customer order.
+const HAND = { host: "test.cloud.murzaktech.tech", appName: "Test Client Mail", loginCompanyName: "Test Client Ltd", loginWebsiteUrl: "https://murzaktech.tech" };
+const run = async (rec, deps) => { try { return { res: await enqueueDomain(null, rec, deps) }; } catch (err) { return { err }; } };
 
 (async () => {
   section("buildBranding: addresses and branding for two clients");
@@ -138,8 +150,12 @@ const storedBranding = (clients) => JSON.stringify(clients.map((c) => ({ domain:
     ok(b.addresses === "webmail.alpha.co.ke,webmail.beta.co.ke", "addresses are webmail.<domain>, sorted by domain");
     const parsed = JSON.parse(b.brandingJson);
     ok(Array.isArray(parsed) && parsed.length === 2, "brandingJson holds both clients");
-    ok(parsed.some((c) => c.domain === "beta.co.ke" && c.title === "Beta Ltd" && c.logoUrl), "brandingJson keeps title and logoUrl");
-    ok(!parsed.some((c) => c.logoUrl === undefined && "logoUrl" in c), "absent logoUrl is omitted, not null");
+    const logo = "https://beta.co.ke/logo.png";
+    ok(same(parsed.find((c) => c.host === "webmail.beta.co.ke"), {
+      ...entryFor({ domain: "beta.co.ke", title: "Beta Ltd" }),
+      appLogoLightUrl: logo, appLogoDarkUrl: logo, loginLogoLightUrl: logo, loginLogoDarkUrl: logo,
+    }), "an entry carries the keys Bulwark reads: host, names, website and the four logos");
+    ok(same(parsed.find((c) => c.host === "webmail.alpha.co.ke"), entryFor({ domain: "alpha.co.ke", title: "Alpha Ltd" })), "no logo: no logo keys at all");
   }
 
   section("buildBranding: stable regardless of input order, deduped");
@@ -231,56 +247,75 @@ const storedBranding = (clients) => JSON.stringify(clients.map((c) => ({ domain:
     }
   }
 
-  section("enqueueDomain: refuses to shrink when loadActiveClients returns [] but env has entries");
+  section("enqueueDomain: an entry added by hand is kept exactly, with its address");
   {
-    const stored = [{ domain: "keep.co.ke", title: "Keep" }, { domain: "also.co.ke", title: "Also" }];
-    const { deps, cool } = makeDeps({
-      envs: [{ key: BRANDING_KEY, value: storedBranding(stored) }],
-      activeClients: [],
-    });
-    let err = null;
-    try { await enqueueDomain(null, { domain: "new.co.ke", title: "New" }, deps); } catch (e) { err = e; }
-    ok(err && /refusing to shrink branding/.test(err.message), "rejects with 'refusing to shrink branding'");
-    ok(cool.state.restarts === 0 && cool.state.addressWrites.length === 0, "no restart and no address write");
-    ok(cool.state.created.length === 0 && cool.state.updated.length === 0, "no env write");
+    const { deps, cool } = makeDeps({ envs: [{ key: BRANDING_KEY, value: JSON.stringify([HAND]) }], activeClients: [] });
+    const { err } = await run({ domain: "new.co.ke", title: "New" }, deps);
+    ok(!err, "the first order is not blocked by the existing entry");
+    const list = brandingOf(cool);
+    ok(list.length === 2 && same(list[0], HAND), "the existing entry is first and unchanged");
+    ok(same(list[1], entryFor({ domain: "new.co.ke", title: "New" })), "the new client is appended");
+    const addr = addressesOf(cool);
+    ok(["test.cloud.murzaktech.tech", "webmail.cloud.murzaktech.tech", "webmail.new.co.ke"].every((a) => addr.includes(a)), "its address stays on the service without BULWARK_KEEP_ADDRESSES");
   }
 
-  section("enqueueDomain: refuses when the resulting list is shorter than stored");
+  section("enqueueDomain: stored clients missing from loadActiveClients are kept");
   {
     const stored = [{ domain: "a.co.ke", title: "A" }, { domain: "b.co.ke", title: "B" }, { domain: "c.co.ke", title: "C" }];
     const { deps, cool } = makeDeps({
       envs: [{ key: BRANDING_KEY, value: storedBranding(stored) }],
       activeClients: [{ domain: "a.co.ke", title: "A" }],
     });
-    let err = null;
-    try { await enqueueDomain(null, { domain: "d.co.ke", title: "D" }, deps); } catch (e) { err = e; }
-    ok(err && /refusing to shrink branding/.test(err.message), "shorter list is refused");
-    ok(cool.state.restarts === 0 && cool.state.addressWrites.length === 0 && cool.state.updated.length === 0 && cool.state.created.length === 0, "nothing written");
+    const results = await Promise.all([run({ domain: "d.co.ke", title: "D" }, deps), run({ domain: "e.co.ke", title: "E" }, deps)]);
+    ok(results.every((r) => !r.err) && cool.state.restarts === 1, "both new orders go through in one restart");
+    const want = ["a", "b", "c", "d", "e"].map((x) => `webmail.${x}.co.ke`);
+    ok(!results[0].err && same(hostsOf(cool), want), "all five entries are written");
+    ok(want.every((a) => addressesOf(cool).includes(a)), "all five addresses are written");
   }
 
-  section("enqueueDomain: refuses when a stored domain would be dropped");
+  section("enqueueDomain: a client's own entry is updated in place and keeps hand-added keys");
   {
-    const stored = [{ domain: "a.co.ke", title: "A" }, { domain: "b.co.ke", title: "B" }];
-    const { deps, cool } = makeDeps({
-      envs: [{ key: BRANDING_KEY, value: storedBranding(stored) }],
-      activeClients: [{ domain: "a.co.ke", title: "A" }],
-    });
-    let err = null;
-    try { await enqueueDomain(null, { domain: "c.co.ke", title: "C" }, deps); } catch (e) { err = e; }
-    ok(err && /refusing to shrink branding/.test(err.message), "same-length swap that drops B is refused");
-    ok(cool.state.restarts === 0, "no restart");
+    const stored = [{ host: "Webmail.A.co.ke.", appName: "Old name", helpUrl: "https://help.a.co.ke", palette: { light: { primary: "#000000" } } }];
+    const { deps, cool } = makeDeps({ envs: [{ key: BRANDING_KEY, value: JSON.stringify(stored) }], activeClients: [] });
+    const { err } = await run({ domain: "a.co.ke", title: "New name" }, deps);
+    const list = err ? [] : brandingOf(cool);
+    ok(list.length === 1, "hosts are matched as Bulwark matches them (case, trailing dot): no duplicate");
+    ok(list[0]?.host === "webmail.a.co.ke" && list[0]?.appName === "New name", "our fields are updated");
+    ok(list[0]?.helpUrl === "https://help.a.co.ke" && same(list[0]?.palette, stored[0].palette), "hand-added keys survive");
+    ok(addressesOf(cool).filter((a) => a === "webmail.a.co.ke").length === 1, "address listed once");
+  }
+
+  section("enqueueDomain: entries Bulwark would ignore are kept and are not sent as addresses");
+  {
+    const odd = [{ domain: "legacy.co.ke", title: "Legacy" }, { host: "*.wild.example.com", appName: "Wild" }, "junk"];
+    const { deps, cool } = makeDeps({ envs: [{ key: BRANDING_KEY, value: JSON.stringify(odd) }], activeClients: [] });
+    const { err } = await run({ domain: "n.co.ke", title: "N" }, deps);
+    ok(!err && same(brandingOf(cool).slice(0, 3), odd), "all three are written back unchanged");
+    ok(!addressesOf(cool).some((a) => a.includes("*") || a.includes("legacy") || a === "junk"), "no wildcard or host-less entry becomes an address");
+  }
+
+  section("enqueueDomain: a value Coolify hides is never overwritten");
+  {
+    const { deps, cool } = makeDeps({ envs: [{ key: BRANDING_KEY, value: null, valueHidden: true }], activeClients: [] });
+    const { err } = await run({ domain: "x.co.ke", title: "X" }, deps);
+    ok(!!err && /hides DOMAIN_BRANDING/.test(err.message), "rejects, naming the hidden value");
+    ok(cool.state.restarts === 0 && cool.state.updated.length === 0 && cool.state.addressWrites.length === 0, "nothing written");
+  }
+
+  section("enqueueDomain: the variable's Coolify flags are preserved");
+  {
+    const { deps, cool } = makeDeps({ envs: [{ key: BRANDING_KEY, value: "[]", isLiteral: true, isBuildTime: true }], activeClients: [] });
+    await run({ domain: "flags.co.ke", title: "Flags" }, deps);
+    const p = cool.state.payloads.find((x) => x.key === BRANDING_KEY);
+    ok(p?.isLiteral === true && p?.isBuildTime === true, "update sends the existing literal and build-time flags back");
   }
 
   section("enqueueDomain: unreadable stored branding is never overwritten");
-  {
-    const { deps, cool } = makeDeps({
-      envs: [{ key: BRANDING_KEY, value: "{not json" }],
-      activeClients: [],
-    });
-    let err = null;
-    try { await enqueueDomain(null, { domain: "x.co.ke", title: "X" }, deps); } catch (e) { err = e; }
-    ok(err && /refusing to shrink branding/.test(err.message), "unparseable stored value is refused");
-    ok(cool.state.restarts === 0 && cool.state.updated.length === 0, "nothing written");
+  for (const [label, value] of [["unparseable", "{not json"], ["not a list", '{"host":"a.co.ke"}']]) {
+    const { deps, cool } = makeDeps({ envs: [{ key: BRANDING_KEY, value }], activeClients: [] });
+    const { err } = await run({ domain: "x.co.ke", title: "X" }, deps);
+    ok(!!err && /refusing to overwrite/.test(err.message), `${label} stored value is refused`);
+    ok(cool.state.restarts === 0 && cool.state.updated.length === 0 && cool.state.addressWrites.length === 0, `${label}: nothing written`);
   }
 
   section("enqueueDomain: same domain twice does not duplicate");
@@ -335,21 +370,6 @@ const storedBranding = (clients) => JSON.stringify(clients.map((c) => ({ domain:
     const again = await enqueueDomain(null, { domain: "flaky.co.ke", title: "Flaky" }, deps);
     ok(again.restarted === false, "normal repeat after success does not restart");
     ok(cool.state.restartAttempts === 2, "no extra restart attempt on the repeat");
-  }
-
-  section("ordering guard: other stored domains missing from loadActiveClients still refuse");
-  {
-    const stored = [{ domain: "a.co.ke", title: "A" }, { domain: "b.co.ke", title: "B" }, { domain: "c.co.ke", title: "C" }];
-    const { deps, cool } = makeDeps({
-      envs: [{ key: BRANDING_KEY, value: storedBranding(stored) }],
-      activeClients: [{ domain: "a.co.ke", title: "A" }],
-    });
-    const results = await Promise.allSettled([
-      enqueueDomain(null, { domain: "d.co.ke", title: "D" }, deps),
-      enqueueDomain(null, { domain: "e.co.ke", title: "E" }, deps),
-    ]);
-    ok(results.every((r) => r.status === "rejected" && /refusing to shrink branding/.test(r.reason.message)), "both explicit new domains are refused");
-    ok(cool.state.restartAttempts === 0 && cool.state.addressWrites.length === 0, "nothing written");
   }
 
   section("cert poll runs outside the lock: a second batch's env write is not delayed");
