@@ -938,6 +938,41 @@ const deps = {
     ok(!!res.invoiceDocName, "domain purchase succeeds even with the node completely committed");
   }
 
+  section("SIZE CHECK — an account already over the per-order cap");
+  {
+    // The shape found live on 2026-11-30: existing services alone exceed the cap,
+    // so a mail order (no RAM, no disk) was refused as "needs dedicated capacity".
+    const overCap = () => makeClient({
+      account: {
+        plan: "Business",
+        selected_services: ["biz-scalable-webapp", "starter-app-hosting", "starter-web-hosting"]
+          .map((service_id) => ({ service_id, status: "Active" })),
+      },
+    });
+    const buy = (client, services) => createAddonInvoice({ client, webAccountName: "acct-1", deps, services });
+
+    for (const [label, services] of [
+      ["a mail plan", [{ serviceId: "mail-starter" }]],
+      ["a domain", [{ serviceId: "domain-com", domainChoice: "example.com" }]],
+    ]) {
+      const client = overCap();
+      let res = null;
+      let err = null;
+      try { res = await buy(client, services); } catch (e) { err = e; }
+      ok(!err && !!res?.invoiceDocName, `can still buy ${label}, which takes no capacity (${err ? err.message : "invoiced"})`);
+    }
+
+    for (const [label, services] of [
+      ["a database (RAM and disk)", [{ serviceId: "starter-db-light" }]],
+      ["storage (disk only)", [{ serviceId: "starter-storage" }]],
+      ["a mail plan bundled with a database", [{ serviceId: "mail-starter" }, { serviceId: "starter-db-light" }]],
+    ]) {
+      const client = overCap();
+      await throws(() => buy(client, services), 422, `still refused: ${label}`);
+      ok(client.posts.length === 0, `no invoice for ${label}`);
+    }
+  }
+
   section("SETUP FEES — renewals must never re-charge setup");
   {
     const { sumSelectedServicesMonthlyKes } = require("../services/provisioning/catalog");
