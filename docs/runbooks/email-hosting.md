@@ -289,6 +289,9 @@ and self-made samples, not from the real servers.
       (could not be checked on the Windows development host).
 - [ ] Quiesce/resume commands set, or the Stalwart-native export used, so the
       backup is consistent.
+- [ ] **Webmail publisher installed** (`deploy/vps/README.md`, "Customer webmail
+      addresses"). Without it `webmail.<customer domain>` does not open and orders
+      never go live.
 - [ ] **Outbound port 25** works from the VPS (`nc -vz -w 10 gmail-smtp-in.l.google.com 25`).
 - [ ] **PTR (reverse DNS)** of the VPS IP points at `MAIL_HOST`, and `MAIL_HOST`
       resolves back to the same IP.
@@ -322,6 +325,8 @@ and self-made samples, not from the real servers.
 - **The address list is replaced on each branding write** with `WEBMAIL_TARGET`,
   `BULWARK_KEEP_ADDRESSES` and the host of every branding entry. Any other address
   on the Bulwark service (including Coolify's generated `sslip.io` one) is dropped.
+- **Webmail names behind a DNS proxy are not published**, and neither is a name
+  whose domain another site on the server uses; staff publish those by hand.
 - **Backup prune glob** `stalwart-*.tar.gz` is not anchored to the stamp format; a
   hand-placed file with that name older than the retention would be deleted.
 - **No alerting** for a failed backup or a full disk. Watch the systemd unit and

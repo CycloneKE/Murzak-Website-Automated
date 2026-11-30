@@ -1,0 +1,21 @@
+[Unit]
+Description=Give customer webmail addresses a certificate and a web server entry
+Documentation=https://github.com/CycloneKE/murzaktech.com/blob/master/deploy/vps/README.md
+After=docker.service network-online.target nginx.service
+Wants=docker.service network-online.target
+
+[Service]
+Type=oneshot
+# Holds MURZAK_WEBMAIL_CONTAINER and MURZAK_PUBLIC_IPS. No secrets.
+EnvironmentFile=/etc/murzak/webmail-vhost.env
+# flock -n: a run never overlaps another, or a --remove typed under the same lock.
+ExecStart=/usr/bin/flock -n /run/murzak-webmail-vhost.lock /usr/local/bin/murzak-webmail-vhost
+
+# At most five certificate requests a run, each limited to 5 minutes.
+TimeoutStartSec=1800
+
+# Needs root: writes /etc/nginx, reloads nginx, runs certbot and reads docker.
+User=root
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true

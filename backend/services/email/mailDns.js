@@ -176,10 +176,11 @@ async function verifyRecords(domain, records, { resolver = dns.promises } = {}) 
       const isDkim = /_domainkey/i.test(rec.name);
       if (isSpf) {
         // Order-, whitespace- and extra-include-insensitive: every required token must appear.
+        // "-all" is stricter than the "~all" asked for (Stalwart publishes it), so it counts.
         const need = tokens(rec.value);
         const hit = answers.some((txt) => {
           const have = tokens(txt);
-          return need.every((t) => have.includes(t));
+          return need.every((t) => have.includes(t) || (t === "~all" && have.includes("-all")));
         });
         if (!hit) miss("SPF", code);
       } else if (isDmarc) {
