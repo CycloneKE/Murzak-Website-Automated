@@ -10,6 +10,7 @@ const { getServiceMeta, CAPACITY } = require("./provisioning/catalog");
 // Safe at top level: capacity.js requires only ./catalog (a leaf), unlike
 // provisioningService below which is required lazily to avoid a cycle.
 const { effectiveFootprint } = require("./provisioning/capacity");
+const { assertDiskHasRoom } = require("./diskSpace");
 
 // Cap precedence: env override → catalog snapshot (single source of truth,
 // generated from serviceCatalog.ts) → hardcoded fallback. Reading the snapshot
@@ -75,6 +76,8 @@ function assertOrderWithinCapacity(selectedServices = []) {
  * math), so the register / plan-selection / add-on paths could each sell the
  * same 6.25GB indefinitely. This is the assertion they all share.
  *
+ * Disk is gated first, on the space really free on the server (diskSpace.js).
+ *
  * Fails CLOSED when the fleet state can't be read: an unreachable Frappe means
  * "unknown", not "empty", and treating it as empty turns an outage into an
  * oversell. Zero-footprint products (domains) skip the gate entirely — they
@@ -87,8 +90,9 @@ function assertOrderWithinCapacity(selectedServices = []) {
  * module is required from addonInvoiceService which that graph can reach.
  */
 async function assertFleetHasHeadroom({ client, selectedServices = [] }) {
-  const { ramMb } = orderFootprint(selectedServices);
-  if (!(ramMb > 0)) return; // zero-footprint purchase — nothing to reserve
+  const { ramMb, diskGb } = orderFootprint(selectedServices);
+  await assertDiskHasRoom(diskGb); // no-op when the purchase uses no disk
+  if (!(ramMb > 0)) return; // no memory to reserve
 
   const { getReservedRamMb } = require("./provisioning/provisioningService");
   const { thresholdMb } = require("./provisioning/capacity");
