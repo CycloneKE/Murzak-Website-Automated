@@ -15,7 +15,7 @@ const {
   accountHasNonDomainPaidService,
   invoiceRowsIncludeNonDomainService,
 } = require("./addonEligibility");
-const { assertOrderWithinCapacity, assertFleetHasHeadroom } = require("./orderCapacity");
+const { orderFootprint, assertOrderWithinCapacity, assertFleetHasHeadroom } = require("./orderCapacity");
 const { daysRemainingInTerm, proRatedAddonKes } = require("./billingTerm");
 const { getCurrentBillingTerm } = require("./checkoutBillingTerm");
 
@@ -302,11 +302,16 @@ async function createAddonInvoice({ client, webAccountName, services, deps, merg
 
   // Capacity guard: an add-on adds to what the tenant already runs, so check
   // the EXISTING active services + the new order — not the order alone — or a
-  // tenant could split an over-capacity build across two requests.
+  // tenant could split an over-capacity build across two requests. A purchase
+  // that takes no RAM and no disk (mail, a domain) cannot make the build bigger,
+  // so an account already over the cap can still buy it.
   const existingSelection = asArray(record?.[WEB_ACCOUNT_SERVICES_FIELD])
     .map((r) => ({ serviceId: r?.[CHILD_SERVICE_ID_FIELD] }))
     .filter((s) => s.serviceId);
-  assertOrderWithinCapacity([...existingSelection, ...norm]);
+  const added = orderFootprint(norm);
+  if (added.ramMb > 0 || added.diskGb > 0) {
+    assertOrderWithinCapacity([...existingSelection, ...norm]);
+  }
 
   // ...and the fleet-level question the per-order cap never asks: is there
   // room left on the box at all? Only the NEW services are weighed — whatever
