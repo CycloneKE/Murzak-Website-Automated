@@ -1294,3 +1294,89 @@ sudo murzak-mail-guard pause ADDRESS --reason "why"
 
 To install a newer version, repeat steps 1 to 3 (the settings file and state are
 kept), then `sudo murzak-mail-guard run; echo "exit $?"`.
+
+## Customer webmail addresses (`webmail.<customer domain>`)
+
+nginx owns ports 80 and 443 here and has no entry for a customer's webmail name,
+so without this their webmail does not open and their mail order never goes live.
+`murzak-webmail-vhost` runs every 2 minutes: it reads the addresses Coolify routes
+to the webmail (Bulwark) service and, for each `webmail.<domain>` outside
+`murzaktech.tech` and `murzaktech.com`, gets a Let's Encrypt certificate and writes
+`/etc/nginx/sites-enabled/webmail-<host>`.
+
+It publishes a name only when:
+
+- every address its DNS returns is one of this server's, and
+- no other site on this server uses that name or its domain.
+
+A name behind a DNS proxy (for example Cloudflare with the proxy switched on) does
+not resolve to this server, so it is never published. A failed certificate request
+is retried after an hour, and at most 5 are requested per run. If nginx rejects an
+entry, the previous state is put back. It never removes an entry by itself.
+
+### Install
+
+From the repository root on your PC (PowerShell):
+
+```powershell
+$key = "$HOME\.ssh\murzak_vps"; $vps = "ubuntu@187.124.217.78"
+ssh -i $key $vps "mkdir -p webmail-vhost"
+scp -i $key deploy/vps/bin/murzak-webmail-vhost deploy/vps/systemd/murzak-webmail-vhost.service deploy/vps/systemd/murzak-webmail-vhost.timer "${vps}:webmail-vhost/"
+ssh -i $key $vps
+```
+
+On the server:
+
+```bash
+cd ~/webmail-vhost
+sudo install -m 0755 murzak-webmail-vhost /usr/local/bin/
+sudo install -m 0644 murzak-webmail-vhost.service murzak-webmail-vhost.timer /etc/systemd/system/
+sudo install -d -m 0700 /etc/murzak
+IPV6=$(ip -6 -o addr show dev eth0 scope global | awk '{print $4}' | cut -d/ -f1 | head -n 1)
+printf '%s\n' \
+  'MURZAK_WEBMAIL_CONTAINER=bulwark-o62w0u2qlcwbhtxfosd7kyf1' \
+  "MURZAK_PUBLIC_IPS=187.124.217.78,$IPV6" \
+  | sudo tee /etc/murzak/webmail-vhost.env
+sudo systemctl daemon-reload
+```
+
+Check it changes nothing yet. With no customer webmail names it prints
+`no customer webmail addresses are routed to the webmail service`:
+
+```bash
+sudo sh -c 'set -a; . /etc/murzak/webmail-vhost.env; murzak-webmail-vhost --dry-run'
+```
+
+Then switch it on and look at the first run:
+
+```bash
+sudo systemctl enable --now murzak-webmail-vhost.timer
+sudo systemctl start murzak-webmail-vhost.service
+sudo journalctl -u murzak-webmail-vhost.service -n 30 --no-pager
+```
+
+A failed run shows the unit as failed and says which name and why.
+
+### Removing a customer's webmail address
+
+First remove the address (and its `DOMAIN_BRANDING` entry) from the webmail
+service in Coolify and restart that service, or the next run publishes it again.
+Then:
+
+```bash
+sudo flock /run/murzak-webmail-vhost.lock murzak-webmail-vhost --remove webmail.example.com
+```
+
+### Switching it off
+
+```bash
+sudo systemctl disable --now murzak-webmail-vhost.timer
+```
+
+Entries already written stay and keep working; remove them one by one as above.
+
+### Tests
+
+```bash
+python deploy/vps/test/webmail_vhost_test.py -v
+```

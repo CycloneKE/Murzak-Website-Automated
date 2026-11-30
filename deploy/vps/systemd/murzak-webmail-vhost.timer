@@ -1,0 +1,13 @@
+[Unit]
+Description=Publish new customer webmail addresses every 2 minutes
+Documentation=https://github.com/CycloneKE/murzaktech.com/blob/master/deploy/vps/README.md
+
+[Timer]
+# A new mail order waits for its webmail address to answer over https, so this
+# runs often. A run with nothing to do only reads.
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

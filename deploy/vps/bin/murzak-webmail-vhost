@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""murzak-webmail-vhost: give each customer's webmail address a certificate and a
+web server entry.
+
+nginx owns ports 80/443 on the server and knows nothing about
+webmail.<customer domain>. This reads the addresses Coolify routes to the webmail
+service and publishes the ones that are missing. It never removes anything by
+itself. Stdlib only.
+
+  murzak-webmail-vhost                 publish what is missing
+  murzak-webmail-vhost --dry-run       say what would happen, change nothing
+  murzak-webmail-vhost --remove HOST   unpublish one address and delete its certificate
+
+Settings (environment, see /etc/murzak/webmail-vhost.env):
+  MURZAK_WEBMAIL_CONTAINER   coolify.name label of the webmail container
+  MURZAK_PUBLIC_IPS          this server's public addresses, comma separated
+
+Exit codes: 0 ok (including "waiting for DNS"), 1 something failed, 2 bad
+settings or input.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import pathlib
+import re
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+MARKER = "# Managed by murzak-webmail-vhost."
+# Names under these are already served by the wildcard entries.
+OWN_DOMAINS = ("murzaktech.tech", "murzaktech.com")
+# webmail.<at least a two-label domain>. Anything else never reaches a file or certbot.
+HOST_RE = re.compile(r"webmail(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,}")
+# Let's Encrypt allows few failed attempts an hour, so a failed name waits this long.
+RETRY_AFTER_S = 3600
+MAX_NEW_CERTS = 5
+
+
+@dataclass
+class Paths:
+    sites_enabled: pathlib.Path = pathlib.Path("/etc/nginx/sites-enabled")
+    letsencrypt_live: pathlib.Path = pathlib.Path("/etc/letsencrypt/live")
+    webroot: pathlib.Path = pathlib.Path("/var/www/certbot")
+    state_dir: pathlib.Path = pathlib.Path("/var/lib/murzak/webmail-vhost")
+
+
+class Failure(Exception):
+    pass
+
+
+def say(message):
+    print(f"murzak-webmail-vhost: {message}")
+
+
+def run_command(cmd, timeout=60):
+    """(exit code, output). Output is stdout, plus stderr when the command failed."""
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return 127, f"{cmd[0]}: {err}"
+    return done.returncode, done.stdout if done.returncode == 0 else done.stdout + done.stderr
+
+
+def resolve_host(host):
+    try:
+        return {info[4][0] for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)}
+    except OSError:
+        return set()
+
+
+def routed_hosts(label_text):
+    """The customer webmail names in the container's Traefik router rules."""
+    hosts = set()
+    for line in label_text.splitlines():
+        if ".rule=" not in line:
+            continue
+        for raw in re.findall(r"Host\(`([^`]*)`\)", line):
+            host = raw.lower()
+            if len(host) > 253 or not HOST_RE.fullmatch(host):
+                continue
+            if any(host.endswith("." + own) for own in OWN_DOMAINS):
+                continue
+            hosts.add(host)
+    return sorted(hosts)
+
+
+def other_server_names(dump):
+    """Every server_name in `nginx -T` output, except in files this script wrote."""
+    names = set()
+    for section in re.split(r"(?m)^# configuration file ", dump):
+        body = section.partition("\n")[2]
+        if body.lstrip().startswith(MARKER):
+            continue
+        body = re.sub(r"(?m)#.*$", "", body)
+        for found in re.finditer(r"(?<![\w$])server_name\s+([^;]+);", body):
+            names.update(token.strip("\"'").lower() for token in found.group(1).split())
+    return names
+
+
+def clashing_name(host, names):
+    """A name of another site that covers this host or shares its domain, else None."""
+    domain = host.split(".", 1)[1]
+    for name in sorted(names):
+        if name == "_" or name.startswith("~"):
+            continue
+        bare = name.removeprefix("*").removeprefix(".")
+        wildcard_covers = bare != name and host.endswith("." + bare)
+        if name == host or bare == domain or bare.endswith("." + domain) or wildcard_covers:
+            return name
+    return None
+
+
+def entry_text(host, paths, with_https):
+    text = f"""{MARKER} Do not edit: the next run rewrites it.
+# Host: {host}
+server {{
+    listen 80;
+    listen [::]:80;
+    server_name {host};
+
+    location ^~ /.well-known/acme-challenge/ {{
+        root {paths.webroot};
+        default_type "text/plain";
+        try_files $uri =404;
+    }}
+    location / {{ return 301 https://$host$request_uri; }}
+}}
+"""
+    if not with_https:
+        return text
+    live = f"{paths.letsencrypt_live}/{host}"
+    # The same proxy settings as the entry that already serves the shared webmail address.
+    return text + f"""
+server {{
+    listen      443 ssl http2;
+    listen      [::]:443 ssl http2;
+    server_name {host};
+
+    ssl_certificate     {live}/fullchain.pem;
+    ssl_certificate_key {live}/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    client_max_body_size 256m;
+
+    location / {{
+        proxy_pass https://127.0.0.1:7443;
+        proxy_ssl_server_name on;
+        proxy_ssl_name $host;
+        proxy_ssl_verify off;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }}
+}}
+"""
+
+
+class Publisher:
+    def __init__(self, paths, run, resolve, now, public_ips=frozenset(), dry_run=False):
+        self.paths = paths
+        self.run = run
+        self.resolve = resolve
+        self.now = now
+        self.public_ips = public_ips
+        self.dry_run = dry_run
+        self.new_certs = 0
+
+    # ---- files and nginx -------------------------------------------------
+    def entry_path(self, host):
+        return self.paths.sites_enabled / f"webmail-{host}"
+
+    def current_entry(self, host):
+        """The entry's text, None when there is none. Refuses a file written by anyone else."""
+        path = self.entry_path(host)
+        if not path.exists():
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if not text.startswith(MARKER):
+            raise Failure(f"{path} was not written by this script; leaving it alone")
+        return text
+
+    def reload_nginx(self):
+        code, out = self.run(["nginx", "-t"])
+        if code:
+            raise Failure(f"nginx -t failed: {out.strip()}")
+        code, out = self.run(["systemctl", "reload", "nginx"])
+        if code:
+            raise Failure(f"nginx reload failed: {out.strip()}")
+
+    def install(self, host, text):
+        """Write the entry and load it. If nginx refuses, put back what was there."""
+        path = self.entry_path(host)
+        previous = self.current_entry(host)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        try:
+            self.reload_nginx()
+        except Failure:
+            if previous is None:
+                path.unlink()
+            else:
+                path.write_text(previous, encoding="utf-8", newline="\n")
+            raise
+
+    # ---- failed attempts --------------------------------------------------
+    def failures(self):
+        try:
+            data = json.loads((self.paths.state_dir / "failures.json").read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def remember(self, host, failed_at):
+        data = self.failures()
+        if failed_at is None:
+            if data.pop(host, None) is None:
+                return
+        else:
+            data[host] = failed_at
+        self.paths.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.paths.state_dir / "failures.json").write_text(json.dumps(data), encoding="utf-8")
+
+    # ---- publishing --------------------------------------------------------
+    def publish(self, host, other_names):
+        current = self.current_entry(host)
+        has_cert = (self.paths.letsencrypt_live / host / "fullchain.pem").exists()
+        if has_cert and current == entry_text(host, self.paths, True):
+            return
+        clash = clashing_name(host, other_names)
+        if clash:
+            say(f"skipping {host}: another site on this server uses {clash}; publish it by hand if that is intended")
+            return
+        found = {ipaddress.ip_address(a.split("%")[0]) for a in self.resolve(host)}
+        if not found or not found <= self.public_ips:
+            seen = ", ".join(sorted(str(a) for a in found)) or "no address"
+            say(f"waiting for {host}: DNS gives {seen}, not only this server")
+            return
+        if not has_cert:
+            if self.now() - self.failures().get(host, float("-inf")) < RETRY_AFTER_S:
+                say(f"waiting for {host}: its certificate failed less than an hour ago")
+                return
+            if self.new_certs >= MAX_NEW_CERTS:
+                say(f"leaving {host} for the next run: {MAX_NEW_CERTS} certificates asked for already")
+                return
+        if self.dry_run:
+            say(f"would publish {host}")
+            return
+        if not has_cert:
+            self.request_certificate(host)
+        self.install(host, entry_text(host, self.paths, True))
+        self.remember(host, None)
+        say(f"published https://{host}")
+
+    def request_certificate(self, host):
+        # The http entry must be live first: it serves the proof certbot writes.
+        self.install(host, entry_text(host, self.paths, False))
+        self.new_certs += 1
+        code, out = self.run([
+            "certbot", "certonly", "--webroot", "-w", str(self.paths.webroot),
+            "--cert-name", host, "-d", host, "--non-interactive", "--agree-tos",
+            "--keep-until-expiring", "--deploy-hook", "systemctl reload nginx",
+        ], timeout=300)
+        if code or not (self.paths.letsencrypt_live / host / "fullchain.pem").exists():
+            # A renewal running at the same moment says nothing about this name.
+            if "Another instance of Certbot" not in out:
+                self.remember(host, self.now())
+            self.entry_path(host).unlink()
+            self.reload_nginx()
+            raise Failure(f"certbot failed for {host}: {out.strip()[-600:]}")
+
+    def publish_all(self, container):
+        code, out = self.run(["docker", "ps", "-q", "--filter", f"label=coolify.name={container}"])
+        ids = out.split()
+        if code or not ids:
+            raise Failure(f"no running container labelled coolify.name={container}")
+        code, labels = self.run([
+            "docker", "inspect", "--format",
+            "{{range $k, $v := .Config.Labels}}{{$k}}={{$v}}{{println}}{{end}}", *ids,
+        ])
+        if code:
+            raise Failure(f"docker inspect failed: {labels.strip()}")
+        code, dump = self.run(["nginx", "-T"])
+        if code:
+            raise Failure("nginx -T failed, so other sites cannot be checked; nothing changed")
+        other_names = other_server_names(dump)
+        hosts = routed_hosts(labels)
+        if self.dry_run and not hosts:
+            say("no customer webmail addresses are routed to the webmail service")
+        failed = False
+        for host in hosts:
+            try:
+                self.publish(host, other_names)
+            except (Failure, OSError) as err:
+                say(f"FAILED {host}: {err}")
+                failed = True
+        return 1 if failed else 0
+
+    def remove(self, host):
+        if not HOST_RE.fullmatch(host):
+            say(f"refusing {host!r}: not a webmail address")
+            return 2
+        try:
+            current = self.current_entry(host)
+        except Failure as err:
+            say(str(err))
+            return 2
+        if current is None:
+            say(f"{host} is not published by this script")
+            return 2
+        self.entry_path(host).unlink()
+        self.reload_nginx()
+        code, out = self.run(["certbot", "delete", "--cert-name", host, "--non-interactive"])
+        if code:
+            say(f"note: certificate not deleted: {out.strip()}")
+        self.remember(host, None)
+        say(f"removed {host}. It comes back on the next run while the webmail service still lists it.")
+        return 0
+
+
+def main(argv=None, env=None, paths=None, run=run_command, resolve=resolve_host, now=time.time):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--remove", metavar="HOST")
+    args = parser.parse_args(argv)
+    env = os.environ if env is None else env
+    paths = paths or Paths()
+    try:
+        if args.remove is not None:
+            return Publisher(paths, run, resolve, now).remove(args.remove.lower())
+        container = env.get("MURZAK_WEBMAIL_CONTAINER", "").strip()
+        try:
+            public_ips = frozenset(
+                ipaddress.ip_address(a.strip()) for a in env.get("MURZAK_PUBLIC_IPS", "").split(",") if a.strip())
+        except ValueError as err:
+            say(f"MURZAK_PUBLIC_IPS: {err}")
+            return 2
+        if not container or not public_ips:
+            say("set MURZAK_WEBMAIL_CONTAINER and MURZAK_PUBLIC_IPS")
+            return 2
+        return Publisher(paths, run, resolve, now, public_ips, args.dry_run).publish_all(container)
+    except (Failure, OSError) as err:
+        say(f"FAILED: {err}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
