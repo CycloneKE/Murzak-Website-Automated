@@ -24,6 +24,9 @@
 #   - The site gets its own app password, named murzak-erp:<site>, on the
 #     owner's mailbox. No password of any other name is ever deleted.
 #   - The default is read again immediately before any write to a site.
+#   - A write that reports failure is looked for on the site: if it is there it
+#     counts, and if the site cannot be read its new app password is not deleted.
+#     A script that times out is stopped with everything it started.
 #   - If the website, the mail server or the site cannot be read, a site that
 #     has a sender is left as it is. A failed change is tried again after 30
 #     minutes.
@@ -62,6 +65,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -87,6 +91,7 @@ HTTP_TIMEOUT = 15
 FRAPPE_TIMEOUT = 30
 STATUS_TIMEOUT = 300  # one bench process reports every site
 WRITE_TIMEOUT = 120   # one site, including its test login to the mail server
+KILL_GRACE = 5        # between SIGTERM and SIGKILL for a script that timed out
 BACKOFF_SECONDS = 1800
 ORDER_MARKER = "murzak-order:"     # a mail domain's description (stalwartProvision.js)
 CREDENTIAL_PREFIX = "murzak-erp:"  # an app password's description, then the site
@@ -554,6 +559,49 @@ SHOP_MAIL_EXITS = {
 }
 
 
+def _signal_group(group: int, signum: int) -> bool:
+    """Signal a process group (signal 0 only asks). False when it has no process."""
+    try:
+        os.killpg(group, signum)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # there is something in it that cannot be signalled
+    return True
+
+
+def _stop(process: subprocess.Popen) -> None:
+    """Stop a process and everything it started: SIGTERM to its group, a wait, then
+    SIGKILL. Ubuntu's sudo may run its command in a pty session of its own, into
+    which it can pass SIGTERM on but not SIGKILL."""
+    if not hasattr(os, "killpg"):  # Windows has no process groups to signal
+        process.kill()
+        return
+    _signal_group(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + KILL_GRACE
+    while time.monotonic() < deadline:
+        process.poll()  # once reaped it no longer counts as a member
+        if not _signal_group(process.pid, 0):
+            break
+        time.sleep(0.05)
+    _signal_group(process.pid, signal.SIGKILL)
+
+
+def _run_in_group(args: list[str], *, env: dict, input: bytes,
+                  timeout: float) -> subprocess.CompletedProcess:
+    """subprocess.run with captured output, except that a timeout or an interrupt
+    stops the whole process group, not only the direct child: the sudo and bench
+    processes murzak-shop-mail starts would otherwise run on and could still save."""
+    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as process:
+        try:
+            out, err = process.communicate(input, timeout=timeout)
+        except BaseException:
+            _stop(process)
+            raise
+    return subprocess.CompletedProcess(args, process.returncode, out, err)
+
+
 class Sites:
     """The bench's customer sites. Their Email Accounts are read and written only
     through murzak-shop-mail."""
@@ -567,7 +615,7 @@ class Sites:
         self._log = log
         self._mail_host = mail_host
         self._smtp_port = smtp_port
-        self._run = run or subprocess.run
+        self._run = run or _run_in_group
 
     def _is_tenant_name(self, name: str) -> bool:
         return bool(SITE_NAME.fullmatch(name)) and name.endswith(self._suffix)
@@ -671,7 +719,7 @@ class Sites:
         # SENDER_* comes from here only, never inherited. No secret goes in it.
         inherited = {k: v for k, v in os.environ.items() if not k.startswith("SENDER_")}
         return self._run([*self._command, *args], env={**inherited, **settings}, input=stdin,
-                         capture_output=True, timeout=timeout)
+                         timeout=timeout)
 
 
 # -------------------------------------------------------------------- sweep --
@@ -859,6 +907,40 @@ def _fresh_sender(ctx: Ctx, site: str) -> dict | None:
     return _current_sender(ctx.sites.status([site]).get(site))
 
 
+def _is_sender(default: dict | None, name: str, address: str) -> bool:
+    return default is not None and (default["name"], default["emailId"]) == (name, address)
+
+
+def _domain_write_landed(ctx: Ctx, site: str, before: dict | None, name: str,
+                         address: str) -> bool | None:
+    """Whether a domain write that reported failure is on the site after all, or
+    None when the site cannot be read. A default that already matched before the
+    write (the same account with a new password) proves nothing."""
+    if _is_sender(before, name, address):
+        return False
+    try:
+        after = _fresh_sender(ctx, site)
+    except Exception as error:
+        ctx.log(f"{site}: cannot tell whether the write landed ({_why(error)}); "
+                "keeping the new app password")
+        return None
+    return _is_sender(after, name, address)
+
+
+def _shared_write_landed(ctx: Ctx, site: str) -> bool:
+    """The same for a shared sender write, which always starts from another sender
+    or none and is recognised by its address."""
+    try:
+        after = _fresh_sender(ctx, site)
+    except Exception:
+        return False
+    return after is not None and after["emailId"] == ctx.shared_from
+
+
+def _log_landed(ctx: Ctx, site: str, error: Exception) -> None:
+    ctx.log(f"{site}: the write reported failure ({_why(error)}) but is on the site")
+
+
 def _fall_back(ctx: Ctx, site: str, current: dict | None) -> None:
     """After a failed pass, give a site that has no sender at all the shared one.
     Whatever goes wrong here is only logged."""
@@ -869,7 +951,12 @@ def _fall_back(ctx: Ctx, site: str, current: dict | None) -> None:
         ctx.state.put(site, ctx.state.get(site) or {})
         if _fresh_sender(ctx, site) is not None:
             return
-        ctx.sites.apply_shared(site)
+        try:
+            ctx.sites.apply_shared(site)
+        except Exception as error:
+            if not _shared_write_landed(ctx, site):
+                raise
+            _log_landed(ctx, site, error)
         ctx.log(f"{site}: had no sender; now sends as the shared sender {ctx.shared_from}")
     except Exception as error:
         ctx.log(f"{site}: could not give it the shared sender either ({_why(error)})")
@@ -954,8 +1041,14 @@ def _apply_domain(ctx: Ctx, site: str, sender: Sender, own: set[str], record: di
             password=secret,
             retire=current["name"] if current and current["name"] != name else None)
     except Exception as error:
-        _discard(ctx, site, record, sender.account_id, credential_id)
-        return _domain_failed(ctx, site, record, current, error)
+        landed = _domain_write_landed(ctx, site, current, name, address)
+        if not landed:
+            # When nobody can say, the site may be using the new password, so it
+            # stays. If it is not, the next attempt deletes it as a stray.
+            if landed is False:
+                _discard(ctx, site, record, sender.account_id, credential_id)
+            return _domain_failed(ctx, site, record, current, error)
+        _log_landed(ctx, site, error)
 
     applied = _successor(record, {
         "accountName": name, "emailId": address, "accountId": sender.account_id,
@@ -986,7 +1079,9 @@ def _apply_shared(ctx: Ctx, site: str, record: dict) -> str:
     try:
         ctx.sites.apply_shared(site, retire=current["name"] if current else None)
     except Exception as error:
-        return _back_off(ctx, site, record, error)
+        if not _shared_write_landed(ctx, site):
+            return _back_off(ctx, site, record, error)
+        _log_landed(ctx, site, error)
     applied = _successor(record, {"emailId": ctx.shared_from})
     if not _save_applied(ctx, site, applied):
         return "failed"

@@ -13,10 +13,12 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import unittest
 import urllib.parse
@@ -1727,15 +1729,6 @@ class FreshReadRulingTest(LinkCase):
                 self.assertEqual(self.pass_after(change), "failed")
                 self.assertEqual(self.sites.writes, [])
 
-    def test_a_write_that_landed_but_reported_failure_is_not_overwritten(self):
-        def lands_then_fails(site, **kw):
-            self.sites.default[site] = dict(self.MINE)
-            raise ml.ApplyError("murzak-shop-mail did not finish: TimeoutExpired")
-
-        self.sites.apply_domain = lands_then_fails
-        self.assertEqual(self.link(), "failed")
-        self.assertEqual((self.sites.writes, self.sites.default[SITE]), ([], self.MINE))
-
     def events(self):
         seen = []
 
@@ -1773,6 +1766,296 @@ class FreshReadRulingTest(LinkCase):
         seen = self.events()
         self.assertEqual(self.link(), "noop")
         self.assertEqual(seen, ["status"])
+
+
+class LandedWriteRulingTest(LinkCase):
+    """A write can save on the site and still report failure: the default read
+    afterwards decides, when it is able to."""
+
+    MINE = {"name": "Acme Traders", "emailId": "accounts@acme.co.ke"}
+    ERROR = "murzak-shop-mail did not finish: TimeoutExpired"
+
+    def failing(self, method="apply_domain", lands=True, unreadable=0):
+        """Make `method` report failure, having saved or not, and then make the
+        next `unreadable` status reads fail. Returns the way to undo it."""
+        write = getattr(self.sites, method)
+        status = self.sites.status
+        broken = []
+
+        def reads(sites):
+            if broken:
+                broken.pop()
+                return {s: {"site": s, "error": "OperationalError: gone"} for s in sites}
+            return status(sites)
+
+        def fails(site, **kw):
+            if lands:
+                write(site, **kw)
+            broken.extend([None] * unreadable)
+            raise ml.ApplyError(self.ERROR)
+
+        self.sites.status = reads
+        setattr(self.sites, method, fails)
+
+        def undo():
+            self.sites.status = status
+            setattr(self.sites, method, write)
+            broken.clear()
+
+        return undo
+
+    def read(self):
+        """The first read of a pass, taken while status works."""
+        return self.sites.status([SITE])[SITE]
+
+    def test_a_landed_domain_write_keeps_its_password_and_is_recorded(self):
+        undo = self.failing()
+        self.assertEqual(self.link(), "applied_domain")
+        undo()
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
+        self.assertEqual(self.record(), {
+            "accountName": "Acme Traders", "emailId": "accounts@acme.co.ke",
+            "accountId": "h", "credentialId": "c1", "orderName": "CO-1"})
+        self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke")])  # no fallback
+        self.assertIn("reported failure", self.log_text())
+        self.assertIn(self.ERROR, self.log_text())
+        self.assertNotIn("app-secret", self.log_text())
+        self.assertEqual(self.link(), "noop")
+
+    def test_a_landed_write_over_the_shared_sender_also_counts(self):
+        self.sites.default[SITE] = dict(SHARED_NOW)
+        undo = self.failing()
+        self.assertEqual(self.link(), "applied_domain")
+        undo()
+        self.assertEqual(len(self.stalwart.creds), 1)
+        self.assertEqual(self.link(), "noop")
+
+    def test_a_landed_write_releases_the_password_it_replaced(self):
+        self.link()
+        self.stalwart.mailboxes[("d-1", "accounts")] = {"id": "k", "aliases": []}
+        self.frappe.orders = [mail_row(businessName="Acme Ltd")]
+        self.failing()
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.stalwart.creds, {("k", "c2"): OURS})
+
+    def test_a_match_that_was_there_before_the_write_proves_nothing(self):
+        self.link()
+        self.stalwart.creds.clear()  # the owner reset the mailbox password
+        undo = self.failing()
+        self.assertEqual(self.link(), "failed")
+        undo()
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.record()["emailId"], "accounts@acme.co.ke")
+        self.assertEqual(self.record()["retryAfter"], self.clock + 1800)
+        self.clock += 1801
+        self.assertEqual(self.link(), "applied_domain")  # the old record still proves it
+        self.assertEqual(len(self.stalwart.creds), 1)
+
+    def test_a_match_from_before_is_discarded_even_if_the_read_then_fails(self):
+        self.link()
+        self.stalwart.creds.clear()
+        first = self.read()
+        self.failing(unreadable=5)
+        self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "failed")
+        self.assertEqual(self.stalwart.creds, {})
+
+    def test_a_write_that_did_not_land_is_discarded(self):
+        self.sites.default[SITE] = dict(SHARED_NOW)
+        self.failing(lands=False)
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+
+    def test_the_same_address_under_another_name_is_not_proof(self):
+        def renamed(site, **kw):
+            self.sites.default[site] = {"name": "Theirs", "emailId": "accounts@acme.co.ke"}
+            raise ml.ApplyError(self.ERROR)
+
+        self.sites.apply_domain = renamed
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.stalwart.creds, {})
+
+    def test_an_unreadable_result_keeps_the_password_and_claims_nothing(self):
+        first = self.read()
+        self.failing(unreadable=5)
+        self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "failed")
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
+        self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+        self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke")])  # no fallback
+
+    def test_if_it_had_landed_the_password_survives_later_passes(self):
+        undo = self.failing(unreadable=1)
+        self.assertEqual(self.link(), "failed")
+        undo()
+        # The fallback's read shows the domain sender, so nothing is written over it.
+        self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke")])
+        for _ in range(2):
+            self.clock += 1801
+            self.assertEqual(self.link(), "skipped_customer")
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
+
+    def test_if_it_had_not_landed_the_kept_password_goes_at_the_next_attempt(self):
+        undo = self.failing(lands=False, unreadable=1)
+        self.assertEqual(self.link(), "failed")
+        undo()
+        # The next read worked and showed no sender, so the shared one was given.
+        self.assertEqual(self.sites.writes, [(SITE, SHARED)])
+        self.assertEqual(self.link(), "backoff")
+        self.assertEqual(len(self.stalwart.creds), 1)
+        self.clock += 1801
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.stalwart.creds, {("h", "c2"): OURS})
+
+    def test_kept_passwords_never_pile_up(self):
+        self.sites.default[SITE] = dict(SHARED_NOW)
+        for attempt in range(1, 5):
+            first = self.read()
+            undo = self.failing(lands=False, unreadable=5)
+            self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "failed")
+            undo()
+            self.assertEqual(self.stalwart.creds, {("h", f"c{attempt}"): OURS})
+            self.clock += 1801
+
+    def test_a_landed_shared_write_is_recorded_and_releases_the_password(self):
+        self.link()
+        self.frappe.orders = []
+        undo = self.failing("apply_shared")
+        self.assertEqual(self.link(), "applied_shared")
+        undo()
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.record(), {"emailId": SHARED})
+        self.assertIn("reported failure", self.log_text())
+        self.assertEqual(self.link(), "noop")
+
+    def test_a_shared_write_that_cannot_be_checked_stays_a_failure(self):
+        self.link()
+        self.frappe.orders = []
+        first = self.read()
+        self.failing("apply_shared", unreadable=5)
+        self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "failed")
+        self.assertEqual(len(self.stalwart.creds), 1)
+        self.assertEqual(self.record()["retryAfter"], self.clock + 1800)
+        self.assertEqual(self.record()["emailId"], "accounts@acme.co.ke")
+
+    def test_a_landed_fallback_is_not_reported_as_missing(self):
+        for name in ("read failure", "domain write failure"):
+            with self.subTest(failure=name):
+                self.setUp()
+                if name == "read failure":
+                    self.frappe.unreadable.add(ACCOUNT)
+                else:
+                    self.sites.fail = True
+                self.failing("apply_shared")
+                self.assertEqual(self.link(), "failed")
+                self.assertEqual(self.sites.default[SITE]["emailId"], SHARED)
+                self.assertIn("now sends as the shared sender", self.log_text())
+                self.assertNotIn("could not give it the shared sender", self.log_text())
+                self.assertEqual("retryAfter" in self.record(), name != "read failure")
+
+    def test_a_fallback_that_cannot_be_checked_is_logged(self):
+        self.frappe.unreadable.add(ACCOUNT)
+        first = self.read()
+        status = self.sites.status
+        reads = []
+
+        def only_the_first(sites):
+            reads.append(sites)
+            if len(reads) == 1:
+                return status(sites)
+            return {s: {"site": s, "error": "OperationalError: gone"} for s in sites}
+
+        def fails(site, **kw):
+            raise ml.ApplyError(self.ERROR)
+
+        self.sites.status = only_the_first
+        self.sites.apply_shared = fails
+        self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, first), "failed")
+        self.assertIn(f"could not give it the shared sender either ({self.ERROR})",
+                      self.log_text())
+
+
+class RunInGroupTest(unittest.TestCase):
+    """The runner behind every murzak-shop-mail call."""
+
+    def run_python(self, program, timeout=60, stdin=b""):
+        return ml._run_in_group([sys.executable, "-c", program], env=dict(os.environ),
+                                input=stdin, timeout=timeout)
+
+    def test_input_output_and_exit_code_come_back(self):
+        done = self.run_python(
+            "import sys; sys.stdout.write(sys.stdin.read()); sys.exit(3)", stdin=b"hello")
+        self.assertEqual((done.returncode, done.stdout), (3, b"hello"))
+
+    def test_a_timeout_stops_the_process(self):
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.run_python("import time; time.sleep(60)", timeout=1)
+        self.assertLess(time.monotonic() - started, 30)
+
+    @unittest.skipUnless(os.name == "posix", "process groups are POSIX only")
+    def test_a_timeout_stops_what_the_script_started_too(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = pathlib.Path(folder) / "saved"
+            late = f"import time, pathlib; time.sleep(3); pathlib.Path({str(marker)!r}).touch()"
+            program = ("import subprocess, sys, time; "
+                       f"subprocess.Popen([sys.executable, '-c', {late!r}]); time.sleep(60)")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.run_python(program, timeout=1)
+            time.sleep(4)
+            self.assertFalse(marker.exists())
+
+    def signals_on_timeout(self, group_survives):
+        """(signal, when) sent to the group of a process that times out."""
+        sent, started = [], {}
+
+        def killpg(group, signum):
+            self.assertEqual(group, 4321)
+            if signum:
+                sent.append((signum, time.monotonic()))
+            elif not group_survives:
+                raise ProcessLookupError
+
+        class Hung:
+            pid = 4321
+
+            def __init__(self, args, **kw):
+                started.update(kw)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def communicate(self, input=None, timeout=None):
+                raise subprocess.TimeoutExpired("shop-mail", timeout)
+
+            def poll(self):
+                return None
+
+        with mock.patch.object(ml.subprocess, "Popen", Hung), \
+                mock.patch.object(ml.os, "killpg", killpg, create=True), \
+                mock.patch.object(ml.signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(ml, "KILL_GRACE", 0.4):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                ml._run_in_group(["shop-mail"], env={}, input=b"", timeout=1)
+        self.assertIs(started["start_new_session"], True)
+        self.assertEqual([s for s, _ in sent], [signal.SIGTERM, 9])
+        return sent[1][1] - sent[0][1]
+
+    def test_the_group_is_asked_to_stop_and_killed_only_after_a_wait(self):
+        self.assertGreaterEqual(self.signals_on_timeout(group_survives=True), 0.35)
+
+    def test_a_group_that_stops_at_once_is_not_waited_for(self):
+        self.assertLess(self.signals_on_timeout(group_survives=False), 0.3)
+
+    def test_sites_use_it_unless_told_otherwise(self):
+        sites = ml.Sites(pathlib.Path("."), SUFFIX, ["shop-mail"], log=print)
+        seen = FakeRun()
+        with mock.patch.object(ml, "_run_in_group", seen):
+            ml.Sites(pathlib.Path("."), SUFFIX, ["shop-mail"], log=print).apply_shared(SITE)
+        self.assertEqual(len(seen.calls), 1)
+        self.assertIs(sites._run, ml._run_in_group)
 
 
 class FrappeTest(unittest.TestCase):
@@ -1979,7 +2262,6 @@ class SitesTest(unittest.TestCase):
         self.assertEqual(args, ["shop-mail", "--sender", SITE])
         self.assertEqual(kw["input"], b"pw-123-secret\n")
         self.assertNotIn("pw-123-secret", " ".join([*args, *kw["env"].values()]))
-        self.assertTrue(kw["capture_output"])
         self.assertGreater(kw["timeout"], 0)
         sent = {k: v for k, v in kw["env"].items() if k.startswith("SENDER_")}
         self.assertEqual(sent, {
@@ -2127,7 +2409,7 @@ class MainTest(unittest.TestCase):
         self.run_fake = FakeRun(0, json.dumps({"site": SITE, "default": None}).encode())
         self.err = io.StringIO()
         for target, name, value in ((ml, "_urllib_http", self.http),
-                                    (ml.subprocess, "run", self.run_fake),
+                                    (ml, "_run_in_group", self.run_fake),
                                     (sys, "stderr", self.err)):
             patch = mock.patch.object(target, name, value)
             patch.start()
