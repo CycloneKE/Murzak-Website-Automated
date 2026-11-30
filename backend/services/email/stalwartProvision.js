@@ -45,7 +45,7 @@ function clean(err) {
   return out;
 }
 
-/** Relative record name for display and verification ("default._domainkey", "@"). */
+/** Relative record name for display and verification ("<selector>._domainkey", "@"). */
 function relName(name, zone) {
   const n = String(name || "").toLowerCase().replace(/\.$/, "");
   if (!n || n === "@" || n === zone) return "@";
@@ -210,10 +210,10 @@ async function provision(job, opts = {}) {
       if (setup.domainMode !== "own") throw err;
       log.push(`[dns] webmail CNAME not written for own domain ${domain}: ${scrub(err && err.message)}`);
     }
-    const dkim = await stalwart.getDkimRecord(domainId);
+    const dkim = await stalwart.getDkimRecords(domainId);
     records = [
       ...mailDns.requiredRecords(domain, { mailHost, webmailTarget }),
-      { type: dkim.type, name: relName(dkim.name, domain), value: dkim.value },
+      ...dkim.map((r) => ({ type: r.type, name: relName(r.name, domain), value: r.value })),
     ];
     await store.mergeMailSetup(client, orderName, { dnsRecords: records });
     // A rerun of an order that already went live must not demote it (the customer would see

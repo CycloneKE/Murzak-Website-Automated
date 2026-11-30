@@ -1,4 +1,5 @@
 {
+  "_source": "Hand-built example domain, not a capture. Its zone text layout, DKIM tag order and lengths match a read-only get on the live Stalwart 0.16.27 (2026-11-30). Keys are redacted placeholders.",
   "methodResponses": [
     [
       "x:Domain/get",
@@ -7,11 +8,7 @@
           {
             "id": "g4f2",
             "name": "example.co.ke",
-            "dkimRecord": {
-              "name": "default._domainkey.example.co.ke",
-              "type": "TXT",
-              "value": "v=DKIM1; k=ed25519; p=REDACTED-PUBLIC-KEY"
-            }
+            "dnsZoneFile": "v1-ed25519-20261031._domainkey.example.co.ke. IN TXT \"v=DKIM1; k=ed25519; h=sha256; p=REDACTEDED25519PUBLICKEYREDACTEDED25519PUBL=\"\nv1-rsa-20261031._domainkey.example.co.ke. IN TXT (\n    \"v=DKIM1; k=rsa; h=sha256; p=REDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTE\"\n    \"DRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAPUBLICKEYREDACTEDRSAP\"\n)\nmail.example.co.ke. IN TXT \"v=spf1 a -all\"\nexample.co.ke. IN TXT \"v=spf1 mx -all\"\nexample.co.ke. IN MX 10 mail.example.co.ke.\n_dmarc.example.co.ke. IN TXT \"v=DMARC1; p=reject; rua=mailto:postmaster@example.co.ke\"\n_imaps._tcp.example.co.ke. IN SRV 0 1 993 mail.example.co.ke.\n_smtp._tls.example.co.ke. IN TXT \"v=TLSRPTv1; rua=mailto:postmaster@example.co.ke\"\nexample.co.ke. IN CAA 0 issue \"letsencrypt.org\"\nautoconfig.example.co.ke. IN CNAME mail.example.co.ke.\n"
           }
         ]
       },

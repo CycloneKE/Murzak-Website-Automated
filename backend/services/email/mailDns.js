@@ -3,8 +3,8 @@
  * carry for Stalwart mail, a resolver-based check that they are live, and the
  * idempotent `webmail` CNAME written through the Hostinger DNS API.
  *
- * Records produced here (the DKIM TXT is NOT produced here: the caller appends
- * the value Stalwart reports via getDkimRecord):
+ * Records produced here (the DKIM TXT records are NOT produced here: the caller
+ * appends the ones Stalwart reports via getDkimRecords, RSA and Ed25519):
  *   MX     @        -> mailHost, priority 10
  *   TXT    @        v=spf1 mx ~all
  *   TXT    _dmarc   v=DMARC1; p=none; rua=mailto:postmaster@<domain>

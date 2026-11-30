@@ -44,6 +44,25 @@ function assertUpdated(result, id) {
   if (nu) throw new Error(`Stalwart update failed: ${nu.type || "unknown"}`);
 }
 
+// A TXT record as dnsZoneFile prints it: `<name>. IN TXT "..."`, or, for a value over
+// 255 bytes, `<name>. IN TXT (`, one quoted chunk per line, then `)`.
+const QUOTED = /"[^"\r\n]*"/.source;
+const ZONE_TXT = new RegExp(`^(\\S+)[ \\t]+IN[ \\t]+TXT[ \\t]+(?:(${QUOTED})|\\(((?:\\s*${QUOTED})+)\\s*\\))`, "gm");
+const RSA_KEY = /;\s*k=rsa\s*(;|$)/i;
+
+/** The domain's own DKIM records in a zone file, each value joined into one string. */
+function parseDkimRecords(zoneFile, domain) {
+  const suffix = `._domainkey.${String(domain).toLowerCase()}`;
+  const records = [];
+  for (const [, owner, single, chunked] of zoneFile.matchAll(ZONE_TXT)) {
+    const name = owner.toLowerCase().replace(/\.$/, "");
+    if (!name.endsWith(suffix)) continue;
+    const value = (single || chunked).match(new RegExp(QUOTED, "g")).map((q) => q.slice(1, -1)).join("");
+    if (value.startsWith("v=DKIM1")) records.push({ name, type: "TXT", value });
+  }
+  return records;
+}
+
 const API_SHAPES = Object.freeze({
   // UNVERIFIED-LIVE: JMAP envelope. Methods with a server-object "x:" prefix.
   endpoint: "/jmap",
@@ -116,15 +135,20 @@ const API_SHAPES = Object.freeze({
       if (nd) throw new Error(`Stalwart destroy failed: ${nd.type || "unknown"}`);
     },
   },
-  // UNVERIFIED-LIVE: DKIM record read from the domain object
+  // VERIFIED-LIVE 2026-11-30 (0.16.27): domains have no DKIM property. A get that names
+  // no "properties" returns "dnsZoneFile", and its TXT layout is the one parsed above.
+  // Stalwart signs with an RSA and an Ed25519 key, and both records are returned.
   domainDkim: {
     method: "x:Domain/get",
     args: (id) => ({ ids: [id] }),
     parse: (r) => {
       const d = arr(r.list)[0];
-      const rec = d && d.dkimRecord;
-      if (!rec) throw new Error("Stalwart domain has no DKIM record");
-      return { name: rec.name, type: rec.type, value: rec.value };
+      if (!d) throw new Error("Stalwart domain not found");
+      if (typeof d.dnsZoneFile !== "string") throw new Error("Stalwart domain has no DNS zone file");
+      const records = parseDkimRecords(d.dnsZoneFile, d.name);
+      // Gmail verifies only RSA signatures, so a list without the RSA key is not usable.
+      if (!records.some((x) => RSA_KEY.test(x.value))) throw new Error("Stalwart domain has no RSA DKIM record yet");
+      return records;
     },
   },
 });
@@ -141,6 +165,17 @@ function redact(text, apiKey) {
   const s = String(text);
   if (!apiKey) return s;
   return s.split(apiKey).join(maskKey(apiKey));
+}
+
+/** The DKIM part of a domain's dnsZoneFile, with placeholder keys, for the mock. */
+function mockZoneFile(domain) {
+  const ed25519 = "v=DKIM1; k=ed25519; h=sha256; p=MOCK";
+  const rsa = `v=DKIM1; k=rsa; h=sha256; p=${"MOCK".repeat(98)}`;
+  const chunks = rsa.match(/.{1,255}/g).map((c) => `    "${c}"\n`).join("");
+  return (
+    `v1-ed25519-mock._domainkey.${domain}. IN TXT "${ed25519}"\n` +
+    `v1-rsa-mock._domainkey.${domain}. IN TXT (\n${chunks})\n`
+  );
 }
 
 /** Default HTTP transport, using Node's global fetch. Tests inject their own. */
@@ -302,7 +337,7 @@ function createStalwartClient(opts = {}) {
       const d = API_SHAPES.accountDestroy;
       d.parse(await jmap(d.method, d.args(accountId)), accountId);
     },
-    async getDkimRecord(domainId) {
+    async getDkimRecords(domainId) {
       const s = API_SHAPES.domainDkim;
       return s.parse(await jmap(s.method, s.args(domainId)));
     },
@@ -349,10 +384,11 @@ function createStalwartClient(opts = {}) {
     async deleteAccount(accountId) {
       accounts.delete(accountId);
     },
-    async getDkimRecord(domainId) {
+    async getDkimRecords(domainId) {
       const dom = domains.get(domainId);
       if (!dom) throw new Error(`Stalwart mock: unknown domain ${domainId}`);
-      return { name: `default._domainkey.${dom.name}`, type: "TXT", value: "v=DKIM1; k=ed25519; p=MOCK" };
+      // Read through the live parser, from zone-file text shaped like the server's.
+      return API_SHAPES.domainDkim.parse({ list: [{ name: dom.name, dnsZoneFile: mockZoneFile(dom.name) }] });
     },
   };
 
@@ -378,7 +414,7 @@ function createStalwartClient(opts = {}) {
     findAccount: guard((addr) => impl.findAccount(addr)),
     deleteAccount: guard((id) => impl.deleteAccount(id)),
     listAccounts: guard((domainId) => impl.listAccounts(domainId)),
-    getDkimRecord: guard((domainId) => impl.getDkimRecord(domainId)),
+    getDkimRecords: guard((domainId) => impl.getDkimRecords(domainId)),
   };
 }
 
@@ -429,7 +465,7 @@ const setPassword = (id, pw) => defaultClient().setPassword(id, pw);
 const findAccount = (addr) => defaultClient().findAccount(addr);
 const deleteAccount = (id) => defaultClient().deleteAccount(id);
 const listAccounts = (domainId) => defaultClient().listAccounts(domainId);
-const getDkimRecord = (domainId) => defaultClient().getDkimRecord(domainId);
+const getDkimRecords = (domainId) => defaultClient().getDkimRecords(domainId);
 
 module.exports = {
   API_SHAPES,
@@ -443,6 +479,6 @@ module.exports = {
   findAccount,
   deleteAccount,
   listAccounts,
-  getDkimRecord,
+  getDkimRecords,
   __resetMockForTests,
 };

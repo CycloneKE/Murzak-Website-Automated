@@ -64,12 +64,15 @@ function stubs(client, over = {}) {
 // A resolver that serves exactly the records the lane should have required.
 function fullResolver(domain) {
   const recs = requiredRecords(domain, { mailHost: process.env.MAIL_HOST });
-  const dkim = "v=DKIM1; k=ed25519; p=MOCK";
   return {
     resolveMx: async () => [{ exchange: process.env.MAIL_HOST, priority: 10 }],
     resolveTxt: async (n) => {
       if (n.startsWith("_dmarc.")) return [[recs[2].value]];
-      if (n.includes("_domainkey")) return [[dkim]];
+      if (n.includes("_domainkey")) {
+        const d = await stalwart.findDomain(domain);
+        const hit = (await stalwart.getDkimRecords(d.id)).find((r) => r.name === n);
+        return hit ? [hit.value.match(/.{1,255}/g)] : [];
+      }
       return [[recs[1].value]];
     },
     resolveCname: async () => [recs[3].value],
@@ -111,6 +114,9 @@ async function rejects(p) { try { await p; return null; } catch (e) { return e; 
     ok(["payment", "domain", "mail", "webmail", "dns"].every((k) => cfg.progress[k] === "done"), "all progress stages done");
     ok(Array.isArray(cfg.dnsRecords) && cfg.dnsRecords.some((r) => r.type === "MX") && cfg.dnsRecords.some((r) => /domainkey/.test(r.name)), "dns records (with DKIM) persisted");
     ok(cfg.dnsRecords.every((r) => !r.name.endsWith(".acme.com")), "record names are relative");
+    const published = await stalwart.getDkimRecords(d.id);
+    const stored = cfg.dnsRecords.filter((r) => /_domainkey$/.test(r.name));
+    ok(stored.length === 2 && published.every((p) => stored.some((s) => s.type === "TXT" && `${s.name}.acme.com` === p.name && s.value === p.value)), "both DKIM records (RSA and Ed25519) are stored for the customer");
 
     section("re-run is idempotent");
     const out2 = await lane.provision(job, { client, deps });
@@ -152,6 +158,28 @@ async function rejects(p) { try { await p; return null; } catch (e) { return e; 
     const cfg = cfgOf(client).mailSetup;
     ok(cfg.progress.dns === "running", "progress.dns running");
     ok(cfg.state === "provisioned", "state not live");
+  }
+
+  section("DKIM: both keys must be live; no RSA key yet is retryable");
+  {
+    stalwart.__resetMockForTests();
+    const client = seed({ domainMode: "own", domain: "half.co.ke" });
+    const full = fullResolver("half.co.ke");
+    const edOnly = { ...full, resolveTxt: async (n) => (n.includes("-rsa-") ? [] : full.resolveTxt(n)) };
+    const out = await lane.provision(job, { client, deps: stubs(client, { resolver: edOnly }).deps });
+    ok(out.access.dnsPending === true, "dnsPending while the RSA record is unpublished, even with Ed25519 live");
+
+    stalwart.__resetMockForTests();
+    const c2 = seed({ domainMode: "own", domain: "nokey.co.ke" });
+    const notYet = { ...stalwart, getDkimRecords: async () => { throw new Error("Stalwart domain has no RSA DKIM record yet"); } };
+    const { deps, calls } = stubs(c2, { stalwart: notYet });
+    const e = await rejects(lane.provision(job, { client: c2, deps }));
+    const cfg = cfgOf(c2).mailSetup;
+    ok(e && !e.permanent && /DKIM/.test(e.message), "missing DKIM -> retryable error");
+    ok(cfg.progress.webmail === "failed" && cfg.state === "paid" && !cfg.dnsRecords, "no partial record list, order not marked provisioned");
+    ok(!calls.some((c) => c[0] === "enqueue"), "webmail branding not queued");
+    const retried = await rejects(lane.provision(job, { client: c2, deps: stubs(c2).deps }));
+    ok(retried === null && cfgOf(c2).mailSetup.state === "provisioned", "the retry completes once the keys exist");
   }
 
   section("domain gate");

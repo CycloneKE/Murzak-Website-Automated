@@ -31,7 +31,7 @@ payment the system builds everything, then tells the customer by email.
    create the mailboxes plus `postmaster` with the plan quota (no per-mailbox send
    limit: Stalwart accounts have none), write the `webmail` CNAME (own domains:
    failure is tolerated, the customer adds it), store the DNS record list (MX, SPF,
-   DMARC, DKIM, webmail),
+   DMARC, both DKIM records, webmail),
    set state `provisioned`, queue the webmail branding (one Bulwark restart shared
    by orders that arrive together), run one DNS check.
 4. **Go-live sweep** (`backend/services/email/mailLiveSweep.js`, every
@@ -185,14 +185,17 @@ and self-made samples, not from the real servers.
       `x:Account/get|set|query`.
       *Verified live 2026-11-26:* an account create needs a top-level
       `"@type": "User"`, and accounts have no `outboundRateLimit` property.
-      **Found by a read-only check on 2026-11-28, NOT YET FIXED:** live domains have
-      no `dkimRecord` property (the DKIM records are inside `dnsZoneFile`), so
-      `getDkimRecord` fails and an order cannot get past the DNS record step.
-      Fix this before the dry run.
-      Still to confirm: that `x:Domain/get` returns the domain `description` (the
-      `murzak-order:<order>` marker); how a Password credential patch behaves when
-      setting a password. Once the DKIM read above is fixed, check the new read
-      against the live server too.
+      *Verified live 2026-11-30:* `x:Domain/get` returns a `description` property
+      (where the `murzak-order:<order>` marker goes).
+      Still to confirm: how a Password credential patch behaves when setting a
+      password.
+- [x] **DKIM read** (`getDkimRecords`). Live domains have no `dkimRecord` property;
+      the TXT records under `_domainkey` are read from `dnsZoneFile`.
+      **Verified live 2026-11-30** with a read-only run of the client's own parser on
+      both domains then on the server: each gave an RSA and an Ed25519 record.
+- [ ] **DKIM on a new order:** the order's record list has both DKIM records, and a
+      brand new domain has its keys straight away (without an RSA key the job fails
+      and retries).
 - [ ] **Hostinger DNS zone shapes** for the `webmail` CNAME: GET
       `/api/dns/v1/zones/<zone>` response and the PUT body (`mailDns.js`
       `DNS_SHAPES`). Confirm the CNAME really appears and nothing else changed.
@@ -233,7 +236,8 @@ and self-made samples, not from the real servers.
       Invoice has `Paid`, and Provisioning Job has every field the lane and portal
       read. (Field and option names only; no record was read or written.)
 - [ ] **Gmail original headers** on a message sent from the new mailbox to Gmail:
-      SPF PASS, DKIM PASS, DMARC PASS.
+      SPF PASS, DKIM PASS, DMARC PASS. Gmail does not verify Ed25519, so that second
+      signature shows `fail`; the RSA one is what must pass.
 - [ ] **Google Analytics DebugView** while opening a status link: no hit contains
       `/mail/status/<token>` (the page tries to keep the token out of analytics).
 - [ ] **nginx access logs**: check whether `/api/mail/status/<token>` is written to
@@ -287,6 +291,11 @@ and self-made samples, not from the real servers.
 - New-domain registration through the email order is **disabled** until the
   checkout bills the domain (`MAIL_NEW_DOMAIN_ENABLED`). Customers register the
   domain first in the portal, then add email.
+- **DKIM key rotation is not followed.** An order stores the DKIM records that
+  existed when it was provisioned. The customer must publish both (RSA and
+  Ed25519). If Stalwart later rotates its keys and cannot write that domain's DNS,
+  nothing updates the stored list or tells the customer (rotation behaviour has not
+  been checked on the live server).
 - **Annual billing is not offered** (the checkout bills the 20% annual prepay, the
   plan config assumes 10 months; the toggle is hidden).
 - **`.co.ke` and other `.ke` domains** cannot be registered automatically. The job

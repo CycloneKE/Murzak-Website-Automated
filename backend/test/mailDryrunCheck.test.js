@@ -19,6 +19,15 @@ const { execFile } = require("child_process");
 
 const SCRIPT = path.join(__dirname, "..", "scripts", "mail-dryrun-check.js");
 const KEY = "canary-stalwart-key-9f3a7c1d5b";
+const ZONE_FILE = require("./fixtures/stalwart/dkim-record-response.json").methodResponses[0][1].list[0].dnsZoneFile
+  .split("example.co.ke").join("example.test");
+/** The dnsZoneFile the fake serves in each mode. */
+function zoneFor(mode) {
+  if (mode === "nozone") return undefined;
+  if (mode === "norsa") return ZONE_FILE.replace(/v1-rsa-[^\n]*\(\n(    "[^\n]*\n)+\)\n/, "");
+  return ZONE_FILE;
+}
+const domainGetArgs = [];
 
 /** Fake Stalwart. `mode` switches the behaviours under test. */
 function startFake(mode) {
@@ -45,10 +54,11 @@ function startFake(mode) {
       req.on("data", (c) => { raw += c; });
       req.on("end", () => {
         const call = JSON.parse(raw).methodCalls[0];
-        const [method] = call;
+        const [method, args] = call;
         const reply = (data) => json(200, { methodResponses: [[method, data, "c0"]] });
         if (method === "x:Domain/get") {
-          return reply({ list: [{ id: "dom1", name: "example.test", description: "Murzak", dkimRecord: { name: "s._domainkey", type: "TXT", value: "SECRET-DKIM-VALUE" } }] });
+          domainGetArgs.push(args);
+          return reply({ list: [{ id: "dom1", name: "example.test", description: "Murzak", dnsZoneFile: zoneFor(mode) }] });
         }
         if (method === "x:Account/get") {
           return reply({ list: [{ id: "acc1", name: "info", domainId: "dom1", emailAddress: "info@stalwart.example.test", quotas: { maxDiskQuota: 1 } }] });
@@ -115,11 +125,22 @@ function run(envExtra, extraArgs = [], only = "stalwart") {
   ok(/PASS\s+x:Domain\/get works/.test(r1.out), "x:Domain/get verified");
   ok(/PASS\s+x:Account\/get works/.test(r1.out), "x:Account/get verified");
   ok(/PASS\s+Domain 'description' is readable/.test(r1.out), "domain description marker readable");
-  ok(/PASS\s+Domain 'dkimRecord' property exists/.test(r1.out), "dkimRecord property found");
+  ok(/PASS\s+DKIM records read from 'dnsZoneFile'/.test(r1.out), "DKIM read from dnsZoneFile");
+  ok(/example\.test: 2 record\(s\): ed25519, rsa/.test(r1.out), "reports both key types");
+  ok(domainGetArgs.some((a) => JSON.stringify(a.ids) === '["dom1"]'), "uses the same per-domain read as provisioning");
   ok(/PASS\s+STALWART_DNS_SERVER_ID matches/.test(r1.out), "DNS server id confirmed");
   ok(/PASS\s+Domain example\.test exists in Stalwart/.test(r1.out), "mail host domain found (reserved)");
   ok(!r1.out.includes(KEY), "the API key is not printed");
-  ok(!r1.out.includes("SECRET-DKIM-VALUE"), "the DKIM record value is not printed");
+  ok(!r1.out.includes("REDACTEDRSAPUBLICKEY") && !r1.out.includes("REDACTEDED25519PUBLICKEY"), "the DKIM record values are not printed");
+
+  section("a domain whose DKIM cannot be read fails the check (paid orders would fail)");
+  for (const [mode, want] of [["nozone", /no DNS zone file/], ["norsa", /no RSA DKIM record/]]) {
+    const srv = await startFake(mode);
+    const r = await run({ ...goodEnv, STALWART_URL: `http://127.0.0.1:${srv.address().port}` });
+    ok(r.code === 1, `${mode}: exit code 1 (got ${r.code})`);
+    ok(/FAIL\s+DKIM records could not be read/.test(r.out) && want.test(r.out), `${mode}: says why`);
+    srv.close();
+  }
 
   section("a Stalwart without the management capability fails");
   const old = await startFake("old");

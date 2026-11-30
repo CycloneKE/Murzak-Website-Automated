@@ -79,7 +79,7 @@ function fakeStalwart(opts = {}) {
     if (name === "x:Domain/set" && args.create) {
       if (domainCreate === "conflict") return envelope(name, { notCreated: { k1: { type: "alreadyExists", description: "Domain already exists" } } });
       const id = "g4f2";
-      state.domains.push({ id, name: args.create.k1.name, dkimRecord: resultOf("dkim-record-response.json").list[0].dkimRecord });
+      state.domains.push({ id, name: args.create.k1.name });
       return envelope(name, { created: { k1: { id } } });
     }
     if (name === "x:Account/get") {
@@ -118,6 +118,8 @@ function createdSecret(stub) {
 
 const existingDomain = () => resultOf("domain-list-response.json").list[0];
 const existingAccount = () => resultOf("account-list-response.json").list[0];
+// A domain object as x:Domain/get returns it: DKIM lives inside dnsZoneFile.
+const zoneDomain = () => resultOf("dkim-record-response.json").list[0];
 
 function liveClient(stub, extra = {}) {
   return createStalwartClient({
@@ -136,7 +138,7 @@ function liveClient(stub, extra = {}) {
   const restoreEnv = () => { for (const k of ENV_KEYS) { if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k]; } };
 
   section("module surface and JMAP envelope");
-  for (const name of ["isConfigured", "configError", "ensureDomain", "ensureAccount", "setPassword", "findAccount", "deleteAccount", "listAccounts", "getDkimRecord"]) {
+  for (const name of ["isConfigured", "configError", "ensureDomain", "ensureAccount", "setPassword", "findAccount", "deleteAccount", "listAccounts", "getDkimRecords"]) {
     ok(typeof client[name] === "function", `exports ${name}`);
   }
   // Stalwart has no per-account send cap ("outboundRateLimit" is rejected as an invalid property).
@@ -386,16 +388,57 @@ function liveClient(stub, extra = {}) {
     ok(thrown && /forbidden/.test(thrown.message) && !thrown.message.includes("unused-test-password"), "notUpdated throws with the type only");
   }
 
-  section("listAccounts / getDkimRecord parse the recorded shapes");
+  section("listAccounts parses the recorded shape");
   {
-    const stub = fakeStalwart({ initialAccounts: [existingAccount()], initialDomains: resultOf("dkim-record-response.json").list });
+    const stub = fakeStalwart({ initialAccounts: [existingAccount()] });
     const c = liveClient(stub);
     const list = await c.listAccounts("g4f2");
     ok(Array.isArray(list) && list.length === 1, "listAccounts returns an array");
     ok(list[0].id === "a7m3" && list[0].address === "info@example.co.ke" && list[0].quotaBytes === 5368709120, "listAccounts maps id, address, quotaBytes");
-    const dkim = await c.getDkimRecord("g4f2");
-    ok(dkim.name === "default._domainkey.example.co.ke" && dkim.type === "TXT" && dkim.value.startsWith("v=DKIM1"), "getDkimRecord returns {name,type,value}");
-    ok(callsNamed(stub, "x:Domain/get").some((x) => JSON.stringify(argsOf(x).ids) === '["g4f2"]'), "getDkimRecord asks x:Domain/get for the domain id");
+  }
+
+  section("getDkimRecords reads the DKIM TXT records from the domain's dnsZoneFile");
+  {
+    const domain = zoneDomain();
+    ok(!("dkimRecord" in domain) && typeof domain.dnsZoneFile === "string", "fixture has the live shape: dnsZoneFile, no dkimRecord");
+    const stub = fakeStalwart({ initialDomains: [domain] });
+    const recs = await liveClient(stub).getDkimRecords("g4f2");
+    ok(Array.isArray(recs) && recs.length === 2, "returns the two DKIM records and no SPF/DMARC/TLS-RPT TXT");
+    ok(recs.every((r) => r.type === "TXT" && !r.name.endsWith(".")), "records are TXT with no trailing dot on the name");
+    const rsa = recs.find((r) => r.name === "v1-rsa-20261031._domainkey.example.co.ke");
+    const ed = recs.find((r) => r.name === "v1-ed25519-20261031._domainkey.example.co.ke");
+    ok(!!rsa && rsa.value.startsWith("v=DKIM1; k=rsa; h=sha256; p=REDACTED"), "RSA record found under its selector");
+    ok(!!rsa && rsa.value.length === 420 && !/["()\r\n]/.test(rsa.value), "RSA value joins the 255-byte chunks, with no quotes, brackets or newlines");
+    ok(!!ed && ed.value.startsWith("v=DKIM1; k=ed25519; h=sha256; p=") && ed.value.length === 76, "single-line Ed25519 record is read too");
+    const asked = callsNamed(stub, "x:Domain/get").map(argsOf).find((a) => JSON.stringify(a.ids) === '["g4f2"]');
+    ok(!!asked && (!asked.properties || asked.properties.includes("dnsZoneFile")), "asks x:Domain/get for the domain id without filtering out dnsZoneFile");
+  }
+  {
+    const base = zoneDomain();
+    const foreign = 'x._domainkey.sub.example.co.ke. IN TXT "v=DKIM1; k=rsa; p=SUB"\ny._domainkey.other.co.ke. IN TXT "v=DKIM1; k=rsa; p=OTHER"\n';
+    const stub = fakeStalwart({ initialDomains: [{ ...base, name: "Example.CO.KE", dnsZoneFile: base.dnsZoneFile + foreign }] });
+    const recs = await liveClient(stub).getDkimRecords("g4f2");
+    ok(recs.length === 2 && recs.every((r) => !/sub\.|other/.test(r.name)), "only this domain's selectors are returned (case-insensitive on the domain)");
+  }
+  {
+    const base = zoneDomain();
+    const without = (re) => ({ ...base, dnsZoneFile: base.dnsZoneFile.replace(re, "") });
+    const RSA_RECORD = /v1-rsa-[^\n]*\(\n(    "[^\n]*\n)+\)\n/;
+    ok(RSA_RECORD.test(base.dnsZoneFile), "test helper matches the RSA record in the fixture");
+    const cases = [
+      ["only an Ed25519 key (Gmail cannot verify it)", without(RSA_RECORD), /no RSA DKIM record/i],
+      ["a cut-off multi-line RSA record", without(/\)\n(?=mail\.)/), /no RSA DKIM record/i],
+      ["no DKIM keys at all", { ...base, dnsZoneFile: 'example.co.ke. IN TXT "v=spf1 mx -all"\n' }, /no RSA DKIM record/i],
+      ["no dnsZoneFile property", { id: "g4f2", name: "example.co.ke" }, /no DNS zone file/i],
+    ];
+    for (const [label, domain, want] of cases) {
+      let err;
+      await liveClient(fakeStalwart({ initialDomains: [domain] })).getDkimRecords("g4f2").catch((e) => { err = e; });
+      ok(!!err && want.test(err.message) && !err.permanent, `${label} -> retryable error`);
+    }
+    let err;
+    await liveClient(fakeStalwart()).getDkimRecords("nope").catch((e) => { err = e; });
+    ok(!!err && /domain not found/i.test(err.message) && !err.permanent, "unknown domain id -> retryable error");
   }
   {
     // A JMAP method-level error on a read must throw, not return empty.
@@ -428,8 +471,11 @@ function liveClient(stub, extra = {}) {
     await m.setPassword(a1.id, "unused-test-password-value-123456");
     await m.deleteAccount(a1.id);
     ok((await m.findAccount("hello@mock.co.ke")) === null, "mock deleteAccount removes the account");
-    const dkim = await m.getDkimRecord(d1.id);
-    ok(dkim && dkim.type === "TXT" && typeof dkim.name === "string", "mock getDkimRecord returns a TXT record");
+    const dkim = await m.getDkimRecords(d1.id);
+    ok(dkim.length === 2 && dkim.every((r) => r.type === "TXT" && /^[a-z0-9-]+\._domainkey\.mock\.co\.ke$/.test(r.name)), "mock getDkimRecords returns two TXT records under the domain's selectors");
+    const rsa = dkim.find((r) => r.value.startsWith("v=DKIM1; k=rsa; h=sha256; p="));
+    ok(!!rsa && rsa.value.length > 255 && !/["\n]/.test(rsa.value), "mock RSA key is longer than one TXT chunk and comes back joined");
+    ok(dkim.some((r) => r.value.startsWith("v=DKIM1; k=ed25519; h=sha256; p=")), "mock publishes an Ed25519 key too");
   }
 
   section("module-level mock state persists across calls (one default client)");
