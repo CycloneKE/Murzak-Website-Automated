@@ -135,9 +135,8 @@ const API_SHAPES = Object.freeze({
       if (nd) throw new Error(`Stalwart destroy failed: ${nd.type || "unknown"}`);
     },
   },
-  // VERIFIED-LIVE 2026-11-28 (0.16.27): domains have no DKIM property; the records are
-  // inside "dnsZoneFile". UNVERIFIED-LIVE: the text layout parsed above, taken from the
-  // 0.16.27 source (the server computes the field when a get names no "properties").
+  // VERIFIED-LIVE 2026-11-30 (0.16.27): domains have no DKIM property. A get that names
+  // no "properties" returns "dnsZoneFile", and its TXT layout is the one parsed above.
   // Stalwart signs with an RSA and an Ed25519 key, and both records are returned.
   domainDkim: {
     method: "x:Domain/get",

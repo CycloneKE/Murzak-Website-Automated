@@ -185,19 +185,17 @@ and self-made samples, not from the real servers.
       `x:Account/get|set|query`.
       *Verified live 2026-11-26:* an account create needs a top-level
       `"@type": "User"`, and accounts have no `outboundRateLimit` property.
-      *Found by a read-only check on 2026-11-28:* live domains have no `dkimRecord`
-      property; the DKIM records are inside `dnsZoneFile`.
-      Still to confirm: that `x:Domain/get` returns the domain `description` (the
-      `murzak-order:<order>` marker); how a Password credential patch behaves when
-      setting a password.
-- [ ] **DKIM read** (`getDkimRecords`). It parses the TXT records under
-      `_domainkey` in `dnsZoneFile`. The text layout comes from the Stalwart 0.16.27
-      source and has **not yet been checked against the live server**. Run the
-      checker with `--only=stalwart` and look for
-      `DKIM records read from 'dnsZoneFile'` listing `ed25519, rsa`. During the dry
-      run, confirm the order's record list has both DKIM records and that a brand
-      new domain has its keys straight away (without an RSA key the job fails and
-      retries).
+      *Verified live 2026-11-30:* `x:Domain/get` returns a `description` property
+      (where the `murzak-order:<order>` marker goes).
+      Still to confirm: how a Password credential patch behaves when setting a
+      password.
+- [x] **DKIM read** (`getDkimRecords`). Live domains have no `dkimRecord` property;
+      the TXT records under `_domainkey` are read from `dnsZoneFile`.
+      **Verified live 2026-11-30** with a read-only run of the client's own parser on
+      both domains then on the server: each gave an RSA and an Ed25519 record.
+- [ ] **DKIM on a new order:** the order's record list has both DKIM records, and a
+      brand new domain has its keys straight away (without an RSA key the job fails
+      and retries).
 - [ ] **Hostinger DNS zone shapes** for the `webmail` CNAME: GET
       `/api/dns/v1/zones/<zone>` response and the PUT body (`mailDns.js`
       `DNS_SHAPES`). Confirm the CNAME really appears and nothing else changed.

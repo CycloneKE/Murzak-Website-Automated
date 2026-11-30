@@ -1,5 +1,5 @@
 {
-  "_source": "Not captured live. Layout from Stalwart v0.16.27 source (dns-update BindSerializer, registry/get.rs); DKIM tag order and lengths match public DNS. Keys are redacted placeholders.",
+  "_source": "Hand-built example domain, not a capture. Its zone text layout, DKIM tag order and lengths match a read-only get on the live Stalwart 0.16.27 (2026-11-30). Keys are redacted placeholders.",
   "methodResponses": [
     [
       "x:Domain/get",
