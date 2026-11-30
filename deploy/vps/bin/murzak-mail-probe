@@ -4,7 +4,7 @@
 #
 # One-off, live go/no-go check: can an admin of this Stalwart server do what
 # "Business Email as the ERP/POS sender" needs? It creates a throwaway domain
-# (mailprobe.invalid) and mailbox, adds an extra address to it, creates an app
+# (mailprobe.example.com) and mailbox, adds an extra address to it, creates an app
 # password for it, sends one message to itself as that address, resets the
 # mailbox password, revokes the app password, and deletes everything again.
 # The wire shapes are unverified, so several candidates are tried for each
@@ -30,7 +30,7 @@
 #   report's "smtp" field names it.
 #
 # SAFETY
-#   - Nothing is created if mailprobe.invalid already exists, or if the domain
+#   - Nothing is created if mailprobe.example.com already exists, or if the domain
 #     list cannot be read to find out.
 #   - Only objects whose ids this run created are changed or deleted. Cleanup
 #     also runs after failures, Ctrl-C, SIGTERM and a dropped SSH session.
@@ -38,7 +38,7 @@
 #     deleted there only after reading it back with the probe's description.
 #   - No server-wide setting is changed. The domain is made with manual DNS, DKIM
 #     and certificate management, so no real DNS is touched.
-#   - Mail goes from and to mailprobe.invalid only.
+#   - Mail goes from and to mailprobe.example.com only.
 #   - HTTP headers are never recorded. The API key, the Basic auth blob and every
 #     password or secret (generated or returned) are replaced by <redacted> in
 #     the report and on stderr. Other customers' domains, accounts and app
@@ -84,7 +84,7 @@ from email.utils import formatdate, make_msgid
 
 DEFAULT_CONFIG = "/etc/murzak/stalwart-admin.env"
 
-DOMAIN = "mailprobe.invalid"
+DOMAIN = "mailprobe.example.com"
 OWNER_NAME = "owner"
 OWNER = f"{OWNER_NAME}@{DOMAIN}"
 ALIAS_NAME = "accounts"
@@ -669,7 +669,7 @@ class Probe:
     # -- reads
 
     def list_domains(self):
-        """(domains matching mailprobe.invalid, or None if unknown; attempts)."""
+        """(domains matching mailprobe.example.com, or None if unknown; attempts)."""
         own = {self.domain_id} if self.domain_id else set()
         reply = self.api.call("x:Domain/get", {"ids": None}, own=own, match=is_probe_domain)
         found = reply.result.get("list") if reply.result else None

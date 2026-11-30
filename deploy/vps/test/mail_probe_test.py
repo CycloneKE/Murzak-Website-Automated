@@ -31,7 +31,7 @@ loader.exec_module(probe)
 API_KEY = "API-KEY-q7Zr-0123456789abcdef"
 API_USER = "admin-api"
 OTHER_HASH = "$argon2id$v=19$REAL-CUSTOMER-HASH-VALUE"
-OWNER = "owner@mailprobe.invalid"
+OWNER = "owner@mailprobe.example.com"
 
 
 def b64(text):
@@ -448,7 +448,7 @@ class HappyPathTest(RunCase):
         creates = [a["create"]["k1"] for m, a in fake.calls if m == "x:Domain/set" and "create" in a]
         self.assertTrue(creates)
         for obj in creates:
-            self.assertEqual(obj["name"], "mailprobe.invalid")
+            self.assertEqual(obj["name"], "mailprobe.example.com")
             self.assertEqual(obj["dkimManagement"], {"@type": "Manual"})
             self.assertEqual(obj["dnsManagement"], {"@type": "Manual"})
             self.assertNotIn("Automatic", json.dumps(obj))
@@ -457,8 +457,8 @@ class HappyPathTest(RunCase):
         fake = FakeStalwart()
         self.run_probe(fake)
         sender, recipients, message = fake.sent
-        self.assertEqual((sender, recipients), ("accounts@mailprobe.invalid", [OWNER]))
-        self.assertIn("From: accounts@mailprobe.invalid", message)
+        self.assertEqual((sender, recipients), ("accounts@mailprobe.example.com", [OWNER]))
+        self.assertIn("From: accounts@mailprobe.example.com", message)
 
     def test_other_tenants_are_never_reported(self):
         self.run_probe(FakeStalwart())
@@ -856,7 +856,7 @@ class SmtpRouteTest(RunCase):
 class SafetyTest(RunCase):
     def test_aborts_before_creating_when_the_domain_exists(self):
         fake = FakeStalwart()
-        fake.domains["d-old"] = {"id": "d-old", "name": "MailProbe.invalid"}
+        fake.domains["d-old"] = {"id": "d-old", "name": "MailProbe.Example.com"}
         code, report = self.run_probe(fake)
         self.assertEqual((code, report["gate"]), (2, "fail"))
         self.assertEqual({m.split("/")[1] for m, _ in fake.calls} - {"get", "query"}, set())
@@ -954,7 +954,7 @@ class SafetyTest(RunCase):
         fake.hooks["http"] = lose_answer
         code, report = self.run_probe(fake)
         self.assertEqual(code, 3)
-        self.assertIn("mailprobe.invalid", json.dumps(report["leftBehind"]))
+        self.assertIn("mailprobe.example.com", json.dumps(report["leftBehind"]))
         self.assertIn("URLError", self.steps["domain"]["note"] + json.dumps(self.steps["domain"]["attempts"]))
         self.assertEqual([a for m, a in fake.calls if a.get("destroy")], [])  # no id of ours, no delete
         self.assert_no_secrets(fake)
