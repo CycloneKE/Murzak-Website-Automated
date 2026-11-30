@@ -1242,6 +1242,8 @@ function baseCtx(client, overrides = {}) {
 
   section("I2 — per-order cap counts companions: Scalable Web App 2,048 + CRM 480 = 2,528 > 2,048 -> 422, no row");
   {
+    // The cap is pinned here so the case does not depend on the configured limit.
+    process.env.SELF_SERVE_ORDER_RAM_CAP_MB = "2048";
     const client = makeMockFrappe();
     const router = createOrdersRouter(baseCtx(client));
     const res = makeRes();
@@ -1264,6 +1266,7 @@ function baseCtx(client, overrides = {}) {
     await findHandler(router, "put", "/api/orders/:id/companions")(
       { session: { webAccount: "acct-i2" }, params: { id: alone.body.order.id }, body: { companions: [{ serviceId: "starter-email" }] } }, zero);
     ok(zero.statusCode === 200, "a zero-RAM companion still fits");
+    delete process.env.SELF_SERVE_ORDER_RAM_CAP_MB;
   }
 
   section("bundles — a client-sent config.bundle is dropped");

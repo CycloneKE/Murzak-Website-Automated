@@ -25,7 +25,7 @@ async function throws(fn, code, msg) {
 
 const { effectiveChargeKes, isVerificationOnly } = require("../utils/billingAmount");
 const { activateServicesForInvoice } = require("../services/billingActivationService");
-const { orderFootprint, assertOrderWithinCapacity } = require("../services/orderCapacity");
+const { orderFootprint, assertOrderWithinCapacity, capMb, capDiskGb } = require("../services/orderCapacity");
 process.env.KES_TO_USD_RATE = process.env.KES_TO_USD_RATE || "0.0078";
 const { capturedAmountMatches } = require("../services/paypalService");
 
@@ -238,8 +238,8 @@ function baseArgs(extra) {
     const dbFp = orderFootprint([{ serviceId: "biz-db-medium" }]);
     ok(dbFp.ramMb === 4096, `biz-db-medium is charged its real 4096MB, not the bench-tenant discount (got ${dbFp.ramMb})`);
 
-    // ...and consequently a single premium item is now BUYABLE. It was not
-    // before: biz-erp-configured declares 4096MB and was rejected against the
+    // ...and consequently a single premium item is BUYABLE. It was not before:
+    // biz-erp-configured declares 4096MB and was rejected against the then
     // 2048MB cap, which made the KES 12,000/mo flagship unsellable on a box
     // that could comfortably host it.
     let singlePremiumOk = true;
@@ -248,33 +248,42 @@ function baseArgs(extra) {
     } catch { singlePremiumOk = false; }
     ok(singlePremiumOk, "a single biz-erp-configured order is accepted (charged 480MB, not 4096MB)");
 
-    // The cap must still bite, or this change would have removed the guard
-    // rather than corrected it. Five premium tenants in ONE order cost
-    // 5 x 480 = 2400MB, over the 2048MB per-order cap.
+    ok(capMb() === 6144 && capDiskGb() === 50, `the per-order limits are 6 GB and 50 GB (got ${capMb()} MB, ${capDiskGb()} GB)`);
+
+    // 5120MB and 50GB: both at or under the limits.
+    let atLimitOk = true;
+    try {
+      assertOrderWithinCapacity([{ serviceId: "biz-db-medium" }, { serviceId: "starter-app-hosting" }]);
+    } catch { atLimitOk = false; }
+    ok(atLimitOk, "a 5 GB, 50 GB build is accepted");
+
+    // The cap must still bite, or the guard would be gone. RAM alone: 4096MB
+    // plus five bench tenants at 480MB is 6496MB, with only 45GB of disk.
     await throws(
       () => Promise.resolve().then(() =>
         assertOrderWithinCapacity([
+          { serviceId: "biz-db-medium" },
           { serviceId: "biz-erp-configured" }, { serviceId: "biz-erp-light" },
           { serviceId: "biz-pos-inventory" }, { serviceId: "biz-crm-helpdesk" },
           { serviceId: "biz-accounting" },
         ])
       ),
       422,
-      "five bench tenants in one order still exceed the per-order cap"
+      "more than 6 GB of RAM in one order is refused"
     );
 
-    // And it still bites on the Coolify lane, where the declared footprint IS
-    // the real cost — 3 x 768MB = 2304MB, over the cap. Proves the change is
-    // lane-aware rather than a blanket discount.
+    // Disk alone: 75GB with 16MB of RAM.
     await throws(
       () => Promise.resolve().then(() =>
-        assertOrderWithinCapacity([
-          { serviceId: "starter-web-hosting" }, { serviceId: "db-postgres" }, { serviceId: "db-mysql" },
-        ])
+        assertOrderWithinCapacity([{ serviceId: "addon-storage-50" }, { serviceId: "starter-storage" }])
       ),
       422,
-      "container-lane services are still charged in full and can exceed the cap"
+      "more than 50 GB of disk in one order is refused"
     );
+
+    // Container-lane services are still charged their declared footprint.
+    const lane = orderFootprint([{ serviceId: "starter-web-hosting" }, { serviceId: "db-postgres" }, { serviceId: "db-mysql" }]);
+    ok(lane.ramMb === 2304, `three container-lane services are charged in full (got ${lane.ramMb})`);
 
     // A single light bundle is well within the cap.
     let okUnder = true;
