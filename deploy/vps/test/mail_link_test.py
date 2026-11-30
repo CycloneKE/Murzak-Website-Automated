@@ -3,6 +3,7 @@
 No network and no server. Run with
     python deploy/vps/test/mail_link_test.py -v
 """
+import base64
 import email.message
 import http.client
 import importlib.machinery
@@ -11,11 +12,14 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import traceback
 import unittest
+import urllib.parse
 import urllib.request
 import urllib.response
 from unittest import mock
@@ -618,6 +622,34 @@ class StateTest(unittest.TestCase):
         self.state().put("s", {"emailId": "e"})
         self.assertEqual(self.state().get("s"), {"emailId": "e"})
 
+    def test_sites_lists_every_record(self):
+        st = self.state()
+        self.assertEqual(st.sites(), [])
+        st.put("b", {})
+        st.put("a", {"emailId": "e"})
+        self.assertEqual(self.state().sites(), ["a", "b"])
+
+    def test_remove_drops_one_record(self):
+        st = self.state()
+        st.put("a", {"emailId": "e"})
+        st.put("b", {})
+        st.remove("b")
+        self.assertEqual(self.state().sites(), ["a"])
+        self.assertEqual(st.get("a"), {"emailId": "e"})
+        self.assertEqual(list(self.folder.iterdir()), [self.path])
+
+    def test_removing_an_unknown_site_writes_nothing(self):
+        self.state().remove("a")
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_a_failed_remove_leaves_the_old_file(self):
+        st = self.state()
+        st.put("s", {"emailId": "old"})
+        with mock.patch.object(ml.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                st.remove("s")
+        self.assertEqual(st.get("s"), {"emailId": "old"})
+
     @unittest.skipUnless(os.name == "posix", "file modes are POSIX only")
     def test_file_is_private(self):
         previous = os.umask(0)
@@ -625,6 +657,1432 @@ class StateTest(unittest.TestCase):
         for _ in range(2):  # new file, then a replaced one
             self.state().put("s", {"emailId": "e"})
             self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+
+
+class StalwartAccountExistsTest(unittest.TestCase):
+    def test_account_exists_asks_for_the_account_list(self):
+        s, fake = stalwart("account-get", "account-get")
+        self.assertIs(s.account_exists("h"), True)
+        self.assertIs(s.account_exists("nobody"), False)
+        self.assertEqual(fake.bodies, [fixture("account-get-request")] * 2)
+
+    def test_an_unreadable_list_is_an_error_not_an_absent_account(self):
+        for body in ({}, reply("x:Account/get", {}),
+                     {"methodResponses": [["error", {"type": "forbidden"}, "c0"]]}):
+            with self.subTest(body=body):
+                s, _ = stalwart(body)
+                with self.assertRaises(ml.StalwartError):
+                    s.account_exists("h")
+
+    def test_a_blank_id_is_refused_before_any_request(self):
+        s, fake = stalwart()
+        with self.assertRaises(ml.StalwartError):
+            s.account_exists("")
+        self.assertEqual(fake.bodies, [])
+
+
+# ------------------------------------------------------------------ the sweep --
+
+SITE = "acme.erp.murzaktech.tech"
+OTHER = "beta.erp.murzaktech.tech"
+ACCOUNT = "WA-1"
+OURS = f"murzak-erp:{SITE}"
+SHARED_NOW = {"name": "Murzak POS", "emailId": SHARED}
+ENTRY_C1 = {"accountId": "h", "credentialId": "c1"}
+
+
+def mail_row(name="CO-1", web_account=ACCOUNT, status="Paid",
+             creation="2026-01-01 00:00:00.000000", **fields):
+    fields.setdefault("businessName", "Acme Traders")
+    return row({"mailSetup": setup(**fields)}, name=name, status=status, creation=creation,
+               web_account=web_account)
+
+
+class FakeFrappe:
+    def __init__(self):
+        self.accounts = {ACCOUNT: dict(ACTIVE)}
+        self.orders = [mail_row()]
+        self.unreadable = set()
+
+    def web_account(self, name):
+        if name in self.unreadable:
+            raise ml.ReadError("Web Account: http 503")
+        return self.accounts[name]
+
+    def mail_orders(self, web_account):
+        if web_account in self.unreadable:
+            raise ml.ReadError("Checkout Order: http 503")
+        return [dict(r) for r in self.orders if r["web_account"] == web_account]
+
+
+class FakeStalwart:
+    """An in-memory mail server that counts the live app passwords."""
+
+    def __init__(self):
+        self.domain_name = "acme.co.ke"
+        self.domain_id = "d-1"
+        self.domain_description = "murzak-order:CO-1"
+        self.more_domains = {}  # name -> {"id", "description"}
+        self.mailboxes = {("d-1", "jane"): {"id": "h", "aliases": []}}
+        self.creds = {}         # (account id, credential id) -> description
+        self.created = 0
+        self.last_secret = None
+        self.calls = []
+        self.failing = {}       # method -> how many more calls fail
+
+    def fail(self, method, times=10 ** 6):
+        self.failing[method] = times
+
+    def _enter(self, method, *args):
+        self.calls.append((method, *args))
+        if self.failing.get(method, 0) > 0:
+            self.failing[method] -= 1
+            raise ml.StalwartError(f"{method}: http 500")
+
+    def _mailbox(self, account_id):
+        for mailbox in self.mailboxes.values():
+            if mailbox["id"] == account_id:
+                return mailbox
+        raise ml.StalwartError("accountNotFound")
+
+    def aliases(self, local_part):
+        return self.mailboxes[(self.domain_id, local_part)]["aliases"]
+
+    def changes(self):
+        return [c for c in self.calls
+                if c[0] in ("ensure_alias", "create_credential", "delete_credential")]
+
+    def domain(self, name):
+        self._enter("domain", name)
+        if name == self.domain_name:
+            return {"id": self.domain_id, "description": self.domain_description}
+        return self.more_domains.get(name)
+
+    def account(self, domain_id, local_part):
+        self._enter("account", domain_id, local_part)
+        found = self.mailboxes.get((domain_id, local_part.lower()))
+        return None if found is None else {"id": found["id"], "aliases": {}}
+
+    def account_exists(self, account_id):
+        self._enter("account_exists", account_id)
+        return any(m["id"] == account_id for m in self.mailboxes.values())
+
+    def ensure_alias(self, account_id, domain_id, local_part):
+        self._enter("ensure_alias", account_id, local_part)
+        aliases = self._mailbox(account_id)["aliases"]
+        if local_part not in aliases:
+            aliases.append(local_part)
+
+    def list_credentials(self, account_id):
+        self._enter("list_credentials", account_id)
+        self._mailbox(account_id)
+        return [{"id": ident, "description": text}
+                for (account, ident), text in self.creds.items() if account == account_id]
+
+    def create_credential(self, account_id, description):
+        self._enter("create_credential", account_id)
+        self._mailbox(account_id)
+        self.created += 1
+        ident = f"c{self.created}"
+        self.creds[(account_id, ident)] = description
+        self.last_secret = f"app-secret-{self.created}"
+        return ident, self.last_secret
+
+    def delete_credential(self, account_id, credential_id):
+        self._enter("delete_credential", account_id, credential_id)
+        self._mailbox(account_id)
+        self.creds.pop((account_id, credential_id), None)
+
+
+class FakeSites:
+    """Stores each site's default outgoing account."""
+
+    def __init__(self):
+        self.owners = [(SITE, ACCOUNT)]
+        self.gone = set()
+        self.default = {}
+        self.errors = {}
+        self.retired = []
+        self.writes = []
+        self.last_login = None
+        self.fail = False
+
+    def tenant_sites(self):
+        return list(self.owners)
+
+    def dropped(self, names):
+        return [name for name in names if name in self.gone]
+
+    def status(self, sites):
+        return {s: {"site": s, "error": self.errors[s]} if s in self.errors
+                else {"site": s, "default": self.default.get(s)} for s in sites}
+
+    def _write(self, site, name, address, retire):
+        if self.fail:
+            raise ml.ApplyError("murzak-shop-mail exited 1")
+        self.default[site] = {"name": name, "emailId": address}
+        self.writes.append((site, address))
+        if retire is not None:
+            self.retired.append(retire)
+
+    def apply_domain(self, site, *, name, address, login, password, retire=None):
+        self.last_login = login
+        self._write(site, name, address, retire)
+
+    def apply_shared(self, site, *, retire=None):
+        self._write(site, "Murzak POS", SHARED, retire)
+
+
+class LinkCase(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state_path = pathlib.Path(folder.name) / "mail-link.json"
+        self.logs = []
+        self.clock = 1_000_000.0
+        self.frappe = FakeFrappe()
+        self.stalwart = FakeStalwart()
+        self.sites = FakeSites()
+        self.state = ml.State(self.state_path, self.logs.append)
+        self.ctx = ml.Ctx(frappe=self.frappe, stalwart=self.stalwart, sites=self.sites,
+                          state=self.state, shared_from=SHARED, now=lambda: self.clock,
+                          log=self.logs.append)
+
+    def link(self, site=SITE, account=ACCOUNT):
+        return ml.link_site(self.ctx, site, account, self.sites.status([site])[site])
+
+    def record(self, site=SITE):
+        return self.state.get(site)
+
+    def queue(self, *entries):
+        """Add queued app password deletions to the site's record."""
+        record = self.record() or {}
+        record["pendingRevoke"] = list(entries)
+        self.state.put(SITE, record)
+
+    def put_calls_fail(self, from_call=1):
+        """State.put raises from its from_call'th call on."""
+        real, seen = self.state.put, []
+
+        def put(site, record):
+            seen.append(site)
+            if len(seen) >= from_call:
+                raise OSError(28, "No space left on device")
+            real(site, record)
+
+        return mock.patch.object(self.state, "put", put)
+
+    def log_text(self):
+        return "\n".join(self.logs)
+
+
+class LinkSiteTest(LinkCase):
+    def test_email_and_site_both_live(self):
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.sites.default[SITE]["emailId"], "accounts@acme.co.ke")
+        self.assertEqual(self.sites.last_login, "jane@acme.co.ke")
+        self.assertEqual(self.stalwart.aliases("jane"), ["accounts"])
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(len(self.stalwart.creds), 1)
+
+    def test_success_is_recorded_without_the_secret(self):
+        self.state.put(SITE, {"retryAfter": self.clock - 1})
+        self.link()
+        self.assertEqual(self.record(), {
+            "accountName": "Acme Traders", "emailId": "accounts@acme.co.ke",
+            "accountId": "h", "credentialId": "c1", "orderName": "CO-1"})
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
+        self.assertNotIn(self.stalwart.last_secret, self.state_path.read_text())
+
+    def test_site_first_then_email(self):
+        self.frappe.orders = []
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.sites.default[SITE]["emailId"], SHARED)
+        self.assertEqual(self.stalwart.calls, [])
+        self.assertEqual(self.link(), "noop")
+        self.frappe.orders = [mail_row()]
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.sites.retired, ["Murzak POS"])
+
+    def test_cancelled_order_falls_back_and_revokes(self):
+        self.link()
+        self.frappe.orders[0]["status"] = "Cancelled"
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.sites.retired, ["Acme Traders"])
+        self.assertEqual(self.record(), {"emailId": SHARED})
+        self.assertEqual(self.stalwart.aliases("jane"), ["accounts"])  # the alias stays
+
+    def test_suspended_account_falls_back(self):
+        self.link()
+        self.frappe.accounts[ACCOUNT]["account_status"] = "Suspended"
+        self.assertEqual(self.link(), "applied_shared")
+
+    def test_an_order_that_is_not_live_is_never_used(self):
+        for state in ("awaiting_payment", "paid", "provisioned", "needs_attention"):
+            with self.subTest(state=state):
+                self.frappe.orders = [mail_row(state=state)]
+                self.assertIn(self.link(), ("applied_shared", "noop"))
+                self.assertEqual(self.stalwart.creds, {})
+
+    def test_existing_accounts_mailbox_gets_no_alias(self):
+        self.stalwart.mailboxes[("d-1", "accounts")] = {"id": "k", "aliases": []}
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.sites.last_login, "accounts@acme.co.ke")
+        self.assertEqual(self.stalwart.aliases("jane"), [])
+        self.assertEqual(self.stalwart.aliases("accounts"), [])
+        self.assertEqual(self.stalwart.creds, {("k", "c1"): OURS})
+
+    def test_a_new_accounts_mailbox_takes_over_and_the_old_password_goes(self):
+        self.link()
+        self.stalwart.mailboxes[("d-1", "accounts")] = {"id": "k", "aliases": []}
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.stalwart.creds, {("k", "c2"): OURS})
+        self.assertEqual(self.sites.retired, [])  # same account name, updated in place
+        self.assertEqual(self.record()["accountId"], "k")
+        self.assertNotIn("pendingRevoke", self.record())
+
+    def test_a_changed_domain_and_name_retires_the_old_account(self):
+        self.link()
+        self.frappe.orders = [mail_row(name="CO-2", domain="acme.com", businessName="Acme Ltd")]
+        self.stalwart.domain_name = "acme.com"
+        self.stalwart.domain_description = "murzak-order:CO-2"
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.sites.retired, ["Acme Traders"])
+        self.assertEqual(self.stalwart.creds, {("h", "c2"): OURS})
+
+    def test_other_orders_domain_is_never_used(self):
+        self.stalwart.domain_description = "murzak-order:SOMEONE-ELSE"
+        self.stalwart.domain_id = "other"
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.stalwart.creds, {})
+
+    def test_either_proof_of_ownership_is_enough(self):
+        for description, domain_id in (("murzak-order:CO-1", "d-9"), ("something else", "d-1")):
+            with self.subTest(description=description):
+                self.setUp()
+                self.stalwart.domain_description = description
+                self.stalwart.domain_id = domain_id
+                self.stalwart.mailboxes = {(domain_id, "jane"): {"id": "h", "aliases": []}}
+                self.assertEqual(self.link(), "applied_domain")
+
+    def test_the_oldest_of_two_qualifying_orders_wins_and_is_logged(self):
+        self.frappe.orders.insert(0, mail_row(
+            name="CO-2", domain="acme.com", creation="2026-02-01 00:00:00", stalwartDomainId="d-2"))
+        self.stalwart.more_domains["acme.com"] = {"id": "d-2", "description": "murzak-order:CO-2"}
+        self.stalwart.mailboxes[("d-2", "jane")] = {"id": "m", "aliases": []}
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.sites.default[SITE]["emailId"], "accounts@acme.co.ke")
+        self.assertIn("CO-1", self.log_text())
+        self.assertIn("2 mail orders qualify", self.log_text())
+
+    def test_an_older_order_without_its_domain_is_passed_over(self):
+        self.frappe.orders.append(mail_row(
+            name="CO-0", domain="gone.co.ke", creation="2025-01-01 00:00:00", stalwartDomainId="d-0"))
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.record()["orderName"], "CO-1")
+        self.assertNotIn("mail orders qualify", self.log_text())
+
+    def test_a_vanished_mailbox_falls_back_to_the_shared_sender(self):
+        self.link()
+        self.stalwart.mailboxes = {}
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertNotIn("pendingRevoke", self.record())  # the account is gone, nothing to delete
+
+    def test_an_order_with_no_mailbox_uses_the_shared_sender(self):
+        self.stalwart.mailboxes = {}
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.stalwart.changes(), [])
+
+    def test_stalwart_not_configured_leaves_a_site_with_live_email(self):
+        self.ctx.stalwart = None
+        self.assertEqual(self.link(), "left")
+        self.assertEqual((self.sites.writes, self.record()), ([], None))
+        self.assertIn("not configured", self.log_text())
+
+    def test_stalwart_not_configured_still_gives_others_the_shared_sender(self):
+        self.ctx.stalwart = None
+        self.frappe.orders = []
+        self.assertEqual(self.link(), "applied_shared")
+
+    def test_old_password_is_kept_for_later_without_stalwart(self):
+        self.link()
+        self.ctx.stalwart = None
+        self.frappe.orders = []
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.record()["pendingRevoke"], [ENTRY_C1])
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.record()["pendingRevoke"], [ENTRY_C1])
+        self.ctx.stalwart = self.stalwart
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertNotIn("pendingRevoke", self.record())
+
+    def test_no_shared_config_leaves_lapsed_site_and_credential(self):
+        self.link()
+        self.ctx.shared_from = None
+        self.frappe.orders[0]["status"] = "Cancelled"
+        self.assertEqual(self.link(), "left")
+        self.assertEqual(len(self.stalwart.creds), 1)
+
+    def test_a_customers_own_sender_is_never_replaced(self):
+        own = {"name": "My Gmail", "emailId": "me@gmail.com"}
+        for orders in ([mail_row()], []):
+            with self.subTest(orders=len(orders)):
+                self.frappe.orders = orders
+                self.sites.default[SITE] = dict(own)
+                self.assertEqual(self.link(), "skipped_customer")
+                self.assertEqual(self.sites.default[SITE], own)
+        self.assertEqual((self.sites.writes, self.stalwart.changes()), ([], []))
+        self.assertIsNone(self.record())
+
+    def test_failed_write_keeps_no_credential_and_backs_off(self):
+        self.sites.fail = True
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.record()["retryAfter"], self.clock + 1800)
+        self.assertEqual(self.link(), "backoff")
+        self.assertEqual(self.stalwart.created, 1)
+        self.clock += 1801
+        self.sites.fail = False
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertNotIn("retryAfter", self.record())
+
+    def test_failed_refresh_keeps_the_record_of_what_the_site_uses(self):
+        self.link()
+        self.stalwart.creds.clear()
+        self.sites.fail = True
+        self.assertEqual(self.link(), "failed")
+        kept = self.record()
+        self.assertEqual((kept["accountName"], kept["emailId"]),
+                         ("Acme Traders", "accounts@acme.co.ke"))
+        self.clock += 1801
+        self.sites.fail = False
+        self.assertEqual(self.link(), "applied_domain")
+
+    def test_failed_shared_write_backs_off_and_keeps_the_credential(self):
+        self.link()
+        self.frappe.orders = []
+        self.sites.fail = True
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(len(self.stalwart.creds), 1)
+        self.assertEqual(self.link(), "backoff")
+        self.clock += 1801
+        self.sites.fail = False
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.record(), {"emailId": SHARED})
+
+    def test_dropped_credential_is_recreated(self):
+        self.link()
+        self.stalwart.creds.clear()
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(len(self.stalwart.creds), 1)
+        # The dropped one is not queued: there is nothing left to delete.
+        self.assertNotIn("pendingRevoke", self.record())
+        self.assertEqual(self.link(), "noop")
+
+    def test_a_reused_id_that_belongs_to_another_site_is_not_ours(self):
+        self.link()
+        self.stalwart.creds = {("h", "c1"): f"murzak-erp:{OTHER}"}
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.stalwart.creds[("h", "c1")], f"murzak-erp:{OTHER}")
+        self.assertEqual(len(self.stalwart.creds), 2)
+
+    def test_failed_revoke_is_retried(self):
+        self.link()
+        self.frappe.orders[0]["status"] = "Cancelled"
+        self.stalwart.fail("delete_credential", 1)
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(len(self.stalwart.creds), 1)
+        self.assertEqual(self.record()["pendingRevoke"], [ENTRY_C1])
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertNotIn("pendingRevoke", self.record())
+
+    def test_unreadable_frappe_or_stalwart_leaves_site(self):
+        breakages = {"frappe": lambda: self.frappe.unreadable.add(ACCOUNT)}
+        for method in ("domain", "account", "list_credentials"):
+            breakages[method] = lambda method=method: self.stalwart.fail(method)
+        for name, breakage in breakages.items():
+            with self.subTest(broken=name):
+                self.setUp()
+                self.sites.default[SITE] = dict(SHARED_NOW)
+                breakage()
+                self.assertEqual(self.link(), "failed")
+                self.assertEqual(self.sites.default[SITE], SHARED_NOW)
+                self.assertEqual((self.sites.writes, self.stalwart.changes()), ([], []))
+                self.assertEqual(self.stalwart.creds, {})
+                self.assertIsNone(self.record())  # a failed read does not start a back-off
+
+    def test_unreadable_site_status_is_a_failure(self):
+        statuses = (None, {"site": SITE, "error": "OperationalError: gone"}, {}, {"site": SITE},
+                    {"site": SITE, "default": "acme"}, {"site": SITE, "default": {"name": "x"}})
+        for status in statuses:
+            with self.subTest(status=status):
+                self.assertEqual(ml.link_site(self.ctx, SITE, ACCOUNT, status), "failed")
+        self.assertEqual((self.sites.writes, self.stalwart.changes()), ([], []))
+        self.assertIn("OperationalError: gone", self.log_text())
+
+    def test_lost_state_never_touches_unproven_sender(self):
+        self.link()
+        self.state_path.unlink()
+        self.assertEqual(self.link(), "skipped_customer")
+
+    def test_password_never_logged(self):
+        self.link()
+        self.assertNotIn(self.stalwart.last_secret, self.log_text())
+
+    def test_an_unexpected_error_text_is_never_logged(self):
+        def explode(site, *, password, **kw):
+            raise RuntimeError(f"could not log in with {password}")
+
+        self.sites.apply_domain = explode
+        self.assertEqual(self.link(), "failed")
+        self.assertIn("RuntimeError", self.log_text())
+        self.assertNotIn(self.stalwart.last_secret, self.log_text())
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.link(), "backoff")
+
+    def test_bad_data_for_one_account_is_only_a_failure(self):
+        self.frappe.accounts[ACCOUNT] = {"selected_services": ["not a row"]}
+        self.assertEqual(self.link(), "failed")
+
+    def test_odd_record_values_do_not_stop_the_site(self):
+        self.state.put(SITE, {"retryAfter": "soon", "pendingRevoke": "c1", "credentialId": ["c"]})
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertNotIn("pendingRevoke", self.record())
+
+
+class BackOffRulingTest(LinkCase):
+    """Ruling (a): any failure while applying backs off, and app passwords never pile up."""
+
+    def test_a_mail_server_failure_while_applying_backs_off(self):
+        for method in ("ensure_alias", "create_credential"):
+            with self.subTest(method=method):
+                self.setUp()
+                self.stalwart.fail(method, 1)
+                self.assertEqual(self.link(), "failed")
+                self.assertEqual(self.record(), {"retryAfter": self.clock + 1800})
+                self.assertEqual((self.sites.writes, self.stalwart.creds), ([], {}))
+                self.assertEqual(self.link(), "backoff")
+
+    def test_a_stray_that_cannot_be_deleted_backs_off_before_creating(self):
+        self.stalwart.creds[("h", "x1")] = OURS
+        self.stalwart.fail("delete_credential", 1)
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.stalwart.created, 0)
+        self.assertEqual(self.link(), "backoff")
+
+    def test_lost_create_replies_do_not_pile_up(self):
+        real = self.stalwart.create_credential
+
+        def reply_lost(account_id, description):
+            real(account_id, description)
+            raise ml.StalwartError("x:AppPassword/set: transport TimeoutError")
+
+        self.stalwart.create_credential = reply_lost
+        for _ in range(4):
+            self.assertEqual(self.link(), "failed")
+            self.assertEqual(len(self.stalwart.creds), 1)
+            self.clock += 1801
+        self.stalwart.create_credential = real
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.stalwart.creds, {("h", "c5"): OURS})
+
+    def test_strays_go_before_creating_but_the_recorded_one_and_others_stay(self):
+        self.link()
+        self.sites.default[SITE] = dict(SHARED_NOW)  # set back by hand
+        self.stalwart.creds.update({
+            ("h", "x1"): OURS, ("h", "x2"): f"murzak-erp:{OTHER}", ("h", "x3"): "Jane's phone"})
+        self.stalwart.calls.clear()
+        self.sites.fail = True
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(sorted(i for _, i in self.stalwart.creds), ["c1", "x2", "x3"])
+        changed = [c for c in self.stalwart.changes() if c[0] != "ensure_alias"]
+        self.assertEqual(changed, [("delete_credential", "h", "x1"), ("create_credential", "h"),
+                                   ("delete_credential", "h", "c2")])
+        self.clock += 1801
+        self.sites.fail = False
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(sorted(i for _, i in self.stalwart.creds), ["c3", "x2", "x3"])
+
+    def test_a_new_credential_that_cannot_be_deleted_is_queued(self):
+        self.sites.fail = True
+        self.stalwart.fail("delete_credential", 1)
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.record(),
+                         {"pendingRevoke": [ENTRY_C1], "retryAfter": self.clock + 1800})
+        self.assertEqual(self.link(), "backoff")  # the retry still runs while backing off
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertNotIn("pendingRevoke", self.record())
+
+    def test_a_failed_tidy_up_after_success_does_not_undo_it(self):
+        self.link()
+        self.stalwart.mailboxes[("d-1", "accounts")] = {"id": "k", "aliases": []}
+        real = self.stalwart.list_credentials
+
+        def lists_only_before_the_write(account_id):
+            if self.sites.last_login == "accounts@acme.co.ke":
+                raise ml.StalwartError("x:AppPassword/get: http 500")
+            return real(account_id)
+
+        self.stalwart.list_credentials = lists_only_before_the_write
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.record()["pendingRevoke"], [ENTRY_C1])
+        self.assertNotIn("retryAfter", self.record())
+        self.stalwart.list_credentials = real
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.stalwart.creds, {("k", "c2"): OURS})
+
+
+class PendingRevokeRulingTest(LinkCase):
+    """Ruling (b): a queued deletion never decides a site's result."""
+
+    OLD = {"accountId": "h", "credentialId": "old"}
+
+    def setUp(self):
+        super().setUp()
+        self.stalwart.creds[("h", "old")] = OURS
+
+    def test_a_failure_does_not_change_the_result_or_block_the_apply(self):
+        self.stalwart.mailboxes[("d-9", "old")] = {"id": "z", "aliases": []}
+        self.stalwart.creds = {("z", "q"): OURS}
+        entry = {"accountId": "z", "credentialId": "q"}
+        self.queue(entry)
+        real = self.stalwart.delete_credential
+
+        def refuse_z(account_id, credential_id):
+            if account_id == "z":
+                raise ml.StalwartError("x:AppPassword/set: forbidden")
+            real(account_id, credential_id)
+
+        self.stalwart.delete_credential = refuse_z
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.record()["pendingRevoke"], [entry])
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.record()["pendingRevoke"], [entry])
+
+    def test_a_deleted_mailbox_drops_the_entry(self):
+        self.queue({"accountId": "gone", "credentialId": "q"})
+        self.frappe.orders = []
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertNotIn("pendingRevoke", self.record())
+        self.assertIn(("account_exists", "gone"), self.stalwart.calls)
+
+    def test_an_unreadable_account_list_keeps_the_entry(self):
+        entry = {"accountId": "gone", "credentialId": "q"}
+        self.queue(entry)
+        self.stalwart.fail("account_exists")
+        self.frappe.orders = []
+        self.assertEqual(self.link(), "applied_shared")
+        self.assertEqual(self.record()["pendingRevoke"], [entry])
+        self.assertEqual(self.link(), "noop")
+
+    def test_the_retry_runs_even_when_the_site_cannot_be_read(self):
+        self.queue(self.OLD)
+        self.sites.errors[SITE] = "OperationalError: gone"
+        self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.record(), {})
+
+
+class StateErrorRulingTest(LinkCase):
+    """Ruling (c): the state file is proven writable before anything is changed."""
+
+    def test_the_record_is_written_before_the_first_change(self):
+        seen = []
+        real = self.stalwart.ensure_alias
+
+        def check(*args):
+            seen.append(self.record())
+            real(*args)
+
+        self.stalwart.ensure_alias = check
+        self.link()
+        self.assertEqual(seen, [{}])
+
+    def test_an_unwritable_state_file_changes_nothing(self):
+        for orders in ([mail_row()], []):
+            with self.subTest(orders=len(orders)):
+                self.frappe.orders = orders
+                with self.put_calls_fail():
+                    self.assertEqual(self.link(), "failed")
+                self.assertEqual((self.sites.writes, self.stalwart.changes()), ([], []))
+        self.assertIn("state file", self.log_text())
+
+    def test_an_unwritable_state_file_stops_a_queued_deletion(self):
+        self.queue({"accountId": "h", "credentialId": "old"})
+        self.stalwart.creds[("h", "old")] = OURS
+        with self.put_calls_fail():
+            self.assertEqual(self.link(), "failed")
+        self.assertEqual((self.sites.writes, self.stalwart.changes()), ([], []))
+
+    def test_a_quiet_pass_does_not_write(self):
+        self.link()
+        with self.put_calls_fail():
+            self.assertEqual(self.link(), "noop")
+
+    def test_a_save_lost_after_the_site_was_written_is_loud(self):
+        for orders, address in (([mail_row()], "accounts@acme.co.ke"), ([], SHARED)):
+            with self.subTest(address=address):
+                self.setUp()
+                self.frappe.orders = orders
+                with self.put_calls_fail(from_call=2):
+                    self.assertEqual(self.link(), "failed")
+                self.assertEqual(self.sites.default[SITE]["emailId"], address)
+                (warning,) = [line for line in self.logs if "WARNING" in line]
+                self.assertIn(SITE, warning)
+                self.assertIn(address, warning)
+                self.assertNotIn("app-secret", self.log_text())
+
+    def test_a_credential_in_use_survives_a_lost_save(self):
+        with self.put_calls_fail(from_call=2):
+            self.link()
+        self.assertEqual(len(self.stalwart.creds), 1)
+
+    def test_a_failed_save_while_backing_off_is_only_a_failure(self):
+        self.sites.fail = True
+        with self.put_calls_fail(from_call=2):
+            self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.stalwart.creds, {})
+
+    def test_a_state_read_error_fails_only_that_site(self):
+        self.frappe.accounts["WA-2"] = dict(ACTIVE)
+        self.sites.owners = [(SITE, ACCOUNT), (OTHER, "WA-2")]
+        real = self.state.get
+
+        def get(site):
+            if site == SITE:
+                raise OSError(5, "Input/output error")
+            return real(site)
+
+        with mock.patch.object(self.state, "get", get):
+            self.assertEqual(ml.sweep(self.ctx), 1)
+        self.assertEqual(self.sites.writes, [(OTHER, SHARED)])
+
+
+class CredentialProofRulingTest(LinkCase):
+    """Ruling (d): an app password is this site's only while its id and name both say so."""
+
+    def setUp(self):
+        super().setUp()
+        self.link()  # ("h", "c1")
+        self.stalwart.calls.clear()
+
+    def test_a_dropped_id_is_forgotten_even_if_the_apply_then_fails(self):
+        self.stalwart.creds.clear()
+        self.sites.fail = True
+        self.assertEqual(self.link(), "failed")
+        self.assertNotIn("credentialId", self.record())
+        self.assertNotIn("accountId", self.record())
+        self.assertEqual(self.record()["accountName"], "Acme Traders")
+
+    def test_an_id_now_naming_another_password_is_forgotten_and_left_alone(self):
+        self.stalwart.creds = {("h", "c1"): "Jane's phone"}
+        self.assertEqual(self.link(), "applied_domain")
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): "Jane's phone", ("h", "c2"): OURS})
+        self.assertNotIn("pendingRevoke", self.record())
+
+    def test_a_queued_id_that_is_not_ours_is_dropped_without_a_delete(self):
+        for description in (None, "Jane's phone", f"murzak-erp:{OTHER}"):
+            with self.subTest(description=description):
+                if description:
+                    self.stalwart.creds[("h", "q")] = description
+                self.queue({"accountId": "h", "credentialId": "q"})
+                self.assertEqual(self.link(), "noop")
+                self.assertEqual(self.stalwart.changes(), [])
+                self.assertNotIn("pendingRevoke", self.record())
+
+    def test_the_credential_in_use_is_never_deleted_by_a_stale_entry(self):
+        self.queue(ENTRY_C1)
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): OURS})
+        self.assertNotIn("pendingRevoke", self.record())
+
+
+class DroppedSiteRulingTest(LinkCase):
+    """Ruling (e): a site removed from the bench loses its app passwords and its record."""
+
+    def setUp(self):
+        super().setUp()
+        self.link()  # SITE holds ("h", "c1")
+        self.sites.owners = []
+        self.sites.gone = {SITE}
+
+    def test_its_password_is_deleted_and_its_record_removed(self):
+        self.assertEqual(ml.sweep(self.ctx), 0)
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertEqual(self.state.sites(), [])
+        self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke")])  # no new write
+
+    def test_queued_passwords_go_too_and_nobody_elses(self):
+        self.queue({"accountId": "h", "credentialId": "x1"})
+        self.stalwart.creds.update({("h", "x1"): OURS, ("h", "x3"): "Jane's phone"})
+        ml.sweep(self.ctx)
+        self.assertEqual(self.stalwart.creds, {("h", "x3"): "Jane's phone"})
+        self.assertIsNone(self.record())
+
+    def test_a_failed_revoke_keeps_the_record_for_the_next_pass(self):
+        self.stalwart.fail("delete_credential", 1)
+        self.assertEqual(ml.sweep(self.ctx), 0)
+        self.assertEqual(self.record()["pendingRevoke"], [ENTRY_C1])
+        self.assertEqual(len(self.stalwart.creds), 1)
+        ml.sweep(self.ctx)
+        self.assertEqual(self.stalwart.creds, {})
+        self.assertIsNone(self.record())
+
+    def test_a_reused_id_is_left_alone_and_the_record_goes(self):
+        self.stalwart.creds = {("h", "c1"): f"murzak-erp:{OTHER}"}
+        ml.sweep(self.ctx)
+        self.assertEqual(self.stalwart.creds, {("h", "c1"): f"murzak-erp:{OTHER}"})
+        self.assertIsNone(self.record())
+
+    def test_a_deleted_mailbox_does_not_keep_the_record(self):
+        self.stalwart.mailboxes = {}
+        ml.sweep(self.ctx)
+        self.assertIsNone(self.record())
+
+    def test_without_stalwart_the_record_waits(self):
+        before = self.record()
+        self.ctx.stalwart = None
+        self.assertEqual(ml.sweep(self.ctx), 0)
+        self.assertEqual(self.record(), before)
+
+    def test_a_record_with_no_password_is_simply_removed(self):
+        self.ctx.stalwart = None
+        for record in ({"emailId": SHARED}, {"retryAfter": 1.0}, {}):
+            with self.subTest(record=record):
+                self.state.put(SITE, record)
+                ml.sweep(self.ctx)
+                self.assertIsNone(self.record())
+
+    def test_a_site_not_reported_dropped_keeps_everything(self):
+        self.sites.gone = set()
+        ml.sweep(self.ctx)
+        self.assertEqual(len(self.stalwart.creds), 1)
+        self.assertIsNotNone(self.record())
+
+    def test_an_unwritable_state_file_deletes_nothing(self):
+        self.stalwart.calls.clear()
+        with self.put_calls_fail():
+            self.assertEqual(ml.sweep(self.ctx), 1)
+        self.assertEqual(self.stalwart.changes(), [])
+
+    def test_one_failing_record_does_not_stop_the_others(self):
+        self.state.put(OTHER, {"emailId": SHARED})
+        self.sites.gone = {SITE, OTHER}
+        real = self.state.get
+
+        def get(site):
+            if site == SITE:
+                raise OSError(5, "Input/output error")
+            return real(site)
+
+        with mock.patch.object(self.state, "get", get):
+            self.assertEqual(ml.sweep(self.ctx), 1)
+        self.assertEqual(self.state.sites(), [SITE])
+
+
+class LeftoverCredentialRulingTest(LinkCase):
+    """Ruling (f): a site already on the shared sender keeps no app password."""
+
+    def setUp(self):
+        super().setUp()
+        self.link()  # ("h", "c1")
+        self.frappe.orders = []
+        self.sites.default[SITE] = dict(SHARED_NOW)
+        self.stalwart.calls.clear()
+
+    def test_it_is_revoked_on_a_quiet_pass(self):
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.stalwart.creds, {})
+        for key in ("accountId", "credentialId", "pendingRevoke"):
+            self.assertNotIn(key, self.record())
+        self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke")])
+
+    def test_a_failed_revoke_stays_queued_and_the_result_stands(self):
+        self.stalwart.fail("delete_credential", 1)
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.record()["pendingRevoke"], [ENTRY_C1])
+        self.assertNotIn("credentialId", self.record())
+        self.assertEqual(self.link(), "noop")
+        self.assertEqual(self.stalwart.creds, {})
+
+    def test_nothing_is_deleted_if_the_state_cannot_be_written(self):
+        with self.put_calls_fail():
+            self.assertEqual(self.link(), "failed")
+        self.assertEqual(self.stalwart.changes(), [])
+
+
+class SweepTest(LinkCase):
+    def setUp(self):
+        super().setUp()
+        self.frappe.accounts["WA-2"] = dict(ACTIVE)
+        self.sites.owners = [(SITE, ACCOUNT), (OTHER, "WA-2")]
+
+    def test_sweep_links_every_site(self):
+        self.assertEqual(ml.sweep(self.ctx), 0)
+        self.assertEqual(self.sites.writes, [(SITE, "accounts@acme.co.ke"), (OTHER, SHARED)])
+        self.assertEqual(ml.sweep(self.ctx), 0)
+        self.assertEqual(len(self.sites.writes), 2)
+
+    def test_sweep_continues_after_one_failure(self):
+        self.frappe.unreadable.add(ACCOUNT)
+        self.assertEqual(ml.sweep(self.ctx), 1)
+        self.assertEqual(self.sites.writes, [(OTHER, SHARED)])
+
+    def test_an_unexpected_error_does_not_stop_the_sweep(self):
+        del self.frappe.accounts[ACCOUNT]  # KeyError from the fake
+        self.assertEqual(ml.sweep(self.ctx), 1)
+        self.assertEqual(self.sites.writes, [(OTHER, SHARED)])
+
+    def test_a_site_missing_from_the_status_report_fails_alone(self):
+        real = self.sites.status
+        self.sites.status = lambda sites: {OTHER: real([OTHER])[OTHER]}
+        self.assertEqual(ml.sweep(self.ctx), 1)
+        self.assertEqual(self.sites.writes, [(OTHER, SHARED)])
+
+    def test_status_is_asked_once_for_all_sites(self):
+        asked = []
+        real = self.sites.status
+        self.sites.status = lambda sites: asked.append(sites) or real(sites)
+        ml.sweep(self.ctx)
+        self.assertEqual(asked, [[SITE, OTHER]])
+
+
+class FrappeTest(unittest.TestCase):
+    def frappe(self, status=200, body=None, error=None):
+        self.sent = []
+
+        def http(url, headers):
+            self.sent.append((url, headers))
+            if error:
+                raise error
+            return status, body
+
+        return ml.Frappe("https://erp.example.test/", "KEY1", "SECRET2", http=http)
+
+    def test_web_account(self):
+        doc = {"name": "a/b c", "account_status": "Active"}
+        self.assertEqual(self.frappe(body={"data": doc}).web_account("a/b c"), doc)
+        self.assertEqual(self.sent, [(
+            "https://erp.example.test/api/resource/Web%20Account/a%2Fb%20c",
+            {"Authorization": "token KEY1:SECRET2"})])
+
+    def test_mail_orders_query(self):
+        rows = [mail_row()]
+        self.assertEqual(self.frappe(body={"data": rows}).mail_orders(ACCOUNT), rows)
+        ((url, _),) = self.sent
+        parts = urllib.parse.urlsplit(url)
+        self.assertEqual(parts.path, "/api/resource/Checkout%20Order")
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        self.assertEqual(json.loads(query["filters"]),
+                         [["web_account", "=", ACCOUNT], ["config_json", "like", '%"mailSetup"%']])
+        self.assertEqual(json.loads(query["fields"]),
+                         ["name", "web_account", "status", "creation", "config_json"])
+        self.assertEqual(query["limit_page_length"], "0")
+
+    def test_another_accounts_rows_are_dropped_even_if_the_filter_is_ignored(self):
+        rows = [mail_row(name="THEIRS", web_account="WA-9"), mail_row(name="MINE")]
+        got = self.frappe(body={"data": rows}).mail_orders(ACCOUNT)
+        self.assertEqual([r["name"] for r in got], ["MINE"])
+
+    def test_no_orders_is_an_empty_list(self):
+        self.assertEqual(self.frappe(body={"data": []}).mail_orders(ACCOUNT), [])
+
+    def test_unusable_replies_are_read_errors(self):
+        replies = [(500, {}), (404, {"data": {}}), (200, None), (200, []), (200, {}),
+                   (200, {"data": None}), (200, {"data": "x"}), (200, {"message": "no"})]
+        for status, body in replies:
+            for call in ("web_account", "mail_orders"):
+                with self.subTest(status=status, body=body, call=call):
+                    with self.assertRaises(ml.ReadError):
+                        getattr(self.frappe(status, body), call)(ACCOUNT)
+
+    def test_the_wrong_shape_of_data_is_a_read_error(self):
+        with self.assertRaises(ml.ReadError):
+            self.frappe(body={"data": []}).web_account(ACCOUNT)
+        for data in ({}, ["CO-1"], [{"name": "CO-1"}]):
+            with self.subTest(data=data), self.assertRaises(ml.ReadError):
+                self.frappe(body={"data": data}).mail_orders(ACCOUNT)
+
+    def test_transport_errors_carry_no_credentials(self):
+        broken = self.frappe(error=ValueError("bad header token KEY1:SECRET2"))
+        with self.assertRaises(ml.ReadError) as c:
+            broken.web_account(ACCOUNT)
+        self.assertEqual(str(c.exception), "Web Account: transport ValueError")
+        self.assertNotIn("SECRET2", "".join(traceback.format_exception(c.exception)))
+
+    def test_default_transport_sends_a_get_and_follows_no_redirect(self):
+        seen = []
+
+        def http_open(handler, request):
+            seen.append(request)
+            fields = email.message.Message()
+            fields["Location"] = "http://elsewhere/"
+            response = urllib.response.addinfourl(io.BytesIO(b""), fields, request.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        with mock.patch.object(urllib.request.HTTPHandler, "http_open", http_open):
+            with self.assertRaises(ml.ReadError) as c:
+                ml.Frappe("http://x", "k", "s").web_account(ACCOUNT)
+        self.assertEqual(str(c.exception), "Web Account: http 302")
+        (request,) = seen
+        self.assertEqual((request.get_method(), request.data, request.timeout), ("GET", None, 30))
+        self.assertEqual(request.get_header("Authorization"), "token k:s")
+
+
+SUFFIX = "erp.murzaktech.tech"
+
+
+def write_site(bench, name, config):
+    folder = bench / "sites" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    text = config if isinstance(config, str) else json.dumps(config)
+    (folder / "site_config.json").write_text(text, encoding="utf-8")
+
+
+def mark_bench(bench):
+    (bench / "sites" / "common_site_config.json").write_text("{}", encoding="utf-8")
+
+
+class FakeRun:
+    """Stands in for subprocess.run."""
+
+    def __init__(self, returncode=0, stdout=b"", stderr=b"", error=None):
+        self.result = (returncode, stdout, stderr)
+        self.error = error
+        self.calls = []
+
+    def __call__(self, args, **kw):
+        self.calls.append((args, kw))
+        if self.error:
+            raise self.error
+        code, out, err = self.result
+        return subprocess.CompletedProcess(args, code, out, err)
+
+
+class SitesTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.bench = pathlib.Path(folder.name)
+        (self.bench / "sites").mkdir()
+        self.logs = []
+
+    def sites(self, run=None, **kw):
+        kw.setdefault("mail_host", "mail.example.test")
+        return ml.Sites(self.bench, SUFFIX, ["shop-mail"], log=self.logs.append,
+                        run=run or FakeRun(), **kw)
+
+    def apply(self, sites, **kw):
+        kw = {"name": "Acme Traders", "address": "accounts@acme.co.ke",
+              "login": "jane@acme.co.ke", "password": "pw-123-secret", **kw}
+        sites.apply_domain(SITE, **kw)
+
+    def test_tenant_sites_are_the_stamped_ones(self):
+        mark_bench(self.bench)
+        write_site(self.bench, OTHER, {"murzak_web_account": "WA-2"})
+        write_site(self.bench, SITE, {"murzak_web_account": ACCOUNT, "db_password": "x"})
+        write_site(self.bench, "internal.erp.murzaktech.tech", {"db_password": "x"})
+        write_site(self.bench, "blank.erp.murzaktech.tech", {"murzak_web_account": ""})
+        write_site(self.bench, "odd.erp.murzaktech.tech", {"murzak_web_account": 5})
+        write_site(self.bench, "list.erp.murzaktech.tech", "[]")
+        write_site(self.bench, "bad.erp.murzaktech.tech", "{not json")
+        write_site(self.bench, "api.pos.murzaktech.tech", {"murzak_web_account": "WA-3"})
+        write_site(self.bench, "Upper.erp.murzaktech.tech", {"murzak_web_account": "WA-4"})
+        (self.bench / "sites" / "empty.erp.murzaktech.tech").mkdir()
+        self.assertEqual(self.sites().tenant_sites(), [(SITE, ACCOUNT), (OTHER, "WA-2")])
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn("bad.erp.murzaktech.tech", self.logs[0])
+
+    def test_dropped_sites_are_tenant_names_without_a_folder(self):
+        mark_bench(self.bench)
+        write_site(self.bench, SITE, {"murzak_web_account": ACCOUNT})
+        write_site(self.bench, "internal.erp.murzaktech.tech", {})  # exists, no owner stamp
+        (self.bench / "sites" / "empty.erp.murzaktech.tech").mkdir()
+        names = [SITE, OTHER, "internal.erp.murzaktech.tech", "empty.erp.murzaktech.tech",
+                 "api.pos.murzaktech.tech", "../x.erp.murzaktech.tech", "Bad.erp.murzaktech.tech"]
+        self.assertEqual(self.sites().dropped(names), [OTHER])
+
+    def test_nothing_is_dropped_unless_the_folder_is_plainly_a_bench(self):
+        self.assertEqual(self.sites().dropped([OTHER]), [])  # no common_site_config.json
+        (self.bench / "sites").rmdir()
+        self.assertEqual(self.sites().dropped([OTHER]), [])
+
+    def test_nothing_is_dropped_when_the_folder_cannot_be_read(self):
+        mark_bench(self.bench)
+        sites = self.sites()
+        with mock.patch.object(ml.os, "listdir", side_effect=PermissionError(13, "denied")):
+            self.assertEqual(sites.dropped([OTHER]), [])
+
+    def test_status_reads_every_site_in_one_run_whatever_the_exit_code(self):
+        lines = [json.dumps({"site": SITE, "default": None}),
+                 json.dumps({"site": OTHER, "error": "boom"}), "noise", "[1]",
+                 json.dumps({"site": "stranger", "default": None}), '{"site": ["x"]}']
+        run = FakeRun(1, "\n".join(lines).encode())
+        got = self.sites(run).status([SITE, OTHER])
+        self.assertEqual(got, {SITE: {"site": SITE, "default": None},
+                               OTHER: {"site": OTHER, "error": "boom"}})
+        ((args, kw),) = run.calls
+        self.assertEqual(args, ["shop-mail", "--status", SITE, OTHER])
+        self.assertGreater(kw["timeout"], 0)
+
+    def test_a_site_missing_from_the_output_is_an_error(self):
+        run = FakeRun(0, json.dumps({"site": SITE, "default": None}).encode())
+        got = self.sites(run).status([SITE, OTHER])
+        self.assertIn("error", got[OTHER])
+        self.assertNotIn("error", got[SITE])
+
+    def test_status_that_cannot_run_is_an_error_for_every_site(self):
+        for error in (OSError("no such file"), subprocess.TimeoutExpired("shop-mail", 1)):
+            with self.subTest(error=type(error).__name__):
+                got = self.sites(FakeRun(error=error)).status([SITE, OTHER])
+                self.assertEqual(sorted(got), [SITE, OTHER])
+                self.assertTrue(all("error" in line for line in got.values()))
+
+    def test_no_sites_runs_nothing(self):
+        run = FakeRun()
+        self.assertEqual(self.sites(run).status([]), {})
+        self.assertEqual(run.calls, [])
+
+    def test_the_password_travels_on_stdin_only(self):
+        run = FakeRun()
+        self.apply(self.sites(run), retire="Murzak POS")
+        ((args, kw),) = run.calls
+        self.assertEqual(args, ["shop-mail", "--sender", SITE])
+        self.assertEqual(kw["input"], b"pw-123-secret\n")
+        self.assertNotIn("pw-123-secret", " ".join([*args, *kw["env"].values()]))
+        self.assertTrue(kw["capture_output"])
+        self.assertGreater(kw["timeout"], 0)
+        sent = {k: v for k, v in kw["env"].items() if k.startswith("SENDER_")}
+        self.assertEqual(sent, {
+            "SENDER_NAME": "Acme Traders", "SENDER_ADDRESS": "accounts@acme.co.ke",
+            "SENDER_LOGIN": "jane@acme.co.ke", "SENDER_SMTP_HOST": "mail.example.test",
+            "SENDER_SMTP_PORT": "465", "SENDER_RETIRE_ACCOUNT": "Murzak POS"})
+
+    def test_the_port_is_configurable_and_inherited_sender_settings_are_dropped(self):
+        run = FakeRun()
+        stray = {"SENDER_SMTP_SECURITY": "none", "SENDER_RETIRE_ACCOUNT": "Theirs"}
+        with mock.patch.dict(os.environ, stray):
+            self.apply(self.sites(run, smtp_port="587"))
+            self.sites(run).apply_shared(SITE)
+        first, second = (kw["env"] for _, kw in run.calls)
+        self.assertEqual(first["SENDER_SMTP_PORT"], "587")
+        self.assertNotIn("SENDER_SMTP_SECURITY", first)  # shop-mail derives it from the port
+        self.assertNotIn("SENDER_RETIRE_ACCOUNT", first)
+        self.assertEqual([k for k in second if k.startswith("SENDER_")], [])
+
+    def test_apply_shared(self):
+        run = FakeRun()
+        self.sites(run).apply_shared(SITE, retire="Acme Traders")
+        ((args, kw),) = run.calls
+        self.assertEqual(args, ["shop-mail", SITE])
+        self.assertEqual(kw["env"]["SENDER_RETIRE_ACCOUNT"], "Acme Traders")
+        self.assertFalse(kw["input"])
+
+    def test_failures_are_apply_errors_without_any_output(self):
+        leak = b"traceback: login pw-123-secret refused"
+        runs = [FakeRun(code, leak, leak) for code in (1, 2, 3, 137)]
+        runs += [FakeRun(error=OSError("pw-123-secret")),
+                 FakeRun(error=subprocess.TimeoutExpired("shop-mail", 1, output=leak, stderr=leak)),
+                 FakeRun(error=ValueError("embedded null byte pw-123-secret"))]
+        for run in runs:
+            for call in (self.apply, lambda sites: sites.apply_shared(SITE)):
+                with self.subTest(result=run.result[0], error=type(run.error).__name__):
+                    with self.assertRaises(ml.ApplyError) as c:
+                        call(self.sites(run))
+                    printed = "".join(traceback.format_exception(c.exception))
+                    self.assertNotIn("pw-123-secret", printed)
+        self.assertNotIn("pw-123-secret", "\n".join(self.logs))
+
+    def test_no_mail_host_means_no_domain_sender(self):
+        run = FakeRun()
+        with self.assertRaises(ml.ApplyError):
+            self.apply(self.sites(run, mail_host=None))
+        self.assertEqual(run.calls, [])
+
+
+BASH = os.environ.get("BASH_BIN") or shutil.which("bash")
+FAKE_BENCH_PYTHON = """#!/usr/bin/env bash
+cat >/dev/null
+env | grep -E '^(SHOP_|SENDER_|SMTP_PW=)' >> "$FAKE_LOG"
+[ -z "$FAKE_OUT" ] || printf '%s\\n' "$FAKE_OUT"
+"""
+
+
+@unittest.skipUnless(BASH, "bash is needed to run murzak-shop-mail")
+class ShopMailContractTest(unittest.TestCase):
+    """Sites against the real murzak-shop-mail, with only the bench's Python faked."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = pathlib.Path(folder.name)
+        self.bench = self.tmp / "bench"
+        write_site(self.bench, SITE, {"murzak_web_account": ACCOUNT})
+        python = self.bench / "env" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_bytes(FAKE_BENCH_PYTHON.encode())
+        python.chmod(0o755)
+        self.log = self.tmp / "fake.log"
+        user = subprocess.run([BASH, "-c", "id -un"], capture_output=True, check=True)
+        patched = mock.patch.dict(os.environ, {
+            "HOME": self.tmp.as_posix(), "BENCH_DIR": self.bench.as_posix(),
+            "BENCH_USER": user.stdout.decode().strip(), "FAKE_LOG": self.log.as_posix(),
+            "FAKE_OUT": "", "MURZAK_SHOP_MAIL_ENV": (self.tmp / "none.env").as_posix()})
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.sites = ml.Sites(self.bench, SUFFIX, [BASH, (BIN / "murzak-shop-mail").as_posix()],
+                              mail_host="mail.example.test", log=lambda line: None)
+
+    def test_status(self):
+        os.environ["FAKE_OUT"] = json.dumps({"site": SITE, "default": None})
+        self.assertEqual(self.sites.status([SITE]), {SITE: {"site": SITE, "default": None}})
+
+    def test_domain_sender(self):
+        self.sites.apply_domain(SITE, name="Acme Traders", address="accounts@acme.co.ke",
+                                login="jane@acme.co.ke", password="pw-123-secret",
+                                retire="Murzak POS")
+        got = dict(line.split("=", 1) for line in self.log.read_text().splitlines() if "=" in line)
+        self.assertEqual(got["SMTP_PW"], "pw-123-secret")
+        self.assertEqual(
+            (got["SHOP_SITE"], got["SHOP_MAIL_NAME"], got["SHOP_MAIL_FROM"], got["SHOP_SMTP_USER"]),
+            (SITE, "Acme Traders", "accounts@acme.co.ke", "jane@acme.co.ke"))
+        self.assertEqual((got["SHOP_SMTP_HOST"], got["SHOP_SMTP_PORT"], got["SHOP_SMTP_SECURITY"]),
+                         ("mail.example.test", "465", "ssl"))
+        self.assertEqual(got["SHOP_RETIRE_ACCOUNT"], "Murzak POS")
+
+    def test_unconfigured_shared_sender_is_an_apply_error(self):
+        with self.assertRaises(ml.ApplyError) as c:
+            self.sites.apply_shared(SITE)
+        self.assertIn("exited 3", str(c.exception))
+
+
+STALWART_ENV = """# admin access
+STALWART_URL=http://127.0.0.1:8080/
+STALWART_API_KEY="key #1 secret"
+MAIL_HOST=mail.example.test
+"""
+FRAPPE_ENV = """FRAPPE_BASE_URL=https://erp.example.test/
+export FRAPPE_API_KEY='KEY1'
+FRAPPE_API_SECRET=SECRET2
+"""
+SHOP_ENV = """SHOP_SMTP_HOST=smtp.example.test
+SHOP_SMTP_PASSWORD=$'od\\'d
+SHOP_MAIL_FROM=no-reply@murzaktech.tech   # must be a verified sender
+SHOP_MAIL_NAME=Murzak\\ POS
+"""
+
+
+class MainTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = pathlib.Path(folder.name)
+        self.bench = self.tmp / "bench"
+        write_site(self.bench, SITE, {"murzak_web_account": ACCOUNT})
+        write_site(self.bench, "internal.erp.murzaktech.tech", {})
+        mark_bench(self.bench)
+        self.state_path = self.tmp / "state" / "mail-link.json"
+        self.env_file("frappe.env", FRAPPE_ENV)
+        self.env_file("stalwart.env", STALWART_ENV)
+        self.env_file("shop.env", SHOP_ENV)
+        patched = mock.patch.dict(os.environ, {
+            "BENCH_DIR": str(self.bench), "BENCH_SITE_SUFFIX": SUFFIX,
+            "MURZAK_FRAPPE_ENV": str(self.tmp / "frappe.env"),
+            "MURZAK_STALWART_ENV": str(self.tmp / "stalwart.env"),
+            "MURZAK_SHOP_MAIL_ENV": str(self.tmp / "shop.env"),
+            "MURZAK_MAIL_LINK_STATE": str(self.state_path),
+            "MURZAK_SHOP_MAIL_BIN": "shop-mail-bin"})
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.http_calls = []
+        self.run_fake = FakeRun(0, json.dumps({"site": SITE, "default": None}).encode())
+        self.err = io.StringIO()
+        for target, name, value in ((ml, "_urllib_http", self.http),
+                                    (ml.subprocess, "run", self.run_fake),
+                                    (sys, "stderr", self.err)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def env_file(self, name, text):
+        path = self.tmp / name
+        if path.exists():
+            path.chmod(0o600)
+        path.write_bytes(text.encode())
+        path.chmod(0o600)
+
+    def http(self, url, headers, body=None, timeout=None):
+        self.http_calls.append((url, headers, body))
+        if body is not None:
+            return 200, reply(body["methodCalls"][0][0], {"list": []})
+        return 200, {"data": [] if "Checkout" in url else {"name": ACCOUNT}}
+
+    def context(self):
+        seen = []
+        with mock.patch.object(ml, "sweep", lambda ctx: seen.append(ctx) or 0):
+            self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
+        return seen[0]
+
+    def refused(self, argv=("sweep",)):
+        self.assertEqual(ml.main(list(argv)), 2, self.err.getvalue())
+        self.assertEqual((self.http_calls, self.run_fake.calls), ([], []))
+
+    def test_bad_arguments(self):
+        for argv in ([], ["go"], ["site"], ["sweep", "x"], ["site", SITE, OTHER]):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_bad_site_names(self):
+        for name in ("Bad_Site", "../x." + SUFFIX, "ghost." + SUFFIX, "api.pos.murzaktech.tech",
+                     SITE + "\n", "--help"):
+            with self.subTest(name=name):
+                self.refused(["site", name])
+
+    def test_a_missing_bench_is_refused(self):
+        os.environ["BENCH_DIR"] = str(self.tmp / "nowhere")
+        self.refused()
+
+    def test_a_site_without_the_owner_stamp_is_not_touched(self):
+        self.assertEqual(ml.main(["site", "internal.erp.murzaktech.tech"]), 0)
+        self.assertEqual((self.http_calls, self.run_fake.calls), ([], []))
+
+    def test_a_site_whose_config_cannot_be_read_is_a_failure(self):
+        write_site(self.bench, SITE, "{not json")
+        self.assertEqual(ml.main(["site", SITE]), 1)
+        self.assertEqual(self.run_fake.calls, [])
+
+    def test_site_links_one_site_end_to_end(self):
+        self.assertEqual(ml.main(["site", SITE]), 0, self.err.getvalue())
+        self.assertEqual([args for args, _ in self.run_fake.calls],
+                         [["shop-mail-bin", "--status", SITE], ["shop-mail-bin", SITE]])
+        self.assertEqual(json.loads(self.state_path.read_text()), {SITE: {"emailId": SHARED}})
+        self.assertIn("applied_shared", self.err.getvalue())
+        self.assertNotIn("SECRET2", self.err.getvalue())
+
+    def test_site_exits_1_only_when_it_failed(self):
+        self.run_fake.result = (1, b"", b"")
+        self.assertEqual(ml.main(["site", SITE]), 1)
+
+    def test_sweep_end_to_end(self):
+        self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
+        self.assertEqual(len(self.run_fake.calls), 2)
+
+    def test_sweep_forgets_a_site_removed_from_the_bench(self):
+        ml.State(self.state_path, print).put(OTHER, {"emailId": SHARED})
+        self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
+        self.assertEqual(list(json.loads(self.state_path.read_text())), [SITE])
+
+    def test_configuration_is_read(self):
+        ctx = self.context()
+        self.assertEqual(ctx.shared_from, SHARED)
+        ctx.frappe.web_account(ACCOUNT)
+        ctx.stalwart.domain("acme.co.ke")
+        (frappe_call, stalwart_call) = self.http_calls
+        self.assertEqual(frappe_call[0], "https://erp.example.test/api/resource/Web%20Account/WA-1")
+        self.assertEqual(frappe_call[1], {"Authorization": "token KEY1:SECRET2"})
+        self.assertEqual(stalwart_call[0], "http://127.0.0.1:8080/jmap")
+        self.assertEqual(stalwart_call[1], {"Authorization": "Bearer key #1 secret"})
+        ctx.sites.apply_domain(SITE, name="n", address="a@b", login="a@b", password="p")
+        env = self.run_fake.calls[-1][1]["env"]
+        self.assertEqual((env["SENDER_SMTP_HOST"], env["SENDER_SMTP_PORT"]),
+                         ("mail.example.test", "465"))
+        self.assertNotIn("key #1 secret", env.values())
+        self.assertNotIn("SECRET2", env.values())
+
+    def test_basic_auth_and_port(self):
+        self.env_file("stalwart.env", STALWART_ENV
+                      + "STALWART_AUTH=basic\nSTALWART_API_USER=admin\nMAIL_SMTP_PORT=587\n")
+        ctx = self.context()
+        ctx.stalwart.domain("a.ke")
+        expected = base64.b64encode(b"admin:key #1 secret").decode()
+        self.assertEqual(self.http_calls[0][1], {"Authorization": f"Basic {expected}"})
+        ctx.sites.apply_domain(SITE, name="n", address="a@b", login="a@b", password="p")
+        self.assertEqual(self.run_fake.calls[-1][1]["env"]["SENDER_SMTP_PORT"], "587")
+
+    def test_optional_files_may_be_absent(self):
+        (self.tmp / "stalwart.env").unlink()
+        (self.tmp / "shop.env").unlink()
+        ctx = self.context()
+        self.assertIsNone(ctx.stalwart)
+        self.assertIsNone(ctx.shared_from)
+
+    def test_incomplete_configuration_is_refused_without_echoing_it(self):
+        cases = {
+            "stalwart.env": ["STALWART_URL=http://x\nSTALWART_API_KEY=k3y\n",
+                             STALWART_ENV + "STALWART_AUTH=digest\n",
+                             STALWART_ENV + "STALWART_AUTH=basic\n",
+                             STALWART_ENV + "MAIL_SMTP_PORT=smtp\n",
+                             STALWART_ENV.replace("http://", "ftp://")],
+            "frappe.env": ["FRAPPE_BASE_URL=https://x\nFRAPPE_API_KEY=k3y\n",
+                           FRAPPE_ENV + 'FRAPPE_API_SECRET="k3y\n',
+                           FRAPPE_ENV.replace("https://", "")],
+            "shop.env": ['SHOP_MAIL_FROM="k3y\n'],
+        }
+        for name, texts in cases.items():
+            good = (self.tmp / name).read_text()
+            for text in texts:
+                with self.subTest(name=name, text=text):
+                    self.env_file(name, text)
+                    self.refused()
+            self.env_file(name, good)
+        self.assertNotIn("k3y", self.err.getvalue())
+
+    def test_missing_frappe_settings_are_refused(self):
+        (self.tmp / "frappe.env").unlink()
+        self.refused()
+
+    @unittest.skipUnless(os.name == "posix", "file modes are POSIX only")
+    def test_a_readable_stalwart_file_is_refused(self):
+        for mode in (0o640, 0o604, 0o700):
+            with self.subTest(mode=oct(mode)):
+                (self.tmp / "stalwart.env").chmod(mode)
+                self.refused()
+        (self.tmp / "stalwart.env").chmod(0o400)
+        self.assertIsNotNone(self.context().stalwart)
+
+    def fake_fcntl(self, held):
+        calls = []
+
+        def flock(handle, flags):
+            calls.append((handle.name, flags))
+            if held:
+                raise BlockingIOError(11, "Resource temporarily unavailable")
+
+        return calls, mock.patch.object(
+            ml, "fcntl", mock.Mock(flock=flock, LOCK_EX=2, LOCK_NB=4))
+
+    def test_a_held_lock_means_leave_it_to_the_other_run(self):
+        for argv in (["sweep"], ["site", SITE]):
+            with self.subTest(argv=argv):
+                calls, patched = self.fake_fcntl(held=True)
+                with patched:
+                    self.assertEqual(ml.main(argv), 0)
+                self.assertEqual(calls, [(str(self.state_path) + ".lock", 6)])
+                self.assertEqual((self.http_calls, self.run_fake.calls), ([], []))
+        self.assertIn("lock", self.err.getvalue())
+
+    def test_a_free_lock_is_taken(self):
+        calls, patched = self.fake_fcntl(held=False)
+        with patched:
+            self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(self.run_fake.calls), 2)
+
+    def test_no_fcntl_means_no_lock(self):
+        with mock.patch.object(ml, "fcntl", None):
+            self.assertEqual(ml.main(["sweep"]), 0, self.err.getvalue())
+
+    def test_an_unusable_state_folder_is_a_failure_not_a_crash(self):
+        (self.tmp / "state").write_text("a file where the folder should be")
+        _, patched = self.fake_fcntl(held=False)
+        with patched:
+            self.assertEqual(ml.main(["sweep"]), 1)
+        self.assertEqual(self.run_fake.calls, [])
 
 
 if __name__ == "__main__":
