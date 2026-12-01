@@ -258,9 +258,11 @@ The provisioner calls `murzak-shop-mail` under `timeout`. Run from a terminal,
 give its command a pty of its own) can then be stopped by the terminal instead
 of running. The runner has no terminal; this checks the by-hand case.
 
-**On the server (shell)**, in an interactive SSH terminal, with a test site
-(`SITE` below; use the throwaway site from step 10 if you have it). These are the
-provisioner's own calls; the first two only read:
+**On the server (shell)**, in an interactive SSH terminal. These are the
+provisioner's own calls. The first only reads. **The second can change that
+site's sender and create or delete its app passwords**, so set up the throwaway
+site described in step 10 first and use it as `SITE` below, never a real
+customer's site:
 
 ```bash
 sudo bash -c 'timeout -k 30 120 /usr/local/bin/murzak-shop-mail --status SITE.erp.murzaktech.tech; echo "exit $?"'
@@ -407,13 +409,34 @@ Look for `sweep done:` and the counts.
 - If the log says the state file `is invalid` and was moved to
   `mail-link.json.corrupt.<number>`, later passes started a new, empty file, so
   the sites recorded only in the old one now look like the customer's own. To
-  restore it: stop the runner (`sudo systemctl stop murzak-bench-runner.timer`
-  and wait for a running pass to end), look at both files
-  (`sudo ls -l /var/lib/murzak/` and `sudo cat` each; neither holds a password),
-  copy into the old one any site entries the new file has and it lacks, check it
-  with `sudo python3 -m json.tool FILE`, then put it in place with
-  `sudo install -m 0600 -o root -g root FILE /var/lib/murzak/mail-link.json` and
-  start the timer again. Keep the `.corrupt` copies until it works.
+  restore it:
+  1. Stop the runner (`sudo systemctl stop murzak-bench-runner.timer`), then run
+     `systemctl is-active murzak-bench-runner.service` until it no longer says
+     `active` or `activating`.
+  2. Look at both files (`sudo ls -l /var/lib/murzak/` and `sudo cat` each;
+     neither holds a password).
+  3. Start from the **new** file:
+
+     ```bash
+     sudo cp /var/lib/murzak/mail-link.json /root/mail-link.restore.json
+     sudoedit /root/mail-link.restore.json
+     ```
+
+  4. Add only the site entries that the `.corrupt` copy has and the new file
+     lacks. **Where a site is in both, keep the new file's entry.** An older entry
+     put over a newer one can leave a lapsed customer sending from their domain
+     for good. The `.corrupt` copy is invalid somewhere, so check each entry you
+     take from it.
+  5. Check the result. Only if the first command prints it back without an error,
+     run the other two:
+
+     ```bash
+     sudo python3 -m json.tool /root/mail-link.restore.json
+     sudo install -m 0600 -o root -g root /root/mail-link.restore.json /var/lib/murzak/mail-link.json
+     sudo systemctl start murzak-bench-runner.timer
+     ```
+
+  Keep the `.corrupt` copies until it works.
 - A state file that cannot be *read* (a disk or permission error) is not moved:
   each site logs `the state file could not be used` and is tried again on the
   next pass. Fix the disk or permissions; nothing else is needed.
