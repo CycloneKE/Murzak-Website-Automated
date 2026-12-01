@@ -18,13 +18,15 @@
  * the hosting flow creates, plus the Customer Domain record of ownership.
  *
  * REGISTRATION: see docs/domain-registration-automation.md for the full
- * research trail. In short — Hostinger's catalog only sells .com/.org/.net/.io
- * of Murzak's seven TLDs, so only those attempt live registration; everything
- * else (.co.ke/.ke/.africa, and any TLD where the live attempt fails for any
- * reason) falls through to exactly the pre-existing "pending" queue a human
- * already works from. Registration is best-effort and never blocks the
- * fulfilment records above from being created — a customer's purchase request
- * and ownership record exist regardless of whether automation could complete.
+ * research trail. In short — it runs only when DOMAIN_AUTO_REGISTER_ENABLED is
+ * "true". Hostinger's catalog only sells .com/.org/.net/.io of Murzak's seven
+ * TLDs, so only those attempt live registration; everything else
+ * (.co.ke/.ke/.africa, any TLD while the switch is off, and any TLD where the
+ * live attempt fails for any reason) falls through to exactly the pre-existing
+ * "pending" queue a human already works from. Registration is best-effort and
+ * never blocks the fulfilment records above from being created — a customer's
+ * purchase request and ownership record exist regardless of whether automation
+ * could complete.
  *
  * Everything here is best-effort and never throws. The invoice is already paid
  * by the time this runs; a Frappe hiccup must not roll that back. Anything
@@ -82,18 +84,34 @@ async function findExistingPurchaseRequest(client, webAccount, fullDomain) {
 }
 
 /**
+ * Registration spends real money on the Hostinger account, and a Paid invoice
+ * is not proof that real money came in (the payment rails can be on sandbox).
+ * So it is off unless an operator turns it on; only the exact value "true" does.
+ * The HOSTINGER_API_TOKEN is no substitute: email DNS needs it too.
+ */
+function autoRegistrationEnabled() {
+  return process.env.DOMAIN_AUTO_REGISTER_ENABLED === "true";
+}
+
+/**
  * Attempt live registration for one domain. Returns {ok:true, registrar,
  * expiresOn} on success or {ok:false, reason} on anything short of that —
  * never throws, so a failure here is indistinguishable to the caller from
  * "this TLD was never automatable in the first place."
  *
- * Every step that CAN fail independently is allowed to: an unconfigured
- * token, a TLD Hostinger doesn't sell, no usable payment method, no WHOIS
- * profile and no way to create one, or the purchase call itself. Any of these
- * simply means the domain stays in the pre-existing manual queue — nothing
- * here is a customer-visible error.
+ * Every step that CAN fail independently is allowed to: the switch being off,
+ * an unconfigured token, a TLD Hostinger doesn't sell, no usable payment
+ * method, no WHOIS profile and no way to create one, or the purchase call
+ * itself. Any of these simply means the domain stays in the pre-existing manual
+ * queue — nothing here is a customer-visible error.
  */
 async function attemptLiveRegistration(fullDomain, requestedTld) {
+  if (!autoRegistrationEnabled()) {
+    return {
+      ok: false,
+      reason: "automatic registration is off (DOMAIN_AUTO_REGISTER_ENABLED) — stays on the manual queue",
+    };
+  }
   if (!hostingerDomains.isConfigured()) {
     return { ok: false, reason: hostingerDomains.configError() };
   }

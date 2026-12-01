@@ -25,11 +25,13 @@ function section(name) { console.log(`\n# ${name}`); }
 const hostingerDomains = require("../services/hostingerDomains");
 const { attemptLiveRegistration, fulfilPurchasedDomains } = require("../services/domainPurchaseFulfilment");
 
-function withEnv(vars, fn) {
+// Async so the variables stay set until fn has finished, not just until its
+// first await: the registration switch is read late in the fulfilment flow.
+async function withEnv(vars, fn) {
   const prev = {};
   for (const k of Object.keys(vars)) prev[k] = process.env[k];
   Object.assign(process.env, vars);
-  try { return fn(); }
+  try { return await fn(); }
   finally {
     for (const k of Object.keys(vars)) {
       if (prev[k] === undefined) delete process.env[k];
@@ -50,7 +52,59 @@ async function withStubs(stubs, fn) {
 
 const HD = hostingerDomains;
 
+// Every registrar call, recorded and answered as a success, so a test can prove
+// none of them ran. Nothing here reaches the network.
+function recordingRegistrar(calls) {
+  const rec = (name, result) => [HD, name, async () => { calls.push(name); return result; }];
+  return [
+    [HD, "isConfigured", () => true],
+    [HD, "configError", () => null],
+    rec("findDomainCatalogItem", { itemId: "hostingercom-domain-com" }),
+    rec("hasUsablePaymentMethod", true),
+    rec("ensureWhoisProfile", 15270696),
+    rec("purchaseDomain", { expires_at: "2027-08-17T00:00:00Z" }),
+    rec("enablePrivacyProtection", undefined),
+  ];
+}
+
+// Switched on for the whole file; the "switch off" sections override it.
+process.env.DOMAIN_AUTO_REGISTER_ENABLED = "true";
+
 (async () => {
+  section("registration switch: unset or not exactly \"true\" -> no registrar call at all");
+  for (const value of ["", "false", "1", "yes", "TRUE", undefined]) {
+    const calls = [];
+    const prev = process.env.DOMAIN_AUTO_REGISTER_ENABLED;
+    if (value === undefined) delete process.env.DOMAIN_AUTO_REGISTER_ENABLED;
+    else process.env.DOMAIN_AUTO_REGISTER_ENABLED = value;
+    try {
+      const r = await withStubs(recordingRegistrar(calls), () => attemptLiveRegistration("acme.com", ".com"));
+      ok(r.ok === false && /DOMAIN_AUTO_REGISTER_ENABLED/.test(r.reason), `${JSON.stringify(value)}: refused, naming the switch`);
+      ok(calls.length === 0, `${JSON.stringify(value)}: nothing is looked up or bought (called: ${calls.join(",") || "none"})`);
+    } finally {
+      process.env.DOMAIN_AUTO_REGISTER_ENABLED = prev;
+    }
+  }
+
+  section("registration switch off: a paid domain still gets its records and waits for staff");
+  await withEnv({ DOMAIN_AUTO_REGISTER_ENABLED: "" }, async () => {
+    const calls = [];
+    const client = {
+      puts: [],
+      posts: [],
+      async get() { return { data: { data: [] } }; },
+      async post(url, body) { this.posts.push({ url, body }); return { data: { data: { name: "PR-1", ...body } } }; },
+      async put(url, body) { this.puts.push({ url, body }); return { data: { data: {} } }; },
+    };
+    const summary = await withStubs(recordingRegistrar(calls), () =>
+      fulfilPurchasedDomains(client, "ACC-1", [{ serviceId: "domain-com", domainChoice: "acme.com" }]));
+    ok(summary.requests === 1 && summary.domains === 1, "purchase request and ownership record are still created");
+    ok(client.posts.some((p) => p.body?.full_domain === "acme.com" && p.body?.status === "pending"), "the request is queued as pending");
+    ok(summary.registered === 0 && summary.errors.length === 0, "not registered, and not reported as an error");
+    ok(calls.length === 0, "no registrar call");
+    ok(client.puts.length === 0, "no status change");
+  });
+
   section("attemptLiveRegistration: not configured -> ok:false, never throws");
   await withEnv({ HOSTINGER_API_TOKEN: "" }, async () => {
     const r = await attemptLiveRegistration("acme.com", ".com");

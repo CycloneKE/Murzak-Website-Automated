@@ -4,6 +4,20 @@ How `.com`/`.org`/`.net`/`.io` purchases at checkout get registered with
 Hostinger automatically, why the other three TLDs Murzak sells don't, and the
 research trail behind both. Written 2026-08-17.
 
+## Off by default
+
+Automatic registration runs only when `DOMAIN_AUTO_REGISTER_ENABLED` is exactly
+`true`. It spends real money on the Hostinger card for any domain invoice marked
+Paid, and a sandbox payment marks an invoice Paid too. Keep it off until
+`MPESA_ENV` and `PAYPAL_ENV` are both `live`.
+
+While it is off, a paid domain still gets its purchase request and ownership
+record, both `pending`, and staff register it by hand. Turning it on later does
+not sweep those up, but if one of their invoices is synced again (the customer
+can trigger that for a Paid invoice) a domain still `pending` **will** be
+registered. Before turning it on, close out every `pending` domain that should
+not be bought, test purchases in particular.
+
 ## What triggered this
 
 "Domains today are availability-lookup only — why can't a purchased domain
