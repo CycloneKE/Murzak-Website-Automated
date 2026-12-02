@@ -27,7 +27,7 @@ const TLD_NOTES: Record<string, string> = {
 
 const CloudDomains: React.FC<Props> = ({ onNavigate, isLoggedIn = false }) => {
   const afterPayment = [
-    { t: 'It is registered in your name', s: 'You own the domain. We handle the registration and keep it renewed each year while you keep paying for it.' },
+    { t: 'It is registered in your name', s: 'Our team registers the name for you and emails you when it is done. You own the domain; we keep it renewed each year while you keep paying for it.' },
     { t: 'It shows up in your portal', s: 'See the renewal date and connect the domain to a website, app or mailboxes you run with us.' },
     { t: 'Use it wherever you like', s: 'Hosting with us is optional. You can point the domain at any other provider.' },
   ];
@@ -35,7 +35,7 @@ const CloudDomains: React.FC<Props> = ({ onNavigate, isLoggedIn = false }) => {
   const faqs: FaqItem[] = [
     { q: 'What exactly am I paying for?', a: 'One year of registration for the name you picked. The price in the search results is the full amount due today; there is no setup fee.' },
     { q: 'How do I pay?', a: 'In Kenyan shillings, by M-Pesa or card, on the checkout page after you review your order.' },
-    { q: 'How long until the domain is mine?', a: '.com, .org, .net and .io are registered as soon as your payment goes through. .co.ke, .ke and .africa are registered by our team after payment, and we email you when it is done.' },
+    { q: 'How long until the domain is mine?', a: 'Our team registers every domain after your payment goes through, and we email you when it is done. For .co.ke, .ke and .africa we also confirm the name is free after you order; if it is taken we refund you in full or switch you to another name.' },
     { q: 'What happens after the first year?', a: 'The domain renews once a year at the price listed on this page. You will see the renewal date in your portal.' },
     { q: 'I already own a domain. Can I use it with Murzak?', a: 'Yes. You do not need to buy one here. When you set up a website, app or email with us you can choose to use a domain you already own.' },
   ];

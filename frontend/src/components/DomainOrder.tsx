@@ -15,11 +15,10 @@ import { toUserMessage } from "../services/errors";
 const PENDING_KEY = "murzak.domain.pending";
 const PENDING_TTL_MS = 30 * 60 * 1000;
 
-// Endings Hostinger registers for us the moment payment clears; the rest are
-// registered by the team.
-const INSTANT_TLDS = [".com", ".org", ".net", ".io"];
-
-type Pick = { domain: string; priceKes: number };
+// Every domain is registered by our team after payment. Automatic registration
+// is off by default on the server (DOMAIN_AUTO_REGISTER_ENABLED), so the copy
+// never promises it; it stays true if the switch is turned on later.
+type Pick = { domain: string; priceKes: number; unverified?: boolean };
 
 function readPending(): string | null {
   try {
@@ -60,7 +59,7 @@ export default function DomainOrder({ isLoggedIn, onNavigate, returnTo }: Props)
     checkDomain(domain.slice(0, -tld.length), [option]).then((results) => {
       const hit = results.find((r) => r.domain === domain);
       if (!live) return;
-      if (hit?.available) setPick({ domain: hit.domain, priceKes: hit.priceKes });
+      if (hit?.available) setPick({ domain: hit.domain, priceKes: hit.priceKes, unverified: hit.unverified });
       else setError(`${domain} is no longer available. Search for another name.`);
     });
     return () => {
@@ -69,7 +68,6 @@ export default function DomainOrder({ isLoggedIn, onNavigate, returnTo }: Props)
   }, []);
 
   const tld = pick ? tldOfDomain(pick.domain) : null;
-  const instant = !!tld && INSTANT_TLDS.includes(tld);
   const step = pick ? 1 : 0;
 
   const continueToPayment = async () => {
@@ -132,9 +130,9 @@ export default function DomainOrder({ isLoggedIn, onNavigate, returnTo }: Props)
 
       <DomainSearch
         selectedDomain={pick?.domain}
-        onSelect={(domain, priceKes) => {
+        onSelect={(domain, priceKes, unverified) => {
           setError("");
-          setPick({ domain, priceKes });
+          setPick({ domain, priceKes, unverified });
         }}
         hideSelectionNote
         label="Type the name you want"
@@ -180,9 +178,10 @@ export default function DomainOrder({ isLoggedIn, onNavigate, returnTo }: Props)
           </dl>
 
           <p className="mt-4 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-            {instant
-              ? "The name is registered to you as soon as your payment goes through."
-              : "After payment our team registers the name for you and emails you when it is done."}{" "}
+            {pick.unverified
+              ? "We could not check this name live, so we confirm it is free after you order. If it is taken we refund you in full or switch you to another name. "
+              : ""}
+            After payment our team registers the name for you and emails you when it is done.{" "}
             It renews once a year at the price shown, and you manage it from your portal.
           </p>
 
