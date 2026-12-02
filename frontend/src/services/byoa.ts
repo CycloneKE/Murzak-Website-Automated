@@ -18,7 +18,9 @@ async function handleJson<T>(res: Response): Promise<T> {
       requiresPurchase?: boolean;
       serviceId?: string;
       status?: number;
+      code?: string;
     };
+    err.code = data?.code;
     err.requiresPurchase = !!data?.requiresPurchase;
     err.serviceId = data?.serviceId;
     err.status = res.status;
@@ -27,12 +29,38 @@ async function handleJson<T>(res: Response): Promise<T> {
   return data;
 }
 
-export async function fetchGithubRepos(): Promise<Repository[]> {
+export interface GithubReposResult {
+  repos: Repository[];
+  // Private repos are left out (App Hosting builds public repos only); when
+  // any were, privateNote says so in customer-readable words.
+  privateExcluded: number;
+  privateNote: string;
+}
+
+// Thrown when the account has not connected GitHub — the wizard shows its
+// Connect step for this, and an error + retry for anything else.
+export class GithubNotConnectedError extends Error {
+  constructor() {
+    super('GitHub not connected.');
+    this.name = 'GithubNotConnectedError';
+  }
+}
+
+export async function fetchGithubRepos(): Promise<GithubReposResult> {
   const res = await fetch('/api/byoa/github/repos', {
     credentials: 'include'
   });
-  const data = await handleJson<{ ok: true; repos: Repository[] }>(res);
-  return data.repos;
+  try {
+    const data = await handleJson<{ ok: true; repos: Repository[]; privateExcluded?: number; privateNote?: string }>(res);
+    return {
+      repos: data.repos,
+      privateExcluded: data.privateExcluded ?? 0,
+      privateNote: data.privateNote ?? '',
+    };
+  } catch (err) {
+    if ((err as { code?: string }).code === 'github_not_connected') throw new GithubNotConnectedError();
+    throw err;
+  }
 }
 
 export async function analyzeRepository(repoUrl: string): Promise<StackDetails> {

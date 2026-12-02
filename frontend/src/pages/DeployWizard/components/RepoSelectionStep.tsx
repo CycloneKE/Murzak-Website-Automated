@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Github, Search, Globe, Lock, Loader2 } from 'lucide-react';
 import { Repository } from '../types';
-import { fetchGithubRepos } from '../../../services/byoa';
+import { fetchGithubRepos, GithubNotConnectedError } from '../../../services/byoa';
+import { toUserMessage } from '../../../services/errors';
 
 interface Props {
   onNext: (repo: Repository) => void;
@@ -14,6 +15,8 @@ export const RepoSelectionStep: React.FC<Props> = ({ onNext }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [customRepo, setCustomRepo] = useState('');
   const [error, setError] = useState('');
+  const [privateNote, setPrivateNote] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     // Check url params for error
@@ -24,25 +27,26 @@ export const RepoSelectionStep: React.FC<Props> = ({ onNext }) => {
 
     // Attempt to fetch repos. If it succeeds, the user is connected.
     const loadRepos = async () => {
+      setIsLoading(true);
       try {
         const data = await fetchGithubRepos();
-        if (data && data.length > 0) {
-          setRepos(data);
-          setIsConnected(true);
-        } else {
-          // Connected but 0 repos
-          setIsConnected(true);
-        }
+        setRepos(data.repos);
+        setPrivateNote(data.privateNote);
+        setIsConnected(true);
       } catch (err) {
-        // Not connected or error fetching
         setIsConnected(false);
+        // Only "not connected" is a Connect-step case; anything else is a
+        // real failure we must not paper over as "please connect".
+        if (!(err instanceof GithubNotConnectedError)) {
+          setError(toUserMessage(err, "We couldn't load your repositories. Please try again."));
+        }
       } finally {
         setIsLoading(false);
       }
     };
 
     loadRepos();
-  }, []);
+  }, [reloadKey]);
 
   const handleConnect = () => {
     window.location.href = '/api/byoa/github/auth';
@@ -79,6 +83,14 @@ export const RepoSelectionStep: React.FC<Props> = ({ onNext }) => {
           <Github className="w-5 h-5" />
           <span>Continue with GitHub</span>
         </button>
+        {error && !error.toLowerCase().includes('authentication failed') && (
+          <button
+            onClick={() => { setError(''); setReloadKey((k) => k + 1); }}
+            className="mt-4 text-sm text-gray-400 hover:text-white underline"
+          >
+            Try again
+          </button>
+        )}
       </div>
     );
   }
@@ -97,6 +109,10 @@ export const RepoSelectionStep: React.FC<Props> = ({ onNext }) => {
             onChange={(e) => setSearchQuery(e.target.value)}
           />
         </div>
+
+        {privateNote && (
+          <p className="px-4 py-3 text-sm text-amber-300/90 border-b border-white/10">{privateNote}</p>
+        )}
 
         {/* Repo List */}
         <div className="max-h-[400px] overflow-y-auto custom-scrollbar p-2 space-y-1">

@@ -426,6 +426,21 @@ async function provisionApp(job, opts) {
 
   if (existing) {
     const uuid = existing.uuid || existing.id || name;
+    // The BYOA wizard re-queues this job with a NEW repo/branch for an app that
+    // already exists. Point the Coolify application at it BEFORE deploying —
+    // otherwise the deploy silently rebuilds the old repo. Not best-effort:
+    // a failed update must fail the job visibly, never deploy stale code.
+    try {
+      await client.patch(`/api/v1/applications/${encodeURIComponent(uuid)}`, {
+        git_repository: repo.url,
+        git_branch: repo.branch,
+      });
+    } catch (e) {
+      throw new Error(
+        `coolify: could not update the application's git repository/branch to ${repo.url}#${repo.branch} ` +
+          `(${e.response?.data?.message || e.message}) — not deploying the old code`
+      );
+    }
     return await finalizeApp(client, c, job, uuid, repo, opts, { recovered: true });
   }
 

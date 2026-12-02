@@ -36,7 +36,9 @@ module.exports = (routeContext) => {
   router.get('/github/auth', (req, res) => {
     const clientId = process.env.GITHUB_CLIENT_ID || 'mock_github_client_id';
     const redirectUri = `${req.protocol}://${req.get('host')}/api/byoa/github/callback`;
-    const scope = 'repo read:user';
+    // public_repo (not `repo`): only public repositories are deployable, so we
+    // don't ask for read/write access to the customer's private code.
+    const scope = 'public_repo read:user';
     const authUrl = `https://github.com/login/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${scope}`;
     res.redirect(authUrl);
   });
@@ -66,9 +68,29 @@ module.exports = (routeContext) => {
    */
   router.get('/github/repos', async (req, res) => {
     try {
-      const token = req.session.githubToken || 'mock_github_token_12345';
-      const repos = await byoaService.fetchGithubRepos(token);
-      res.json({ ok: true, repos });
+      // No silent mock fallback: an account that never connected GitHub gets
+      // a clear "not connected" so the wizard shows its Connect step.
+      const token = byoaService.resolveGithubToken(req.session?.githubToken);
+      if (!token) {
+        return res.status(401).json({
+          ok: false,
+          code: 'github_not_connected',
+          error: 'GitHub not connected. Connect your GitHub account to pick a repository.',
+        });
+      }
+      const all = await byoaService.fetchGithubRepos(token);
+      // Coolify builds through its PUBLIC-repo endpoint (Coolify 4.x private
+      // repos need a GitHub App source or a deploy key, neither of which an
+      // OAuth user token can supply), so private repos would only fail after
+      // the customer committed. Say so instead of listing them.
+      const repos = all.filter((r) => !r.private);
+      const privateExcluded = all.length - repos.length;
+      res.json({
+        ok: true,
+        repos,
+        privateExcluded,
+        ...(privateExcluded > 0 ? { privateNote: byoaService.PRIVATE_REPO_NOTE } : {}),
+      });
     } catch (error) {
       console.error('[ByoaRoutes] Fetch Repos Error:', error);
       res.status(500).json({ ok: false, error: 'Failed to fetch repositories' });
@@ -133,6 +155,12 @@ module.exports = (routeContext) => {
       const repoUrl = String(config?.repository?.url || '').trim();
       if (!repoUrl || !isValidRepoUrl(repoUrl)) {
         return res.status(400).json({ ok: false, error: 'No valid repository selected.' });
+      }
+      if (config?.repository?.private === true) {
+        return res.status(400).json({
+          ok: false,
+          error: byoaService.PRIVATE_REPO_NOTE,
+        });
       }
       const branch = String(config?.branch || '').trim();
       const sourceCode = branch && branch !== 'main' ? `${repoUrl}#${branch}` : repoUrl;
