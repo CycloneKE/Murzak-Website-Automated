@@ -100,6 +100,75 @@ export const CLOUD_OFFERS: StoreOffer[] = [
   },
 ];
 
+/**
+ * Ready-made apps: each is installed automatically after payment (templates in
+ * backend/services/provisioning/lanes/cloudApps.js and the coolify lane). They
+ * sell through the Cloud launch dialog, so each path opens it on that product.
+ *
+ * Several prices here are still PLACEHOLDERS in serviceCatalog.ts (Ghost,
+ * Nextcloud, NocoDB, Uptime Kuma). The owner chose on 2026-12-02 to list them
+ * at those prices anyway; changing a price in the catalog changes it here.
+ * Do not describe backups or uptime for these: neither is verified.
+ */
+export const APP_OFFERS: StoreOffer[] = [
+  {
+    key: "invoicing",
+    name: "Invoicing",
+    what: "Send invoices, track payments and keep your clients in one place.",
+    priceIds: ["starter-invoicing"],
+    path: "/cloud?launch=starter-invoicing",
+    launchId: "starter-invoicing",
+  },
+  {
+    key: "scheduling",
+    name: "Scheduling",
+    what: "Booking pages, calendar sync and meeting scheduling.",
+    priceIds: ["starter-scheduling"],
+    path: "/cloud?launch=starter-scheduling",
+    launchId: "starter-scheduling",
+  },
+  {
+    key: "esign",
+    name: "E-signature",
+    what: "Send documents for signature and see who has signed.",
+    priceIds: ["starter-esign"],
+    path: "/cloud?launch=starter-esign",
+    launchId: "starter-esign",
+  },
+  {
+    key: "files",
+    name: "Files & calendar (Nextcloud)",
+    what: "Your own private file storage and sharing, with calendar and contacts.",
+    priceIds: ["starter-nextcloud"],
+    path: "/cloud?launch=starter-nextcloud",
+    launchId: "starter-nextcloud",
+  },
+  {
+    key: "blog",
+    name: "Blog & newsletters (Ghost)",
+    what: "Publish articles and send newsletters from your own site.",
+    priceIds: ["starter-ghost"],
+    path: "/cloud?launch=starter-ghost",
+    launchId: "starter-ghost",
+  },
+  {
+    key: "nocode",
+    name: "No-code database (NocoDB)",
+    what: "A spreadsheet-style database for building internal tools and APIs without code.",
+    priceIds: ["starter-nocodb"],
+    path: "/cloud?launch=starter-nocodb",
+    launchId: "starter-nocodb",
+  },
+  {
+    key: "monitoring",
+    name: "Uptime monitoring",
+    what: "Watch your websites and services and get alerted when one goes down.",
+    priceIds: ["starter-uptime-kuma"],
+    path: "/cloud?launch=starter-uptime-kuma",
+    launchId: "starter-uptime-kuma",
+  },
+];
+
 export type OfferPrice = {
   /** Cheapest price among the offer's ids, in KES. */
   kes: number;

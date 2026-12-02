@@ -214,6 +214,20 @@ test.describe('MKT-06 — legacy route redirects replace history (no back-button
     await expect(page.getByText('What do you want to launch?')).toBeVisible();
     await expect(page.getByText('App Hosting (Node.js / Docker)').first()).toBeVisible();
   });
+
+  test('ready-made apps are listed on /cloud and /pricing, and launch opens on that app', async ({ page }) => {
+    await page.goto('/cloud');
+    for (const key of ['invoicing', 'scheduling', 'esign', 'files', 'blog', 'nocode', 'monitoring']) {
+      await expect(page.getByTestId(`cloud-app-${key}`)).toContainText(/KES\s?[\d,]+\/mo/);
+    }
+    await page.getByTestId('cloud-app-files').getByRole('button', { name: 'Launch' }).click();
+    await expect(page.getByText('What do you want to launch?')).toBeVisible();
+    await expect(page.getByText('Nextcloud (Files & Collaboration)').first()).toBeVisible();
+
+    await page.goto('/pricing');
+    await expect(page.getByTestId('price-row-invoicing')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('price-row-monitoring')).toContainText(/KES\s?[\d,]+\/mo/);
+  });
 });
 
 test.describe('MKT-09 — currency consistency (KES only, no stray USD)', () => {
