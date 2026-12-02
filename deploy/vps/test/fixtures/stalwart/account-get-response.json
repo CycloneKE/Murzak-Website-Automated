@@ -1,0 +1,66 @@
+{
+  "methodResponses": [
+    [
+      "x:Account/get",
+      {
+        "accountId": "b",
+        "list": [
+          {
+            "name": "owner",
+            "domainId": "d",
+            "credentials": {
+              "0": {
+                "credentialId": "a",
+                "secret": "<redacted>",
+                "expiresAt": null,
+                "allowedIps": {},
+                "@type": "Password"
+              }
+            },
+            "createdAt": "2026-11-30T13:02:19Z",
+            "memberGroupIds": {},
+            "memberTenantId": null,
+            "roles": {
+              "@type": "User"
+            },
+            "permissions": {
+              "@type": "Inherit"
+            },
+            "quotas": {
+              "maxDiskQuota": 104857600
+            },
+            "aliases": {
+              "0": {
+                "enabled": true,
+                "name": "keep",
+                "domainId": "d",
+                "description": null
+              },
+              "1": {
+                "enabled": true,
+                "name": "accounts",
+                "domainId": "d",
+                "description": null
+              }
+            },
+            "externalId": null,
+            "description": null,
+            "locale": "en-US",
+            "timeZone": null,
+            "encryptionAtRest": {
+              "@type": "Disabled"
+            },
+            "@type": "User",
+            "usedDiskQuota": 0,
+            "emailAddress": "owner@mailprobe.example.com",
+            "id": "h"
+          }
+        ],
+        "notFound": []
+      },
+      "c0"
+    ]
+  ],
+  "sessionState": "42400441",
+  "omittedFromReport": 2
+}

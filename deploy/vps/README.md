@@ -19,6 +19,8 @@ the design and the reasoning behind it.
 | `bin/murzak-bench-provision` | `/usr/local/bin/murzak-bench-provision` | 0755 root:root |
 | `bin/murzak-bench-runner` | `/usr/local/bin/murzak-bench-runner` | 0755 root:root |
 | `bin/murzak-shop-mail` | `/usr/local/bin/murzak-shop-mail` | 0755 root:root |
+| `bin/murzak-mail-link` | `/usr/local/bin/murzak-mail-link` | 0755 root:root |
+| none (written on the server, never in git) | `/etc/murzak/stalwart-admin.env` | 0600 root:root |
 | `bin/murzak-shop-setup` | `/usr/local/bin/murzak-shop-setup` | 0755 root:root |
 | `bin/murzak-shop-lifecycle` | `/usr/local/bin/murzak-shop-lifecycle` | 0755 root:root |
 | `systemd/murzak-bench-runner.service` | `/etc/systemd/system/murzak-bench-runner.service` | 0644 root:root |
@@ -324,8 +326,10 @@ and inventing one would be worse than returning nothing.
 
 A new shop starts with no Email Account, so its own "Email me a code" password
 reset fails with "We could not send the email just now". `bin/murzak-shop-mail`
-adds one, and `murzak-bench-provision` calls it for every new POS shop (a
-failure there never blocks the build; it only logs a warning).
+adds one. `murzak-bench-provision` sets up email for every new site through
+`murzak-mail-link` (next section). When that script is missing or fails, it calls
+`murzak-shop-mail` itself, only for a POS shop that has no sender. A failure
+there never blocks the build; it only logs a warning.
 
 **Use a dedicated key from a transactional mail provider (Brevo, Mailgun, Amazon
 SES), never the Gmail account that api.pos uses.** Every shop owner is System
@@ -340,6 +344,7 @@ One-time setup on the VPS:
    gives you SPF and DKIM DNS records; add a DMARC record too), then create an
    SMTP key.
 2. Install the script: `sudo install -m 0755 bin/murzak-shop-mail /usr/local/bin/`
+   (before a newer `murzak-bench-provision`, which uses its `--status` mode).
 3. Create the config. The password prompt does not echo and never lands in shell
    history, and `%q` quotes it safely:
 
@@ -371,8 +376,23 @@ Saving the account makes Frappe open a real SMTP connection, so a wrong host,
 login or key fails right there with the provider's message.
 
 To rotate the key, edit `/etc/murzak/shop-mail.env` and re-run
-`murzak-shop-mail` for every shop (it accepts several site names). It updates
-the existing account in place.
+`murzak-shop-mail` for every shop that uses the shared sender (it accepts
+several site names; `sudo murzak-shop-mail --status <sites>` shows which address
+each one sends from). It updates the existing account in place.
+
+## Business email as the ERP/POS sender
+
+`bin/murzak-mail-link` makes a customer's ERP/POS site send as
+`accounts@<their own domain>` while their account has live Business Email, and
+as the shared sender above otherwise. A sender the customer set up themselves is
+never replaced. `murzak-bench-runner` runs it on every pass (10 minute limit) and
+`murzak-bench-provision` for each new site (5 minute limit), each with a forced
+kill 30 seconds after the limit; neither can fail a build. It needs
+`/etc/murzak/stalwart-admin.env` to use a customer's domain.
+
+Install, checks and rollback:
+[`docs/runbooks/business-email-erp-sender.md`](../../docs/runbooks/business-email-erp-sender.md).
+**Read it first: the first pass changes every customer site that has no sender.**
 
 ## Deploying a change
 
