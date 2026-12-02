@@ -14,11 +14,12 @@ test('unchecked ending is orderable, not taken, and copy says the team registers
       },
     })
   );
-  await page.goto('/cloud/domains');
-  await page.getByPlaceholder('yourbusiness').first().fill('acme');
-  await page.getByRole('button', { name: 'Search' }).first().click();
+  await page.goto('/cloud/domains', { waitUntil: 'domcontentloaded' });
+  const order = page.getByTestId('domain-order');
+  await order.getByLabel('Type the name you want').fill('acme');
+  await order.getByRole('button', { name: 'Search', exact: true }).click();
 
-  const row = page.locator('li', { hasText: 'acme.co.ke' });
+  const row = order.locator('li', { hasText: 'acme.co.ke' });
   await expect(row).toContainText('We confirm availability after you order');
   await expect(row).not.toContainText('Taken');
   await row.getByRole('button', { name: 'Select' }).click();
