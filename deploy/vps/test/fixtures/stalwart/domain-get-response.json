@@ -1,0 +1,44 @@
+{
+  "methodResponses": [
+    [
+      "x:Domain/get",
+      {
+        "accountId": "b",
+        "list": [
+          {
+            "name": "mailprobe.example.com",
+            "aliases": {},
+            "isEnabled": true,
+            "createdAt": "2026-11-30T13:02:19Z",
+            "description": "murzak-mail-probe throwaway domain (safe to delete)",
+            "logo": null,
+            "certificateManagement": {
+              "@type": "Manual"
+            },
+            "dkimManagement": {
+              "@type": "Manual"
+            },
+            "dnsManagement": {
+              "@type": "Manual"
+            },
+            "memberTenantId": null,
+            "directoryId": null,
+            "catchAllAddress": null,
+            "subAddressing": {
+              "@type": "Enabled"
+            },
+            "allowRelaying": false,
+            "reportAddressUri": "mailto:postmaster",
+            "allowScimProvisioning": false,
+            "dnsZoneFile": "mailprobe.example.com. IN TXT \"v=spf1 mx -all\"\nmailprobe.example.com. IN MX 10 stalwart.cloud.murzaktech.tech.\n_dmarc.mailprobe.example.com. IN TXT \"v=DMARC1; p=reject; rua=mailto:postmaster@mailprobe.example.com\"\n_caldavs._tcp.mailprobe.example.com. IN SRV 0 1 443 stalwart.cloud.murzaktech.tech.\n_carddavs._tcp.mailprobe.example.com. IN SRV 0 1 443 stalwart.cloud.murzaktech.tech.\n_imaps._tcp.mailprobe.example.com. IN SRV 0 1 993 stalwart.cloud.murzaktech.tech.\n_jmap._tcp.mailprobe.example.com. IN SRV 0 1 443 stalwart.cloud.murzaktech.tech.\n_pop3s._tcp.mailprobe.example.com. IN SRV 0 1 995 stalwart.cloud.murzaktech.tech.\n_submissions._tcp.mailprobe.example.com. IN SRV 0 1 465 stalwart.cloud.murzaktech.tech.\nmta-sts.mailprobe.example.com. IN CNAME stalwart.cloud.murzaktech.tech.\n_mta-sts.mailprobe.example.com. IN TXT \"v=STSv1; id=11419489427947055472\"\n_smtp._tls.mailprobe.example.com. IN TXT \"v=TLSRPTv1; rua=mailto:postmaster@mailprobe.example.com\"\nua-auto-config.mailprobe.example.com. IN CNAME stalwart.cloud.murzaktech.tech.\n_ua-auto-config.mailprobe.example.com. IN TXT \"v=UAAC1; a=sha256; d=OFnJmiatOOZPsua97oSGBAv1PJ8OFGnDhQhqq4daWPU=\"\nautoconfig.mailprobe.example.com. IN CNAME stalwart.cloud.murzaktech.tech.\nautodiscover.mailprobe.example.com. IN CNAME stalwart.cloud.murzaktech.tech.\n",
+            "id": "d"
+          }
+        ],
+        "notFound": []
+      },
+      "c0"
+    ]
+  ],
+  "sessionState": "42400441",
+  "omittedFromReport": 2
+}

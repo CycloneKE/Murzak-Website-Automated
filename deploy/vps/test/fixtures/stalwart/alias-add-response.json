@@ -1,0 +1,15 @@
+{
+  "methodResponses": [
+    [
+      "x:Account/set",
+      {
+        "accountId": "b",
+        "updated": {
+          "h": null
+        }
+      },
+      "c0"
+    ]
+  ],
+  "sessionState": "42400441"
+}

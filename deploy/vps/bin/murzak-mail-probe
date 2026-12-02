@@ -1,0 +1,1405 @@
+#!/usr/bin/env python3
+#
+# murzak-mail-probe
+#
+# One-off, live go/no-go check: can an admin of this Stalwart server do what
+# "Business Email as the ERP/POS sender" needs? It creates a throwaway domain
+# (mailprobe.example.com) and mailbox, adds an extra address to it, creates an app
+# password for it, sends one message to itself as that address, resets the
+# mailbox password, revokes the app password, and deletes everything again.
+# The wire shapes are unverified, so several candidates are tried for each
+# operation and every attempt is kept in the report.
+#
+# USAGE
+#   sudo python3 murzak-mail-probe > probe-report.json
+#   It takes no arguments. Progress goes to stderr, the JSON report to stdout.
+#
+# CONFIG: /etc/murzak/stalwart-admin.env, root-only (mode 600 or 400), never in
+# git. MURZAK_STALWART_ENV overrides the path.
+#   STALWART_URL=https://stalwart.example   # management is JMAP at <url>/jmap
+#   STALWART_API_KEY=...                    # admin API key, or password for basic
+#   STALWART_AUTH=bearer                    # bearer (default) or basic
+#   STALWART_API_USER=...                   # basic only
+#   MAIL_HOST=stalwart.example              # submission host; certificate must match
+#   MAIL_SMTP_PORT=465                      # default 465; tried first
+#
+# SMTP
+#   Port 465 uses implicit TLS, any other port STARTTLS; certificates are always
+#   verified. If connecting fails (not a refused login or sender), the other of
+#   465 and 587 is tried. Once a login has worked, only that port is used, and the
+#   report's "smtp" field names it.
+#
+# SAFETY
+#   - Nothing is created if mailprobe.example.com already exists, or if the domain
+#     list cannot be read to find out.
+#   - Only objects whose ids this run created are changed or deleted. Cleanup
+#     also runs after failures, Ctrl-C, SIGTERM and a dropped SSH session.
+#   - If the server made an app password on the admin's own account instead, it is
+#     deleted there only after reading it back with the probe's description.
+#   - No server-wide setting is changed. The domain is made with manual DNS, DKIM
+#     and certificate management, so no real DNS is touched.
+#   - Mail goes from and to mailprobe.example.com only.
+#   - HTTP headers are never recorded. The API key, the Basic auth blob and every
+#     password or secret (generated or returned) are replaced by <redacted> in
+#     the report and on stderr. Other customers' domains, accounts and app
+#     passwords are removed from recorded responses.
+#   - A few deliberate or candidate SMTP logins fail. That is far below
+#     Stalwart's automatic ban threshold, but do not run it in a loop.
+#
+# OUTPUT
+#   {"steps": [{"name", "ok", "request", "response", "note", "attempts"}],
+#    "gate": "pass"|"fail", "smtp": {"port", "security"}|null,
+#    "leftBehind": [{"kind", "id", "name", "reason"}]}
+#   The gate passes only if alias, credential, submit and revoke are ok.
+#
+# Exit codes: 0 gate passed, nothing left behind
+#             1 gate failed, nothing left behind
+#             2 not configured or refused to run; nothing was created
+#             3 something this run created may still exist: see "leftBehind"
+#               and delete it by hand (this wins over 0 and 1)
+#
+# Standard library only.
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import copy
+import json
+import os
+import re
+import secrets
+import signal
+import smtplib
+import ssl
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+
+DEFAULT_CONFIG = "/etc/murzak/stalwart-admin.env"
+
+DOMAIN = "mailprobe.example.com"
+OWNER_NAME = "owner"
+OWNER = f"{OWNER_NAME}@{DOMAIN}"
+ALIAS_NAME = "accounts"
+ALIAS = f"{ALIAS_NAME}@{DOMAIN}"
+SEED_ALIAS_NAME = "keep"  # added first, to prove that adding ALIAS removes nothing
+DESCRIPTION = "murzak-erp:probe"
+DOMAIN_DESCRIPTION = "murzak-mail-probe throwaway domain (safe to delete)"
+QUOTA_BYTES = 100 * 1024 * 1024
+
+# Same envelope as backend/services/email/stalwartClient.js.
+USING = ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"]
+
+STEPS = (
+    "domain", "domain_get", "account", "alias", "account_get", "credential",
+    "credential_list", "submit", "password_reset", "revoke", "cleanup",
+)
+GATE_STEPS = ("alias", "credential", "submit", "revoke")
+
+MASK = "<redacted>"
+SECRET_KEY = re.compile(r"secret|passw|private_?key|otp|token|api_?key|hash", re.I)
+# In "created"/"updated" results the secret could sit under any name, so only
+# these keys keep their text.
+SAFE_RESULT_KEYS = {"@type", "id", "name", "description", "accountId", "domainId",
+                    "credentialId", "createdAt", "expiresAt"}
+
+HTTP_TIMEOUT = 15
+SMTP_TIMEOUT = 30
+
+
+# ---------------------------------------------------------------- redaction --
+
+def redact(obj, secrets: list[str]):
+    """A copy of obj with every occurrence of every secret replaced."""
+    ordered = sorted({s for s in secrets if s}, key=len, reverse=True)
+
+    def walk(value):
+        if isinstance(value, str):
+            for secret in ordered:
+                value = value.replace(secret, MASK)
+            return value
+        if isinstance(value, dict):
+            return {walk(k) if isinstance(k, str) else k: walk(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [walk(v) for v in value]
+        if isinstance(value, bytes):
+            return walk(value.decode("utf-8", "replace"))
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        return walk(str(value))
+
+    return walk(obj)
+
+
+def gate(results: dict[str, bool]) -> str:
+    return "pass" if all(results.get(name) is True for name in GATE_STEPS) else "fail"
+
+
+def mask_fields(value, force=False):
+    """Blank the text under any secret-looking key, keeping the shape."""
+    if isinstance(value, dict):
+        return {k: v if k == "@type" else mask_fields(v, force or bool(SECRET_KEY.search(str(k))))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [mask_fields(v, force) for v in value]
+    if force and isinstance(value, str):
+        return MASK
+    return value
+
+
+def mask_unknown(value):
+    if isinstance(value, dict):
+        return {k: v if k in SAFE_RESULT_KEYS else mask_unknown(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [mask_unknown(v) for v in value]
+    return MASK if isinstance(value, str) else value
+
+
+def b64(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+class Vault:
+    """Every secret seen in this run, in each form it could be echoed back."""
+
+    def __init__(self):
+        self.values: list[str] = []
+
+    def add(self, secret, user=None):
+        if not secret:
+            return
+        forms = [secret, b64(secret), urllib.parse.quote(secret, safe=""),
+                 json.dumps(secret)[1:-1], repr(secret)[1:-1]]
+        if user:
+            forms += [b64(f"\0{user}\0{secret}"), b64(f"{user}:{secret}")]
+        for form in forms + [f.rstrip("=") for f in forms]:
+            if form and form not in self.values:
+                self.values.append(form)
+
+    def harvest(self, value, under_secret_key=False):
+        """Remember every secret-looking string in a request or response."""
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if k != "@type":
+                    self.harvest(v, under_secret_key or bool(SECRET_KEY.search(str(k))))
+        elif isinstance(value, list):
+            for v in value:
+                self.harvest(v, under_secret_key)
+        elif under_secret_key and isinstance(value, str) and len(value) >= 6 and value != MASK:
+            self.add(value, user=OWNER)
+
+    def clean(self, value):
+        return redact(mask_fields(value), self.values)
+
+
+# ------------------------------------------------------------------- config --
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Config:
+    url: str
+    api_key: str
+    auth: str
+    api_user: str
+    mail_host: str
+    smtp_port: int
+
+
+def load_config(path: str) -> Config:
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        if os.name == "posix" and mode & 0o077:
+            raise ConfigError(f"{path} is readable by other users; chmod 600 it")
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = handle.read().splitlines()
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e.strerror}") from None
+    except UnicodeError:
+        raise ConfigError(f"{path} is not UTF-8 text") from None
+    env = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        env[key] = value
+
+    auth = (env.get("STALWART_AUTH") or "bearer").lower()
+    if auth not in ("bearer", "basic"):
+        raise ConfigError("STALWART_AUTH must be bearer or basic")
+    required = ["STALWART_URL", "STALWART_API_KEY", "MAIL_HOST"]
+    if auth == "basic":
+        required.append("STALWART_API_USER")
+    missing = [name for name in required if not env.get(name)]
+    if missing:
+        raise ConfigError(f"missing {', '.join(missing)} in {path}")
+    url = env["STALWART_URL"].rstrip("/")
+    if not url.lower().startswith(("http://", "https://")):
+        raise ConfigError("STALWART_URL must start with http:// or https://")
+    try:
+        port = int(env.get("MAIL_SMTP_PORT") or 465)
+    except ValueError:
+        raise ConfigError("MAIL_SMTP_PORT must be a number") from None
+    return Config(url, env["STALWART_API_KEY"], auth, env.get("STALWART_API_USER", ""),
+                  env["MAIL_HOST"], port)
+
+
+# --------------------------------------------------------------- transports --
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect would resend the Authorization header somewhere else.
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def urllib_http(url: str, headers: dict, body: dict):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Accept": "application/json", "Content-Type": "application/json", **headers})
+    try:
+        with opener.open(request, timeout=HTTP_TIMEOUT) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    text = raw.decode("utf-8", "replace")
+    try:
+        return status, json.loads(text)
+    except ValueError:
+        return status, text
+
+
+@dataclass
+class Reply:
+    request: dict            # redacted, safe to report
+    response: object         # redacted and filtered, safe to report
+    result: dict | None      # raw method result; never report it
+    error: str | None
+    uncertain: bool = False  # the server may have acted although we got no answer
+
+
+def _shape_response(parsed, status, own, match):
+    """What may be reported of a response: our own objects only."""
+    if isinstance(parsed, str):
+        return parsed[:2000]
+    if status >= 300:
+        return parsed
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("methodResponses"), list):
+        return {"unexpectedKeys": sorted(parsed)} if isinstance(parsed, dict) else None
+    out = copy.deepcopy(parsed)
+    omitted = 0
+    for entry in out["methodResponses"]:
+        if not (isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], dict)):
+            continue
+        result = entry[1]
+        if isinstance(result.get("list"), list):
+            kept = [i for i in result["list"]
+                    if isinstance(i, dict) and (i.get("id") in own or bool(match and match(i)))]
+            omitted += len(result["list"]) - len(kept)
+            result["list"] = kept
+        if isinstance(result.get("ids"), list):
+            kept = [i for i in result["ids"] if i in own]
+            omitted += len(result["ids"]) - len(kept)
+            result["ids"] = kept
+        for bucket in ("created", "updated"):
+            if isinstance(result.get(bucket), dict):
+                result[bucket] = mask_unknown(result[bucket])
+    if omitted:
+        out["omittedFromReport"] = omitted
+    return out
+
+
+class Api:
+    def __init__(self, config: Config, http, vault: Vault):
+        self.url = f"{config.url}/jmap"
+        self.http = http
+        self.vault = vault
+        if config.auth == "basic":
+            self._authorization = "Basic " + b64(f"{config.api_user}:{config.api_key}")
+        else:
+            self._authorization = f"Bearer {config.api_key}"
+
+    def call(self, method: str, args: dict, own=(), match=None) -> Reply:
+        """One JMAP method call. Failures are returned, never raised."""
+        body = {"using": USING, "methodCalls": [[method, args, "c0"]]}
+        self.vault.harvest(body)
+        request = self.vault.clean(body)
+        try:
+            status, parsed = self.http(self.url, {"Authorization": self._authorization}, body)
+        except Exception as e:
+            error = self.vault.clean(f"transport: {type(e).__name__}: {e}")
+            return Reply(request, None, None, error, uncertain=True)
+        self.vault.harvest(parsed)
+        response = self.vault.clean(_shape_response(parsed, status, set(own), match))
+        if status >= 300:
+            return Reply(request, response, None, f"http {status}", uncertain=status >= 500)
+        entries = parsed.get("methodResponses") if isinstance(parsed, dict) else None
+        first = entries[0] if isinstance(entries, list) and entries else None
+        if not (isinstance(first, list) and len(first) >= 2 and isinstance(first[1], dict)):
+            return Reply(request, response, None, "malformed response", uncertain=True)
+        if first[0] == "error":
+            kind = self.vault.clean(str(first[1].get("type") or "error"))
+            return Reply(request, response, None, kind, uncertain=kind == "serverPartialFail")
+        return Reply(request, response, first[1], None)
+
+
+NOT_BUCKET = {"created": "notCreated", "updated": "notUpdated", "destroyed": "notDestroyed"}
+
+
+def set_error(reply: Reply, bucket: str, key: str) -> str | None:
+    """None if a /set reply says `key` was created, updated or destroyed."""
+    if reply.error:
+        return reply.error
+    refused = (reply.result.get(NOT_BUCKET[bucket]) or {}).get(key)
+    if refused:
+        return str(refused.get("type") or "unknown")
+    done = reply.result.get(bucket)
+    if isinstance(done, list if bucket == "destroyed" else dict) and key in done:
+        return None
+    return f"not reported as {bucket}"
+
+
+def may_exist(reply: Reply, error: str | None) -> bool:
+    """True when a create may have happened although we have no id for it."""
+    return reply.uncertain or error in ("created without an id", "not reported as created")
+
+
+def open_smtp(host, port, timeout, context=None):
+    """The default connector. With a context, TLS from the first byte; without one
+    the connection starts plain and the caller must STARTTLS."""
+    if context is not None:
+        return smtplib.SMTP_SSL(host, port, timeout=timeout, context=context)
+    return smtplib.SMTP(host, port, timeout=timeout)
+
+
+def security_for(port: int) -> str:
+    return "ssl" if port == 465 else "starttls"
+
+
+class Mail:
+    def __init__(self, config: Config, factory, vault: Vault):
+        self.host = config.mail_host
+        ports = [config.smtp_port] + [p for p in (465, 587) if p != config.smtp_port]
+        self.routes = [(p, security_for(p)) for p in ports]
+        self.worked = None  # the (port, security) a login worked on; then the only one used
+        self.last = self.routes[0]  # route of the latest session
+        self.connection_failures: dict[tuple, str] = {}
+        self.factory = factory
+        self.vault = vault
+
+    def worked_report(self) -> dict | None:
+        return {"port": self.worked[0], "security": self.worked[1]} if self.worked else None
+
+    def failure_report(self) -> list[dict]:
+        return [{"port": port, "security": security, "error": error}
+                for (port, security), error in self.connection_failures.items()]
+
+    def _connect(self, port, security):
+        context = ssl.create_default_context()  # verifies certificate and host name
+        implicit = security == "ssl"
+        smtp = self.factory(self.host, port, timeout=SMTP_TIMEOUT,
+                            context=context if implicit else None)
+        try:
+            smtp.ehlo()
+            if not implicit:
+                smtp.starttls(context=context)
+                smtp.ehlo()
+        except BaseException:
+            self._close(smtp)
+            raise
+        return smtp
+
+    @staticmethod
+    def _close(smtp):
+        try:
+            smtp.quit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                smtp.close()
+
+    def _session(self, secret, action=None):
+        """(state, detail): "ok", "auth_failed" (535 only) or "error". Another port
+        is tried only if connecting fails, and never once a login has worked."""
+        unreachable = []
+        for route in [self.worked] if self.worked else self.routes:
+            self.last = route
+            try:
+                smtp = self._connect(*route)
+            except Exception as e:
+                problem = self._describe(e)
+                self.connection_failures.setdefault(route, problem)
+                unreachable.append(f"port {route[0]} {route[1]}: {problem}")
+                continue
+            try:
+                smtp.login(OWNER, secret)
+                self.worked = route
+                if action:
+                    action(smtp)
+                return "ok", ""
+            except smtplib.SMTPAuthenticationError as e:
+                return "auth_failed" if e.smtp_code == 535 else "error", self._describe(e)
+            except Exception as e:
+                return "error", self._describe(e)
+            finally:
+                self._close(smtp)
+        return "error", "; ".join(unreachable)
+
+    def _describe(self, e: Exception) -> str:
+        code = getattr(e, "smtp_code", None)
+        if code is None:
+            text = f"{type(e).__name__}: {e}"
+        else:
+            text = f"{type(e).__name__} {code} {redact(getattr(e, 'smtp_error', b''), self.vault.values)}"
+        return self.vault.clean(text)
+
+    def check(self, secret):
+        return self._session(secret)
+
+    def send(self, secret):
+        message = EmailMessage()
+        message["From"] = ALIAS
+        message["To"] = OWNER
+        message["Subject"] = "Murzak mail probe"
+        message["Date"] = formatdate()
+        message["Message-ID"] = make_msgid(domain=DOMAIN)
+        message.set_content("Probe message. Safe to delete.\n")
+
+        def action(smtp):
+            refused = smtp.sendmail(ALIAS, [OWNER], message.as_string())
+            if refused:
+                raise smtplib.SMTPRecipientsRefused(refused)
+
+        state, detail = self._session(secret, action)
+        return ("sent" if state == "ok" else state), detail
+
+
+# --------------------------------------------------------------- interrupts --
+
+class Interrupts:
+    """Ctrl-C raises, except while a server change is in flight or during cleanup."""
+
+    def __init__(self, log):
+        self.log = log
+        self.depth = 0
+        self.pending = False
+        self.shielded = False
+
+    def handle(self, signum, frame):
+        if self.shielded:
+            self.log("interrupt ignored: cleaning up first")
+        elif self.depth:
+            self.pending = True
+        else:
+            self._stop()
+
+    def _stop(self):
+        # Shield at once, so a second signal cannot land before cleanup starts.
+        self.shielded = True
+        raise KeyboardInterrupt
+
+    @contextlib.contextmanager
+    def held(self):
+        """Delay an interrupt until the id of a new object has been noted."""
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+        if not self.depth and self.pending and not self.shielded:
+            self._stop()
+
+
+# ------------------------------------------------------------------ helpers --
+
+def entries(value) -> list[tuple[str, dict]]:
+    """aliases/credentials as (key, item), whether sent as an index map or a list."""
+    if isinstance(value, dict):
+        pairs = value.items()
+    elif isinstance(value, list):
+        pairs = enumerate(value)
+    else:
+        return []
+    return [(str(k), v) for k, v in pairs if isinstance(v, dict)]
+
+
+def free_key(used) -> str:
+    n = 0
+    while str(n) in used:
+        n += 1
+    return str(n)
+
+
+def is_probe_domain(domain) -> bool:
+    if not isinstance(domain, dict):
+        return False
+    aliases = domain.get("aliases")
+    names = [domain.get("name")]
+    if isinstance(aliases, dict):
+        names += list(aliases) + list(aliases.values())
+    elif isinstance(aliases, list):
+        names += aliases
+    return any(isinstance(n, str) and n.lower().rstrip(".") == DOMAIN for n in names)
+
+
+def find_secret(value, skip="") -> str | None:
+    """The first usable "secret" anywhere in value, other than `skip`."""
+    if isinstance(value, dict):
+        own = value.get("secret")
+        if own != skip and usable_secret(own):
+            return own
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            found = find_secret(item, skip)
+            if found:
+                return found
+    return None
+
+
+def usable_secret(value) -> bool:
+    """False for what a server shows instead of a secret: a hash or a mask."""
+    return (isinstance(value, str) and len(value) >= 8 and not value.startswith("$")
+            and value != MASK and not re.fullmatch(r"[*.xX\u2022]+", value))
+
+
+def new_secret() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def attempt(candidate: str, reply: Reply, error: str | None, **extra) -> dict:
+    return {"candidate": candidate, "request": reply.request, "response": reply.response,
+            "error": error, **extra}
+
+
+@dataclass
+class Credential:
+    """An app password this run created."""
+    kind: str                # "object" (x:AppPassword) or "account" (credentials entry)
+    ident: str | None = None
+    key: str | None = None   # index in the account's credentials
+    secret: str | None = None
+    source: str = ""         # where the secret came from
+    live: bool = True        # not yet confirmed deleted
+    verified: bool = False   # logged in as the probe mailbox, so it lives on it
+    read: dict | None = None  # the follow-up read the secret or id came from
+
+
+# -------------------------------------------------------------------- probe --
+
+class Probe:
+    def __init__(self, api: Api, mail: Mail, vault: Vault, interrupts: Interrupts, log, sleep):
+        self.api, self.mail, self.vault = api, mail, vault
+        self.interrupts, self.log, self.sleep = interrupts, log, sleep
+        self.steps: dict[str, dict] = {}
+        self.tried: list[dict] = []  # candidates of the step in progress
+        self.current = ""
+        self.stopped = ""
+        self.refused = False
+        # Ids this run created. Nothing else is ever changed or deleted.
+        self.domain_id: str | None = None
+        self.account_id: str | None = None
+        self.created_credentials: list[Credential] = []
+        self.credential: Credential | None = None
+        self.mailbox_secret = ""
+        self.alias_added = False
+        self.alias_removers: list[str] = []  # candidates that removed an alias
+        self.alias_reseeded = False
+        self.alias_stuck = ""
+        self.password_was_reset = False
+        self.unanswered: list[dict] = []  # creates that may have happened
+        self.left_behind: list[dict] = []
+
+    # -- recording
+
+    def record(self, name, ok, note="", reply=None, attempts=None, request=None, response=None, **extra):
+        if reply is not None:
+            request, response = reply.request, reply.response
+        elif request is None and attempts:
+            request, response = attempts[-1]["request"], attempts[-1]["response"]
+        step = {"name": name, "ok": bool(ok), "request": request, "response": response,
+                "note": self.vault.clean(note), **extra}
+        if attempts is not None:
+            step["attempts"] = attempts
+        self.steps[name] = step
+        self.log(f"{name}: {'ok' if ok else 'FAILED'}{' - ' + note if note else ''}")
+
+    def skip(self, name, why):
+        self.record(name, False, f"not run: {why}")
+
+    def run(self):
+        try:
+            for name in STEPS[:-1]:
+                self.current, self.tried = name, []
+                try:
+                    getattr(self, f"step_{name}")()
+                except Exception as e:
+                    if name not in self.steps:
+                        self.record(name, False, f"probe error: {type(e).__name__}: {e}",
+                                    attempts=self.tried or None)
+            self.current = ""
+        except KeyboardInterrupt:
+            self.stopped = "probe interrupted"
+            self.log("interrupted; cleaning up")
+        finally:
+            self.interrupts.shielded = True
+            self.cleanup()
+            for name in STEPS:
+                if name not in self.steps:
+                    if name == self.current and self.stopped:
+                        self.record(name, False, f"{self.stopped} during this step",
+                                    attempts=self.tried or None)
+                    else:
+                        self.skip(name, self.stopped or "the probe stopped early")
+
+    # -- reads
+
+    def list_domains(self):
+        """(domains matching mailprobe.example.com, or None if unknown; attempts)."""
+        own = {self.domain_id} if self.domain_id else set()
+        reply = self.api.call("x:Domain/get", {"ids": None}, own=own, match=is_probe_domain)
+        found = reply.result.get("list") if reply.result else None
+        tried = [attempt("x:Domain/get ids null", reply, reply.error)]
+        if not isinstance(found, list):
+            query = self.api.call("x:Domain/query", {}, own=own)
+            tried.append(attempt("x:Domain/query", query, query.error))
+            ids = query.result.get("ids") if query.result else None
+            if not isinstance(ids, list):
+                return None, tried
+            found = []
+            for start in range(0, len(ids), 500):
+                reply = self.api.call("x:Domain/get", {"ids": ids[start:start + 500]},
+                                      own=own, match=is_probe_domain)
+                tried.append(attempt("x:Domain/get queried ids", reply, reply.error))
+                page = reply.result.get("list") if reply.result else None
+                if not isinstance(page, list):
+                    return None, tried
+                found += page
+        return [d for d in found if is_probe_domain(d)], tried
+
+    def read_own(self, method, ident):
+        """The object we created, read by id: (reply, item or None)."""
+        reply = self.api.call(method, {"ids": [ident]}, own={ident})
+        found = reply.result.get("list") if reply.result else None
+        item = next((i for i in found or [] if isinstance(i, dict) and i.get("id") == ident), None)
+        return reply, item
+
+    def account_field(self, field):
+        _, item = self.read_own("x:Account/get", self.account_id)
+        return None if item is None else entries(item.get(field))
+
+    def get_for_report(self, method, ident):
+        """List-all first (the shape later code uses), by id if that fails."""
+        tried = []
+        for ids in (None, [ident]):
+            reply = self.api.call(method, {"ids": ids}, own={ident})
+            found = reply.result.get("list") if reply.result else None
+            item = next((i for i in found or [] if isinstance(i, dict) and i.get("id") == ident), None)
+            error = reply.error or (None if item else "our object is not in the response")
+            tried.append(attempt(f"{method} ids {'null' if ids is None else 'by id'}", reply, error))
+            if item:
+                return reply, item, tried
+        return reply, None, tried
+
+    # -- steps
+
+    def step_domain(self):
+        existing, tried = self.list_domains()
+        self.tried = tried
+        if existing is None or existing:
+            self.refused = True
+            why = (f"aborted: {DOMAIN} already exists; nothing was created. Check where it came "
+                   "from and delete it by hand before running again" if existing else
+                   f"aborted: cannot tell whether {DOMAIN} exists; nothing was created")
+            self.record("domain", False, why, attempts=tried)
+            return
+        manual = {"@type": "Manual"}
+        base = {"name": DOMAIN, "description": DOMAIN_DESCRIPTION,
+                "dkimManagement": manual, "dnsManagement": manual}
+        candidates = (("manual certificate, DKIM and DNS", {**base, "certificateManagement": manual}),
+                      ("manual DKIM and DNS", base))
+        for label, obj in candidates:
+            with self.interrupts.held():
+                reply = self.api.call("x:Domain/set", {"create": {"k1": obj}})
+                error = set_error(reply, "created", "k1")
+                if not error:
+                    self.domain_id = (reply.result["created"]["k1"] or {}).get("id")
+                    if not self.domain_id:
+                        error = "created without an id"
+                if may_exist(reply, error):
+                    self.unanswered.append({"kind": "domain", "id": None, "name": DOMAIN})
+            tried.append(attempt(label, reply, error))
+            if self.domain_id:
+                self.record("domain", True, f"created with {label}", reply=reply, attempts=tried)
+                return
+            if error == "alreadyExists":
+                self.refused = True
+                break
+            if self.unanswered:
+                break
+        self.record("domain", False, f"could not create the domain: {error}", attempts=tried)
+
+    def step_domain_get(self):
+        if not self.domain_id:
+            return self.skip("domain_get", "the domain was not created")
+        reply, item, tried = self.get_for_report("x:Domain/get", self.domain_id)
+        if item is None:
+            return self.record("domain_get", False, "the new domain could not be read", attempts=tried)
+        automatic = [k for k in ("dkimManagement", "dnsManagement", "certificateManagement")
+                     if isinstance(item.get(k), dict) and item[k].get("@type") == "Automatic"]
+        note = f"the server reports automatic {', '.join(automatic)}" if automatic else ""
+        self.record("domain_get", not automatic, note, reply=reply, attempts=tried)
+
+    def step_account(self):
+        if not self.domain_id:
+            return self.skip("account", "the domain was not created")
+        password = new_secret()
+        self.vault.add(password, user=OWNER)
+        base = {"name": OWNER_NAME, "domainId": self.domain_id,
+                "credentials": {"0": {"@type": "Password", "secret": password}},
+                "quotas": {"maxDiskQuota": QUOTA_BYTES}}
+        tried = self.tried
+        for label, obj in (("Node client shape", base), ("with @type User", {"@type": "User", **base})):
+            unanswered = False
+            with self.interrupts.held():
+                reply = self.api.call("x:Account/set", {"create": {"k1": obj}})
+                error = set_error(reply, "created", "k1")
+                if not error:
+                    self.account_id = (reply.result["created"]["k1"] or {}).get("id")
+                    if self.account_id:
+                        self.mailbox_secret = password
+                    else:
+                        error = "created without an id"
+                if may_exist(reply, error):
+                    unanswered = True
+                    self.unanswered.append({"kind": "account", "id": None, "name": OWNER})
+            tried.append(attempt(label, reply, error))
+            if self.account_id:
+                return self.record("account", True, f"created with {label}", reply=reply, attempts=tried)
+            if unanswered:
+                break
+        self.record("account", False, f"could not create the mailbox: {error}", attempts=tried)
+
+    def add_alias(self, name, tried) -> Reply | None:
+        """Try each shape until `name` is on the account beside every alias that was
+        there before the first try. Returns the reply of the shape that did it."""
+        start = self.account_field("aliases")  # once: what every candidate must keep
+        if start is None:
+            reply, _ = self.read_own("x:Account/get", self.account_id)
+            tried.append(attempt(f"{name}: read before", reply, "cannot read the account's aliases"))
+            return None
+        wanted = {k: e for k, e in start if e.get("name") != name}
+        survivors = [e.get("name") for e in wanted.values()]
+        previous = ""
+        for form in ("patch", "map"):
+            for field in ("enabled", "enable"):
+                label = f"{name} {form}/{field}"
+                now = self.account_field("aliases")
+                if now is not None and (self.lost_aliases(now, survivors)
+                                        or name in {e.get("name") for _, e in now}):
+                    if not self.restore_aliases(wanted, name, tried):
+                        self.alias_stuck = ("could not put the earlier aliases back after "
+                                            f"{previous}; stopped before {label}")
+                        return None
+                    self.alias_reseeded = True
+                    now = self.account_field("aliases")
+                if now is None:
+                    reply, _ = self.read_own("x:Account/get", self.account_id)
+                    tried.append(attempt(label, reply, "cannot read the account's aliases"))
+                    return None
+                key = free_key({k for k, _ in now})
+                entry = {"name": name, "domainId": self.domain_id, field: True}
+                patch = ({f"aliases/{key}": entry} if form == "patch"
+                         else {"aliases": {**dict(now), key: entry}})
+                with self.interrupts.held():
+                    reply = self.api.call("x:Account/set", {"update": {self.account_id: patch}})
+                error = set_error(reply, "updated", self.account_id)
+                after = self.account_field("aliases")
+                lost = [] if after is None else self.lost_aliases(after, survivors)
+                if lost:
+                    self.alias_removers.append(label)
+                    error = (f"removed an existing alias ({', '.join(lost)}); "
+                             f"the server answered: {error or 'accepted'}")
+                elif not error:
+                    if after is None:
+                        error = "accepted, but the account could not be read back"
+                    elif not self.has_alias(after, name):
+                        error = "accepted, but the alias is missing or disabled"
+                tried.append(attempt(label, reply, error))
+                if not error:
+                    return reply
+                previous = label
+        return None
+
+    def lost_aliases(self, aliases, names) -> list[str]:
+        return [n for n in names if not self.has_alias(aliases, n)]
+
+    def restore_aliases(self, wanted: dict, rejected: str, tried) -> bool:
+        """Put the mailbox back to `wanted` (index -> entry) without `rejected`."""
+        names = [e.get("name") for e in wanted.values()]
+
+        def state():
+            now = self.account_field("aliases")
+            good = (now is not None and not self.lost_aliases(now, names)
+                    and rejected not in {e.get("name") for _, e in now})
+            return good, now
+
+        shapes = (
+            ("re-seed: alias map", lambda now: {"aliases": wanted}),
+            ("re-seed: aliases/<n>", lambda now: {f"aliases/{k}": e for k, e in wanted.items()}),
+            ("re-seed: remove the rejected alias",
+             lambda now: {f"aliases/{k}": None for k, e in now if e.get("name") == rejected}),
+        )
+        for label, shape in shapes:
+            good, now = state()
+            if good or now is None:
+                return good
+            patch = shape(now)
+            if patch:
+                with self.interrupts.held():
+                    reply = self.api.call("x:Account/set", {"update": {self.account_id: patch}})
+                tried.append(attempt(label, reply, set_error(reply, "updated", self.account_id)))
+        return state()[0]
+
+    def has_alias(self, aliases, name) -> bool:
+        return any(e.get("name") == name and e.get("domainId", self.domain_id) == self.domain_id
+                   and e.get("enabled", e.get("enable")) is not False for _, e in aliases)
+
+    def step_alias(self):
+        if not self.account_id:
+            return self.skip("alias", "the mailbox was not created")
+        tried = self.tried
+        seeded = self.add_alias(SEED_ALIAS_NAME, tried) is not None
+        reply = self.add_alias(ALIAS_NAME, tried)
+        ok = seeded and reply is not None
+        notes = []
+        if reply is None:
+            notes.append(f"no candidate added {ALIAS} while keeping the earlier aliases")
+        elif seeded:
+            notes.append(f"added {ALIAS}; the earlier alias '{SEED_ALIAS_NAME}' was kept")
+        if not seeded:
+            notes.append(f"the first alias '{SEED_ALIAS_NAME}' could not be added, so keeping "
+                         "existing aliases could not be tested")
+        if self.alias_removers:
+            notes.append(f"{', '.join(self.alias_removers)} removed an existing alias")
+        if self.alias_reseeded:
+            notes.append("re-seeded the earlier aliases before trying further")
+        if self.alias_stuck:
+            notes.append(self.alias_stuck)
+        self.alias_added = ok
+        self.record("alias", ok, "; ".join(notes), reply=reply if ok else None, attempts=tried)
+        if not ok:
+            # No request here worked, and the last one tried may have removed an alias.
+            self.steps["alias"].update(request=None, response=None)
+
+    def step_account_get(self):
+        if not self.account_id:
+            return self.skip("account_get", "the mailbox was not created")
+        reply, item, tried = self.get_for_report("x:Account/get", self.account_id)
+        if item is None:
+            return self.record("account_get", False, "the new mailbox could not be read", attempts=tried)
+        listed = self.has_alias(entries(item.get("aliases")), ALIAS_NAME)
+        self.record("account_get", True, f"alias listed: {'yes' if listed else 'no'}",
+                    reply=reply, attempts=tried)
+
+    # -- app passwords
+
+    def make_object_credential(self, extra):
+        args = {"accountId": self.account_id,
+                "create": {"k1": {"description": DESCRIPTION, **extra}}}
+        credential = None
+        with self.interrupts.held():
+            reply = self.api.call("x:AppPassword/set", args)
+            error = set_error(reply, "created", "k1")
+            if not error:
+                made = reply.result["created"]["k1"] or {}
+                credential = Credential("object", ident=made.get("id"))
+                self.created_credentials.append(credential)
+                if usable_secret(made.get("secret")):
+                    credential.secret, credential.source = made["secret"], "created.k1.secret"
+            if may_exist(reply, error) or (credential and not credential.ident):
+                self.unanswered.append({"kind": "appPassword", "id": None, "name": DESCRIPTION})
+        if credential and credential.ident and not credential.secret:
+            read = self.api.call("x:AppPassword/get",
+                                 {"accountId": self.account_id, "ids": [credential.ident]},
+                                 own={credential.ident})
+            credential.read = attempt("x:AppPassword/get", read, read.error)
+            found = find_secret(read.result.get("list")) if read.result else None
+            if found:
+                credential.secret, credential.source = found, "x:AppPassword/get"
+        return reply, error, credential
+
+    def make_account_credential(self, form, client_secret):
+        before = self.account_field("credentials")
+        if before is None:
+            reply, _ = self.read_own("x:Account/get", self.account_id)
+            return reply, "cannot read the account's credentials", None
+        key = free_key({k for k, _ in before} | {"0"})
+        entry = {"@type": "AppPassword", "description": DESCRIPTION}
+        if client_secret:
+            entry["secret"] = client_secret
+        if form == "patch":
+            patch = {f"credentials/{key}": entry}
+        else:
+            # The whole map, with the password restated so it is not lost.
+            patch = {"credentials": {"0": {"@type": "Password", "secret": self.mailbox_secret}, key: entry}}
+        credential = None
+        with self.interrupts.held():
+            reply = self.api.call("x:Account/set", {"update": {self.account_id: patch}})
+            error = set_error(reply, "updated", self.account_id)
+            if not error:
+                credential = Credential("account", key=key)
+                self.created_credentials.append(credential)
+        if error:
+            return reply, error, None
+        old = {k for k, e in before if e.get("@type") == "AppPassword"}
+        read, item = self.read_own("x:Account/get", self.account_id)
+        credential.read = attempt("x:Account/get", read, read.error)
+        added = [(k, e) for k, e in entries((item or {}).get("credentials"))
+                 if e.get("@type") == "AppPassword" and e.get("description") == DESCRIPTION
+                 and (k == key or k not in old)]
+        if not added:
+            return reply, "accepted, but no app password entry appeared", credential
+        credential.key, stored = added[0]
+        answer = reply.result["updated"].get(self.account_id)
+        # An answer may restate the whole map: the mailbox password is not it.
+        in_answer = find_secret(answer, skip=self.mailbox_secret)
+        credential.ident = stored.get("credentialId") or stored.get("id")
+        for source, value in (("x:Account/set updated result", in_answer),
+                              ("chosen by the caller", client_secret),
+                              ("x:Account/get", stored.get("secret"))):
+            if usable_secret(value):
+                credential.secret, credential.source = value, source
+                break
+        return reply, None, credential
+
+    def create_credential(self, tried) -> tuple[Credential, Reply, str] | None:
+        """Try each shape until one yields a secret SMTP does not reject."""
+        def client():
+            value = new_secret()
+            self.vault.add(value, user=OWNER)
+            return value
+
+        candidates = (
+            ("AppPassword/set", lambda: self.make_object_credential({})),
+            ("AppPassword/set with permissions Inherit",
+             lambda: self.make_object_credential({"permissions": {"@type": "Inherit"}})),
+            ("credentials patch, server secret", lambda: self.make_account_credential("patch", None)),
+            ("credentials patch, client secret", lambda: self.make_account_credential("patch", client())),
+            ("credentials map, server secret", lambda: self.make_account_credential("map", None)),
+        )
+        for label, make in candidates:
+            unanswered = len(self.unanswered)
+            reply, error, credential = make()
+            if credential:
+                self.vault.add(credential.secret, user=OWNER)
+            check = ""
+            if not error and not credential.secret:
+                error = "no usable secret returned"
+            if not error:
+                state, detail = self.mail.check(credential.secret)
+                if state == "auth_failed":
+                    error = f"smtp auth rejected: {detail}"
+                else:
+                    credential.verified = state == "ok"
+                    check = "SMTP AUTH works" if state == "ok" else f"SMTP AUTH could not be checked: {detail}"
+            extra = {}
+            if credential and credential.read:
+                extra["secretRead"] = credential.read
+            if error and credential:
+                extra["removal"] = self.delete_credential(credential)
+            tried.append(attempt(label, reply, error, **extra))
+            if not error:
+                note = f"{label}; secret obtained from {credential.source}; {check}"
+                return credential, reply, note
+            if len(self.unanswered) > unanswered:
+                break
+        return None
+
+    def delete_methods(self, credential):
+        """(label, function) in the order to try. A function returns None if it cannot apply."""
+        not_found = []  # set when the destroy under our mailbox answered notFound
+
+        def as_object():
+            if not credential.ident:
+                return None
+            args = {"accountId": self.account_id, "destroy": [credential.ident]}
+            reply = self.api.call("x:AppPassword/set", args)
+            error = set_error(reply, "destroyed", credential.ident)
+            if error == "notFound":
+                not_found.append(True)
+            return reply, error
+
+        def as_caller():
+            # Without accountId this is the admin's own account, where the same id may be
+            # a real password (the backend's key). Only for one never seen working that
+            # our mailbox does not have, and only once a read shows it is the probe's.
+            ident = credential.ident
+            if not not_found or not ident or credential.verified:
+                return None
+
+            def ours(item):
+                return item.get("id") == ident and item.get("description") == DESCRIPTION
+
+            read = self.api.call("x:AppPassword/get", {"ids": [ident]}, match=ours)
+            found = read.result.get("list") if read.result else None
+            if not any(isinstance(i, dict) and ours(i) for i in found or []):
+                return read, ("left alone: the caller's account does not show it as the "
+                              "probe's app password")
+            reply = self.api.call("x:AppPassword/set", {"destroy": [ident]})
+            return reply, set_error(reply, "destroyed", ident)
+
+        def from_account():
+            keys = [k for k, e in self.account_field("credentials") or []
+                    if e.get("@type") == "AppPassword" and (
+                        (credential.ident and credential.ident in (e.get("credentialId"), e.get("id")))
+                        or (k == credential.key and e.get("description") == DESCRIPTION))]
+            if not keys:
+                return None
+            reply = self.api.call("x:Account/set",
+                                  {"update": {self.account_id: {f"credentials/{keys[0]}": None}}})
+            return reply, set_error(reply, "updated", self.account_id)
+
+        order = [("x:AppPassword/set destroy", as_object),
+                 ("x:Account/set credentials/<n> null", from_account)]
+        if credential.kind == "account":
+            order.reverse()
+        return order + [("x:AppPassword/set destroy without accountId", as_caller)]
+
+    def delete_credential(self, credential) -> list[dict]:
+        tried = []
+        for label, delete in self.delete_methods(credential):
+            with self.interrupts.held():
+                outcome = delete()
+                if outcome and (outcome[1] is None
+                                or (outcome[1] == "notFound" and credential.verified)):
+                    credential.live = False
+            if outcome:
+                tried.append(attempt(label, *outcome))
+            if not credential.live:
+                break
+        return tried
+
+    def step_credential(self):
+        if not self.account_id:
+            return self.skip("credential", "the mailbox was not created")
+        tried = self.tried
+        made = self.create_credential(tried)
+        if not made:
+            return self.record("credential", False, "no candidate produced a working app password",
+                               attempts=tried)
+        self.credential, reply, note = made
+        self.record("credential", True, note, reply=reply, attempts=tried)
+
+    def list_credential(self, credential):
+        """Try every way of listing: (listed True/False/None, first reply showing it, attempts)."""
+        own = {c.ident for c in self.created_credentials if c.ident}
+
+        def ours(item):
+            return item.get("description") == DESCRIPTION
+
+        def is_it(item):
+            if credential.ident:
+                return credential.ident in (item.get("id"), item.get("credentialId"))
+            return ours(item)
+
+        def object_get(ids=None):
+            reply = self.api.call("x:AppPassword/get", {"accountId": self.account_id, "ids": ids},
+                                  own=own, match=ours)
+            found = reply.result.get("list") if reply.result else None
+            shows = any(isinstance(i, dict) and is_it(i) for i in found or [])
+            return [("x:AppPassword/get", reply, shows, found is not None)]
+
+        def object_query():
+            reply = self.api.call("x:AppPassword/query", {"accountId": self.account_id}, own=own)
+            ids = reply.result.get("ids") if reply.result else None
+            shows = bool(credential.ident and credential.ident in (ids or []))
+            out = [("x:AppPassword/query", reply, shows, ids is not None)]
+            if ids and shows:
+                out += object_get([credential.ident])
+            return out
+
+        def account_get():
+            reply, item = self.read_own("x:Account/get", self.account_id)
+            shows = item is not None and any(
+                e.get("@type") == "AppPassword" and is_it(e) for _, e in entries(item.get("credentials")))
+            return [("x:Account/get credentials", reply, shows, item is not None)]
+
+        queries = [object_get, object_query, account_get]
+        if credential.kind == "account":
+            queries = [account_get, object_get, object_query]
+        tried, first, readable = [], None, False
+        for query in queries:
+            for label, reply, shows, worked in query():
+                readable = readable or worked
+                if shows and first is None:
+                    first = reply
+                tried.append(attempt(label, reply, reply.error, showsCredential=shows))
+        return (True if first else False if readable else None), first, tried
+
+    def step_credential_list(self):
+        if not self.credential:
+            return self.skip("credential_list", "no app password was created")
+        listed, reply, tried = self.list_credential(self.credential)
+        self.record("credential_list", bool(listed),
+                    "" if listed else "no listing shows the app password", reply=reply, attempts=tried)
+
+    def step_submit(self):
+        if not self.credential:
+            return self.skip("submit", "no app password was created")
+        if not self.alias_added:
+            return self.skip("submit", "the alias was not added")
+        state, detail = self.mail.send(self.credential.secret)
+        port, security = self.mail.last
+        envelope = {"host": self.mail.host, "port": port, "security": security,
+                    "authUser": OWNER, "mailFrom": ALIAS, "headerFrom": ALIAS, "rcptTo": OWNER}
+        self.record("submit", state == "sent", detail, request=envelope,
+                    response={"result": state, "detail": detail,
+                              "connectionFailures": self.mail.failure_report()})
+
+    def step_password_reset(self):
+        if not self.account_id:
+            return self.skip("password_reset", "the mailbox was not created")
+        password = new_secret()
+        self.vault.add(password, user=OWNER)
+        # Exactly passwordPatch in backend/services/email/stalwartClient.js.
+        patch = {"credentials": {"0": {"@type": "Password", "secret": password}}}
+        with self.interrupts.held():
+            reply = self.api.call("x:Account/set", {"update": {self.account_id: patch}})
+            error = set_error(reply, "updated", self.account_id)
+            if not error:
+                self.mailbox_secret, self.password_was_reset = password, True
+        if error:
+            return self.record("password_reset", False, f"the password patch failed: {error}", reply=reply)
+        aliases = self.account_field("aliases") if self.alias_added else None
+        checks = {"aliasSurvived": None if aliases is None else self.has_alias(aliases, ALIAS_NAME),
+                  "appPasswordListed": None, "appPasswordAuth": "not checked"}
+        tried, detail = [], ""
+        if self.credential:
+            checks["appPasswordListed"], _, tried = self.list_credential(self.credential)
+            checks["appPasswordAuth"], detail = self.mail.check(self.credential.secret)
+        self.record("password_reset", True,
+                    "patch applied; after it " + ", ".join(f"{k}={v}" for k, v in checks.items())
+                    + (f" ({detail})" if detail else ""),
+                    reply=reply, attempts=tried, checks=checks)
+
+    def check_until_refused(self, secret):
+        for remaining in (2, 1, 0):
+            state, detail = self.mail.check(secret)
+            if state != "ok" or not remaining:
+                break
+            self.sleep(3)  # a server may cache credentials briefly
+        return state, detail
+
+    def step_revoke(self):
+        if not self.credential:
+            return self.skip("revoke", "no app password was created")
+        tried = self.tried
+        notes = []
+        before, detail = self.mail.check(self.credential.secret)
+        if before == "auth_failed" and self.password_was_reset:
+            tried += self.delete_credential(self.credential)
+            notes.append("the first app password stopped working after the password reset")
+            made = self.create_credential(tried)
+            if not made:
+                return self.record("revoke", False, "; ".join(notes + ["could not create a fresh one"]),
+                                   attempts=tried)
+            self.credential = made[0]
+            notes.append(f"created a fresh one ({made[2]})")
+            before, detail = self.mail.check(self.credential.secret)
+        if before != "ok":
+            notes.append("cannot prove revocation: SMTP AUTH did not work before deletion "
+                         f"({before}: {detail})")
+        proven, shown, after = False, None, "not checked"
+        for label, delete in self.delete_methods(self.credential):
+            with self.interrupts.held():
+                outcome = delete()
+            if not outcome:
+                continue
+            reply, error = outcome
+            detail = ""
+            if not error:
+                after, detail = self.check_until_refused(self.credential.secret)
+                shown = reply
+                proven = before == "ok" and after == "auth_failed"
+            else:
+                shown = shown or reply
+            tried.append(attempt(label, reply, error, authBefore=before,
+                                 authAfter=None if error else after, authDetail=detail))
+            if not error and after != "ok":
+                self.credential.live = False
+            if proven:
+                notes.append(f"{label}: SMTP AUTH worked before and is refused after")
+                break
+            if not error and before != "ok":
+                break
+        if not proven and before == "ok":
+            notes.append(f"revocation not proven: SMTP AUTH after deletion = {after}")
+        self.record("revoke", proven, "; ".join(notes), reply=shown, attempts=tried,
+                    checks={"authBefore": before, "authAfter": after})
+
+    # -- cleanup
+
+    def leave(self, kind, ident, name, reason):
+        self.left_behind.append({"kind": kind, "id": ident, "name": name, "reason": reason})
+
+    def destroy(self, method, ident, tried) -> str | None:
+        """Delete one of our objects. None once it is gone."""
+        for retry in (True, False):
+            reply = self.api.call(method, {"destroy": [ident]})
+            error = set_error(reply, "destroyed", ident)
+            tried.append(attempt(f"{method} destroy", reply, error))
+            if error == "notFound":
+                return None
+            if not (error and reply.uncertain and retry):
+                return error
+            self.sleep(3)
+
+    def cleanup(self):
+        tried: list[dict] = []
+        for credential in reversed(self.created_credentials):
+            if credential.live:
+                try:
+                    tried += self.delete_credential(credential)
+                except Exception as e:
+                    self.log(f"cleanup: app password: {type(e).__name__}: {e}")
+        account_gone = False
+        if self.account_id:
+            try:
+                error = self.destroy("x:Account/set", self.account_id, tried)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+            account_gone = not error
+            if error:
+                self.leave("account", self.account_id, OWNER, self.vault.clean(error))
+        for credential in self.created_credentials:
+            on_probe_mailbox = credential.verified or credential.kind == "account"
+            if credential.live and not (account_gone and on_probe_mailbox):
+                self.leave("appPassword", credential.ident, DESCRIPTION, "deletion was not confirmed")
+
+        domain_gone = False
+        if self.domain_id:
+            try:
+                error = self.destroy("x:Domain/set", self.domain_id, tried)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+            domain_gone = not error
+            if error:
+                self.leave("domain", self.domain_id, DOMAIN, self.vault.clean(error))
+
+        notes = []
+        unanswered_domain = any(u["kind"] == "domain" for u in self.unanswered)
+        if self.domain_id or unanswered_domain:
+            try:
+                remaining, reads = self.list_domains()
+                tried += reads
+            except Exception as e:
+                self.log(f"cleanup: domain check: {type(e).__name__}: {e}")
+                remaining = None
+            if remaining is None:
+                notes.append("could not re-read the domain list to confirm")
+            elif not remaining:
+                domain_gone = True
+            elif domain_gone:
+                domain_gone = False
+                self.leave("domain", self.domain_id, DOMAIN, "still listed after deletion")
+        for item in self.unanswered:
+            # A domain confirmed absent also means no mailbox is left under it.
+            if item["kind"] in ("domain", "account") and domain_gone:
+                continue
+            self.leave(item["kind"], None, item["name"],
+                       "a create got no usable answer, so this may exist; it was not deleted "
+                       "because this run never received its id")
+
+        if not (self.domain_id or self.account_id or self.created_credentials or self.unanswered):
+            notes.append("nothing was created")
+        for item in self.left_behind:
+            self.log(f"LEFT BEHIND: {item['kind']} {item['name']} id={item['id']}: {item['reason']}")
+        if self.left_behind:
+            notes.append("left behind: " + ", ".join(
+                f"{i['kind']} {i['name']} (id {i['id']})" for i in self.left_behind))
+        self.record("cleanup", not self.left_behind, "; ".join(notes), attempts=tried)
+
+
+# --------------------------------------------------------------------- main --
+
+def main(argv=None, *, http=None, smtp_factory=None, stdout=None, stderr=None, sleep=time.sleep) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    stdout = stdout or sys.stdout
+    stderr = stderr or sys.stderr
+    vault = Vault()
+
+    def log(text):
+        # A dropped SSH session must not stop the cleanup.
+        with contextlib.suppress(Exception):
+            stderr.write(f"murzak-mail-probe: {redact(str(text), vault.values)}\n")
+            stderr.flush()
+
+    def emit(steps, left_behind, route=None):
+        results = {s["name"]: s["ok"] for s in steps}
+        report = {"steps": steps, "gate": gate(results), "smtp": route, "leftBehind": left_behind}
+        stdout.write(json.dumps(redact(report, vault.values), indent=2) + "\n")
+        stdout.flush()
+        log(f"gate: {report['gate']}")
+        return report["gate"]
+
+    if argv:
+        log("usage: sudo python3 murzak-mail-probe > probe-report.json (no arguments)")
+        return 2
+    try:
+        config = load_config(os.environ.get("MURZAK_STALWART_ENV") or DEFAULT_CONFIG)
+    except ConfigError as e:
+        log(f"not configured: {e}")
+        emit([{"name": name, "ok": False, "request": None, "response": None,
+               "note": f"not run: not configured: {e}"} for name in STEPS], [])
+        return 2
+
+    vault.add(config.api_key, user=config.api_user or None)
+    interrupts = Interrupts(log)
+    probe_run = Probe(Api(config, http or urllib_http, vault),
+                      Mail(config, smtp_factory or open_smtp, vault),
+                      vault, interrupts, log, sleep)
+    previous = {}
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) != signal.SIG_IGN:
+            with contextlib.suppress(ValueError, OSError):
+                previous[number] = signal.signal(number, interrupts.handle)
+    try:
+        try:
+            probe_run.run()
+        except BaseException as e:  # never let a raw traceback print request data
+            log(f"probe crashed: {type(e).__name__}: {e}")
+            probe_run.leave("unknown", probe_run.domain_id, DOMAIN,
+                            "the probe crashed; check for the probe domain and mailbox by hand")
+        steps = [probe_run.steps.get(name) or
+                 {"name": name, "ok": False, "request": None, "response": None,
+                  "note": "not run: the probe crashed"} for name in STEPS]
+        verdict = emit(steps, probe_run.left_behind, probe_run.mail.worked_report())
+    finally:
+        for number, handler in previous.items():
+            with contextlib.suppress(ValueError, OSError, TypeError):
+                signal.signal(number, handler)
+    if probe_run.left_behind:
+        return 3
+    if probe_run.refused:
+        return 2
+    return 0 if verdict == "pass" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,23 @@
+{
+  "using": [
+    "urn:ietf:params:jmap:core",
+    "urn:stalwart:jmap"
+  ],
+  "methodCalls": [
+    [
+      "x:Account/set",
+      {
+        "update": {
+          "h": {
+            "aliases/1": {
+              "name": "accounts",
+              "domainId": "d",
+              "enabled": true
+            }
+          }
+        }
+      },
+      "c0"
+    ]
+  ]
+}
