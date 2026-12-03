@@ -334,23 +334,61 @@ PY" 2>&1)" || die "creating the POS owner on ${SITE} failed (retryable): $(print
   esac
 fi
 
-# ---- 6d. Murzak POS: outgoing email for the shop (never blocks the build) ---
-# A new site has no Email Account, so the POS's own "Email me a code" reset
-# fails with "We could not send the email just now". murzak-shop-mail adds one,
-# from /etc/murzak/shop-mail.env (a dedicated provider key, NOT the shared
-# Gmail one: every owner is System Manager and can read a stored password).
+# ---- 6d. outgoing email for the new site (never blocks the build) ----------
+# A new site has no Email Account, so it cannot send password resets or
+# notifications (a POS shop: "We could not send the email just now").
+# murzak-mail-link sets one for every site: the customer's own business email
+# domain if they have it live, otherwise the shared sender from
+# /etc/murzak/shop-mail.env (a dedicated provider key, NOT the shared Gmail one:
+# every owner is System Manager and can read a stored password). A POS shop that
+# murzak-mail-link has not dealt with, because it is not installed or it failed,
+# gets the shared sender from murzak-shop-mail if it has no sender at all.
 #
-# Deliberately non-fatal and last: a paid shop must be delivered even if mail
-# is not configured or the provider is down, and a failure here would otherwise
-# make the runner retry a build that already succeeded. The step is idempotent;
-# re-run `murzak-shop-mail <site>` by hand once the cause is fixed.
-if [ -n "$POS_HOST" ]; then
-  mail_rc=0
-  /usr/local/bin/murzak-shop-mail "$SITE" >&2 || mail_rc=$?
+# Deliberately non-fatal and last: a paid site must be delivered even if mail
+# is not configured or a provider is down, and a failure here would otherwise
+# make the runner retry a build that already succeeded. Every call has a time
+# limit, with a forced kill 30 seconds later. Once the cause is fixed, re-run the
+# command named in the warning. murzak-shop-mail run by hand replaces whatever
+# sender the site has, so check `murzak-shop-mail --status <site>` first.
+report_mail() {   # what became of ${mail_cmd}
   case "$mail_rc" in
     0) ;;
-    3) log "NOTE: shop email is not configured on this host; ${SITE} cannot send reset or notification email yet" ;;
-    *) log "WARNING: could not set up outgoing email on ${SITE} (exit ${mail_rc}); the shop is built and usable. Fix it, then run: murzak-shop-mail ${SITE}" ;;
+    3) log "NOTE: shop email is not configured on this host (${mail_cmd} exit 3); ${SITE} cannot send reset or notification email yet" ;;
+    *)
+      # murzak-shop-mail replaces whatever sender the site has by then.
+      mail_check=""
+      case "$mail_cmd" in
+        murzak-shop-mail*) mail_check=". It replaces any sender the site has: check first with: murzak-shop-mail --status ${SITE}" ;;
+      esac
+      log "WARNING: could not set up outgoing email on ${SITE} (${mail_cmd} exit ${mail_rc}); the site is built and usable. Fix it, then run: ${mail_cmd}${mail_check}" ;;
+  esac
+}
+mail_rc=0
+mail_cmd=""
+unlinked_shop="$POS_HOST"   # emptied once murzak-mail-link has dealt with the site
+if [ -x /usr/local/bin/murzak-mail-link ]; then
+  mail_cmd="murzak-mail-link site ${SITE}"
+  timeout -k 30 300 /usr/local/bin/murzak-mail-link site "$SITE" >&2 || mail_rc=$?
+  report_mail
+  [ "$mail_rc" -ne 0 ] || unlinked_shop=""
+fi
+
+# Written only when the site reports no default sender at all: one it does have
+# may be the customer's own and is never replaced (a re-run adopts a site that is
+# already in use), and a report that cannot be read changes nothing.
+if [ -n "$unlinked_shop" ]; then
+  sender="$(timeout -k 30 120 /usr/local/bin/murzak-shop-mail --status "$SITE")" || sender=""
+  case "$sender" in
+    "{\"site\": \"${SITE}\", \"default\": null}")
+      mail_rc=0
+      mail_cmd="murzak-shop-mail ${SITE}"
+      timeout -k 30 120 /usr/local/bin/murzak-shop-mail "$SITE" >&2 || mail_rc=$?
+      [ "$mail_rc" -ne 0 ] || log "NOTE: ${SITE} had no sender; murzak-shop-mail gave it the shared one"
+      report_mail ;;
+    "{\"site\": \"${SITE}\", \"default\": {"*)
+      log "NOTE: ${SITE} already has a sender; left as it is" ;;
+    *)
+      log "WARNING: could not read the sender of ${SITE}, so no shared sender was set. Check with: murzak-shop-mail --status ${SITE}" ;;
   esac
 fi
 

@@ -322,4 +322,10 @@ module.exports = {
   welcomeDecision,
   safeShopUrl,
   sweepWelcomeEmails,
+  // Shared with services/lifecycle/lifecycleEmail.js (the product check-in
+  // finds the same shops and owner address the welcome email does).
+  findAppOrder,
+  accountRecipient,
+  looksLikeEmail,
+  parseJson,
 };

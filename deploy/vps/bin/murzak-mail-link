@@ -1,0 +1,1567 @@
+#!/usr/bin/env python3
+#
+# murzak-mail-link sweep          bring every customer site's sender in line
+# murzak-mail-link site <name>    the same for one site
+#
+# Makes a customer's ERP/POS site send mail as accounts@<their own domain> when
+# their account also has live Business Email, and fall back to the shared
+# Murzak no-reply sender when it no longer does.
+#
+# Design: docs/superpowers/specs/2026-11-25-business-email-erp-sender-design.md
+#
+# THE RULES
+#   - Only tenant sites (by suffix) that carry murzak_web_account in
+#     site_config.json are touched.
+#   - A mail order is in good standing only while its setup is "live", the order
+#     is not Cancelled or Deleted, the account is not Suspended or Cancelled and
+#     the plan's own service row is not Suspended (the lapse signals
+#     murzak-shop-lifecycle follows). Nothing moves a setup out of "live".
+#   - A site sends as a domain only if the mail server's domain belongs to one of
+#     that account's own orders.
+#   - A site's default outgoing account is changed only when there is none, it
+#     is the shared sender, or the state record shows this script wrote it (the
+#     same account name, and the same address in any case). A customer's own
+#     sender is never replaced.
+#   - The site gets its own app password, named murzak-erp:<site>, on the
+#     owner's mailbox. No password of any other name is ever deleted.
+#   - The default is read again immediately before any write to a site.
+#   - A write that reports failure is looked for on the site: if it is there it
+#     counts, and if the site cannot be read its new app password is not deleted.
+#     A script that times out is stopped with everything it started.
+#   - A domain write is saved in the state record as an "attempt" before it is
+#     made. A later pass that finds that account name and address on the site
+#     records it as this script's, so a write nobody could confirm (or that
+#     committed late) still falls back when the email lapses.
+#   - If the website, the mail server or the site cannot be read, a site that
+#     has a sender is left as it is. A failed change is tried again after 30
+#     minutes.
+#   - A site with no sender at all is not left that way by a failure, or by this
+#     host having no mail server file: it gets the shared sender, if the site and
+#     the state file can be read and written.
+#   - A site removed from the bench loses its app passwords and its record.
+#   - SIGTERM or SIGHUP (the runner and the provisioner run this under timeout)
+#     stops the run, including the script it is waiting for.
+#
+# CONFIG (environment overrides in brackets):
+#   /etc/murzak/frappe-api.env      [MURZAK_FRAPPE_ENV]  FRAPPE_BASE_URL,
+#       FRAPPE_API_KEY, FRAPPE_API_SECRET
+#   /etc/murzak/stalwart-admin.env  [MURZAK_STALWART_ENV]  owned by root, mode
+#       400 or 600.
+#       STALWART_URL, STALWART_API_KEY, STALWART_AUTH=bearer|basic,
+#       STALWART_API_USER (basic only), MAIL_HOST, MAIL_SMTP_PORT (465).
+#       Without the file no site is moved to a customer's domain; a site with no
+#       sender still gets the shared one.
+#   /etc/murzak/shop-mail.env       [MURZAK_SHOP_MAIL_ENV]  optional; its
+#       SHOP_MAIL_FROM is the shared sender. Without it nothing falls back.
+#   /var/lib/murzak/mail-link.json  [MURZAK_MAIL_LINK_STATE]
+#   BENCH_DIR, BENCH_SITE_SUFFIX, MURZAK_SHOP_MAIL_BIN
+#
+# Exit codes: 0 done or nothing to do (also when another run holds the lock)
+#             1 something failed        2 bad input or unsafe configuration
+#             128+N stopped by signal N (143 SIGTERM, 129 SIGHUP)
+# Diagnostics go to stderr.
+#
+# SECRETS: the mail server key and the app passwords are never logged, put on a
+# command line or into an error message, and the state file holds neither. An
+# app password goes to murzak-shop-mail on stdin; that script's output is not
+# logged.
+#
+# Standard library only.
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+import os
+import re
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # not POSIX: runs without a lock
+    fcntl = None
+
+SENDER_LOCAL_PART = "accounts"
+SENDER_NAME_MAX = 100
+HTTP_TIMEOUT = 15
+FRAPPE_TIMEOUT = 30
+STATUS_TIMEOUT = 300  # one bench process reports every site
+WRITE_TIMEOUT = 120   # one site, including its test login to the mail server
+KILL_GRACE = 5        # between SIGTERM and SIGKILL for a script that timed out
+BACKOFF_SECONDS = 1800
+ORDER_MARKER = "murzak-order:"     # a mail domain's description (stalwartProvision.js)
+CREDENTIAL_PREFIX = "murzak-erp:"  # an app password's description, then the site
+SECRET_FILE_OWNER = 0              # root must own stalwart-admin.env
+SITE_NAME = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])")
+
+
+@dataclass(frozen=True)
+class MailOrder:
+    name: str
+    status: str
+    created: str
+    state: str
+    plan_id: str
+    domain: str
+    business_name: str
+    owner_local_part: str
+    stalwart_domain_id: str | None
+
+
+def _text(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _parse_order(row: dict) -> MailOrder | None:
+    try:
+        config = json.loads(row.get("config_json"))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    setup = config.get("mailSetup") if isinstance(config, dict) else None
+    if not isinstance(setup, dict):
+        return None
+    mailboxes = setup.get("mailboxes")
+    # The first mailbox is the owner's.
+    owner = mailboxes[0] if isinstance(mailboxes, list) and mailboxes else None
+    local_part = _text(owner.get("localPart")) if isinstance(owner, dict) else ""
+    domain = _text(setup.get("domain"))
+    if not domain or not local_part:
+        return None
+    return MailOrder(
+        name=_text(row.get("name")),
+        status=_text(row.get("status")),
+        created=_text(row.get("creation")),
+        state=_text(setup.get("state")),
+        plan_id=_text(setup.get("planId")),
+        domain=domain,
+        business_name=_text(setup.get("businessName")),
+        owner_local_part=local_part,
+        stalwart_domain_id=_text(setup.get("stalwartDomainId")) or None,
+    )
+
+
+def parse_orders(rows: list[dict]) -> list[MailOrder]:
+    """Checkout Order rows that carry a usable mail setup; the rest are skipped."""
+    return [order for order in map(_parse_order, rows) if order is not None]
+
+
+def good_orders(account: dict, orders: list[MailOrder]) -> list[MailOrder]:
+    """The account's mail orders that are live and not lapsed, oldest first."""
+    if _text(account.get("account_status")).lower() in ("suspended", "cancelled"):
+        return []
+    suspended = {
+        service.get("service_id")
+        for service in account.get("selected_services") or []
+        if service.get("status") == "Suspended"
+    }
+    good = [
+        order for order in orders
+        if order.state == "live"
+        and order.status not in ("Cancelled", "Deleted")
+        and order.plan_id not in suspended
+    ]
+    return sorted(good, key=lambda order: (order.created, order.name))
+
+
+def sender_name(business_name: str, domain: str) -> str:
+    """The display name to send as: the business name made safe, else the domain."""
+    kept = "".join(
+        " " if unicodedata.category(char) == "Cc" else char
+        for char in business_name
+        if char not in '<>"\\'
+    )
+    # Stripped again after the cut: Frappe strips document names, so a trailing
+    # space would never match the account it saved.
+    return " ".join(kept.split())[:SENDER_NAME_MAX].rstrip() or domain
+
+
+def _same_address(first, second) -> bool:
+    """Whether two email addresses are the same. Case does not count (Frappe and
+    the mail server both keep what was typed); for anything that is not text,
+    plain equality."""
+    if isinstance(first, str) and isinstance(second, str):
+        return first.lower() == second.lower()
+    return first == second
+
+
+def _wrote(record: dict | None, current: dict | None) -> bool:
+    """Whether the state record proves `current` is the account this script saved.
+    The account name must match exactly; the address in any case."""
+    if not record or not current:
+        return False
+    if "accountName" not in record or "emailId" not in record:
+        return False
+    return (current["name"] == record["accountName"]
+            and _same_address(current["emailId"], record["emailId"]))
+
+
+def plan_site(current: dict | None, record: dict | None, desired: MailOrder | None,
+              shared_from: str | None, credential_ok: bool) -> str:
+    """What to do with one site.
+
+    current        the site's default outgoing account, {"name", "emailId"}, or None
+    record         what the state file says was last written there, or None
+    desired        the mail order the site should send as, or None
+    shared_from    the shared sender's address, or None when it is not configured
+    credential_ok  whether the recorded mail credential still exists
+
+    Returns "skip_customer", "noop", "apply_domain", "apply_shared" or "leave".
+    """
+    on_shared = (bool(shared_from) and current is not None
+                 and _same_address(current["emailId"], shared_from))
+    written = _wrote(record, current)
+    if current is not None and not on_shared and not written:
+        return "skip_customer"
+    if desired is not None:
+        address = f"{SENDER_LOCAL_PART}@{desired.domain}"
+        if written and _same_address(current["emailId"], address) and credential_ok:
+            return "noop"
+        return "apply_domain"
+    if not shared_from:
+        return "leave"
+    return "noop" if on_shared else "apply_shared"
+
+
+# -------------------------------------------------------------- mail server --
+
+# What is sent to Stalwart (management is JMAP at <url>/jmap): method name and
+# arguments, copied from the exchanges recorded on the live server in
+# deploy/vps/test/fixtures/stalwart/.
+STALWART_SHAPES = {
+    "endpoint": "/jmap",
+    "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+    "domain_get": ("x:Domain/get", lambda: {"ids": None}),
+    "account_get": ("x:Account/get", lambda: {"ids": None}),
+    # Aliases are an index-keyed map; this writes the one index given.
+    "alias_add": ("x:Account/set", lambda account_id, index, local_part, domain_id: {
+        "update": {account_id: {f"aliases/{index}": {
+            "name": local_part, "domainId": domain_id, "enabled": True}}}}),
+    "credential_list": ("x:AppPassword/get", lambda account_id: {
+        "accountId": account_id, "ids": None}),
+    # The server generates the secret and returns it once, in created.k1.secret.
+    "credential_create": ("x:AppPassword/set", lambda account_id, description: {
+        "accountId": account_id, "create": {"k1": {"description": description}}}),
+    "credential_delete": ("x:AppPassword/set", lambda account_id, credential_id: {
+        "accountId": account_id, "destroy": [credential_id]}),
+}
+
+
+class StalwartError(Exception):
+    """A mail server call that failed. The message is the method and error type only."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect would resend the Authorization header somewhere else.
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _urllib_http(url: str, headers: dict, body: dict | None = None,
+                 timeout: float = HTTP_TIMEOUT) -> tuple[int, dict]:
+    """GET url, or POST body to it as JSON. A reply that is not 2xx comes back
+    without its content."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    sent = {"Accept": "application/json"}
+    data = None
+    if body is not None:
+        sent["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=data, method="GET" if data is None else "POST", headers={**sent, **headers})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code, {}
+    try:
+        return status, json.loads(raw)
+    except (ValueError, RecursionError):
+        return status, None  # reported as a malformed response
+
+
+def _error_type(problem) -> str:
+    """The type of a JMAP error object and nothing else: the rest may echo the request."""
+    kind = problem.get("type") if isinstance(problem, dict) else None
+    if isinstance(kind, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", kind):
+        return kind
+    return "unknown"
+
+
+class Stalwart:
+    """The few management calls needed to let a site send as a customer's mailbox."""
+
+    def __init__(self, base_url: str, auth_header: str,
+                 http: Callable[[str, dict, dict], tuple[int, dict]] | None = None):
+        self._url = base_url.rstrip("/") + STALWART_SHAPES["endpoint"]
+        self._authorization = auth_header
+        self._http = http or _urllib_http
+
+    def _call(self, shape: str, *args) -> tuple[str, dict]:
+        """One JMAP method call: (method name, its result)."""
+        method, build = STALWART_SHAPES[shape]
+        body = {"using": STALWART_SHAPES["using"], "methodCalls": [[method, build(*args), "c0"]]}
+        try:
+            status, reply = self._http(self._url, {"Authorization": self._authorization}, body)
+        except Exception as error:
+            # The original message may quote the headers, so only its class is kept.
+            raise StalwartError(f"{method}: transport {type(error).__name__}") from None
+        if not 200 <= status < 300:
+            raise StalwartError(f"{method}: http {status}")
+        try:
+            name, result = reply["methodResponses"][0][:2]
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise StalwartError(f"{method}: malformed response") from None
+        if name == "error":
+            raise StalwartError(f"{method}: {_error_type(result)}")
+        if name != method or not isinstance(result, dict):
+            raise StalwartError(f"{method}: malformed response")
+        return method, result
+
+    def _list(self, shape: str, *args) -> list[dict]:
+        """The objects a /get returned, each with an id. notFound is ignored: listing
+        app passwords also reports there the id of the mailbox password."""
+        method, result = self._call(shape, *args)
+        found = result.get("list")
+        if not isinstance(found, list) or not all(
+                isinstance(item, dict) and _text(item.get("id")) for item in found):
+            raise StalwartError(f"{method}: malformed response")
+        return found
+
+    def _set(self, shape: str, refused_in: str, key: str, *args) -> tuple[str, dict, str | None]:
+        """A /set: (method, result, the error type if `key` was refused)."""
+        method, result = self._call(shape, *args)
+        refused = result.get(refused_in)
+        if isinstance(refused, dict) and key in refused:
+            return method, result, _error_type(refused[key])
+        return method, result, None
+
+    @staticmethod
+    def _require_ids(shape: str, *ids) -> None:
+        # A blank id must never be sent: an app password call without a usable
+        # accountId could act on the admin's own account.
+        if not all(_text(ident) for ident in ids):
+            raise StalwartError(f"{STALWART_SHAPES[shape][0]}: missing id")
+
+    def domain(self, name: str) -> dict | None:
+        """{"id", "description"} of the domain with this name, or None."""
+        wanted = name.lower()
+        for item in self._list("domain_get"):
+            if _text(item.get("name")).lower() == wanted:
+                return {"id": item["id"], "description": _text(item.get("description"))}
+        return None
+
+    def account(self, domain_id: str, local_part: str) -> dict | None:
+        """{"id", "aliases"} of the mailbox with this name (an alias does not count),
+        or None. "aliases" is the server's index-keyed map."""
+        wanted = local_part.lower()
+        for item in self._list("account_get"):
+            if item.get("domainId") == domain_id and _text(item.get("name")).lower() == wanted:
+                return {"id": item["id"], "aliases": item.get("aliases") or {}}
+        return None
+
+    def account_exists(self, account_id: str) -> bool:
+        """Whether the account is still on the server."""
+        self._require_ids("account_get", account_id)
+        return any(item["id"] == account_id for item in self._list("account_get"))
+
+    def ensure_alias(self, account_id: str, domain_id: str, local_part: str) -> None:
+        """Make local_part@domain an address of the account. Existing aliases are
+        never rewritten, so a disabled one of that name is an error."""
+        self._require_ids("alias_add", account_id, domain_id)
+        item = next((a for a in self._list("account_get") if a["id"] == account_id), None)
+        method = STALWART_SHAPES["account_get"][0]
+        if item is None:
+            raise StalwartError(f"{method}: notFound")
+        aliases = item.get("aliases")
+        if aliases is None:
+            aliases = {}
+        if not isinstance(aliases, dict) or not all(isinstance(a, dict) for a in aliases.values()):
+            raise StalwartError(f"{method}: malformed response")
+        wanted = local_part.lower()
+        for entry in aliases.values():
+            if entry.get("domainId") == domain_id and _text(entry.get("name")).lower() == wanted:
+                if entry.get("enabled") is False:
+                    raise StalwartError(f"{method}: aliasDisabled")
+                return
+        index = 0
+        while str(index) in aliases:
+            index += 1
+        method, result, refused = self._set(
+            "alias_add", "notUpdated", account_id, account_id, index, local_part, domain_id)
+        updated = result.get("updated")
+        if refused or not isinstance(updated, dict) or account_id not in updated:
+            raise StalwartError(f"{method}: {refused or 'not updated'}")
+
+    def list_credentials(self, account_id: str) -> list[dict]:
+        """[{"id", "description"}] of the account's app passwords. Nothing else is
+        passed on: the reply also carries a secret field."""
+        self._require_ids("credential_list", account_id)
+        return [{"id": item["id"], "description": _text(item.get("description"))}
+                for item in self._list("credential_list", account_id)]
+
+    def create_credential(self, account_id: str, description: str) -> tuple[str, str]:
+        """A new app password for the account: (id, secret)."""
+        self._require_ids("credential_create", account_id)
+        method, result, refused = self._set(
+            "credential_create", "notCreated", "k1", account_id, description)
+        if refused:
+            raise StalwartError(f"{method}: {refused}")
+        created = result.get("created")
+        made = created.get("k1") if isinstance(created, dict) else None
+        if not isinstance(made, dict):
+            raise StalwartError(f"{method}: malformed response")
+        ident, secret = _text(made.get("id")), _text(made.get("secret"))
+        if ident and secret:
+            return ident, secret
+        if ident:  # useless without its secret, so do not leave it behind
+            with contextlib.suppress(StalwartError):
+                self.delete_credential(account_id, ident)
+        raise StalwartError(f"{method}: malformed response")
+
+    def delete_credential(self, account_id: str, credential_id: str) -> None:
+        """Delete an app password. One that is already gone counts as deleted."""
+        self._require_ids("credential_delete", account_id, credential_id)
+        method, result, refused = self._set(
+            "credential_delete", "notDestroyed", credential_id, account_id, credential_id)
+        # "Already gone" was not recorded on the live server; this is the standard
+        # JMAP reply, a notDestroyed entry of type notFound.
+        if refused == "notFound":
+            return
+        destroyed = result.get("destroyed")
+        if refused or not isinstance(destroyed, list) or credential_id not in destroyed:
+            raise StalwartError(f"{method}: {refused or 'not destroyed'}")
+
+
+# --------------------------------------------------------------- state file --
+
+class State:
+    """What was last written to each site, kept in a root-only JSON file:
+    {site: {accountName, emailId, accountId, credentialId, orderName,
+            attempt: {accountName, emailId, accountId, credentialId},
+            pendingRevoke: [{accountId, credentialId}], retryAfter}}
+    A record may hold only some of these. It never holds a secret.
+
+    A file that cannot be read raises OSError, so that only the site that needed
+    it fails and is tried again on a later pass; every record in it is kept. Only
+    a file whose content is not valid is set aside, as <name>.corrupt.<epoch>
+    (never over an earlier one), and treated as empty."""
+
+    def __init__(self, path: Path, log: Callable[[str], None]):
+        self._path = Path(path)
+        self._log = log
+
+    def _load(self) -> dict:
+        try:
+            raw = self._path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        # Any other OSError is raised: a read error says nothing about the content.
+        try:
+            records = json.loads(raw.decode("utf-8"))
+            if not isinstance(records, dict) or not all(
+                    isinstance(record, dict) for record in records.values()):
+                raise ValueError("not an object of objects")
+        except (ValueError, RecursionError) as error:  # UnicodeDecodeError included
+            self._set_aside(type(error).__name__)
+            return {}
+        return records
+
+    def _aside_name(self) -> Path:
+        """A name for a set-aside copy that no earlier one has."""
+        stem = f"{self._path.name}.corrupt.{int(time.time())}"
+        aside, number = self._path.with_name(stem), 0
+        while os.path.lexists(aside):
+            number += 1
+            aside = self._path.with_name(f"{stem}.{number}")
+        return aside
+
+    def _set_aside(self, problem: str) -> None:
+        aside = self._aside_name()  # runs hold a lock, so nothing takes it meanwhile
+        try:
+            os.replace(self._path, aside)
+            outcome = f"moved to {aside}"
+        except OSError as error:
+            outcome = f"it could not be moved to {aside} ({type(error).__name__})"
+        self._log(f"state file {self._path} is invalid ({problem}); "
+                  f"{outcome}; treating it as empty")
+
+    def get(self, site: str) -> dict | None:
+        return self._load().get(site)
+
+    def sites(self) -> list[str]:
+        """Every site that has a record."""
+        return sorted(self._load())
+
+    def put(self, site: str, record: dict) -> None:
+        """Replace one site's record. Raises OSError if the file cannot be written."""
+        records = self._load()
+        records[site] = record
+        self._save(records)
+
+    def remove(self, site: str) -> None:
+        """Forget a site. Raises OSError if the file cannot be written."""
+        records = self._load()
+        if records.pop(site, None) is not None:
+            self._save(records)
+
+    def _save(self, records: dict) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        # mkstemp makes the file mode 0600; the rename swaps it in whole.
+        handle, temp = tempfile.mkstemp(
+            dir=self._path.parent, prefix=self._path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as out:
+                json.dump(records, out, indent=2, sort_keys=True)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, self._path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp)
+            raise
+
+
+# ------------------------------------------------------------------ website --
+
+class ReadError(Exception):
+    """Something needed for a decision could not be read."""
+
+
+def _frappe_http(url: str, headers: dict) -> tuple[int, dict]:
+    return _urllib_http(url, headers, timeout=FRAPPE_TIMEOUT)
+
+
+class Frappe:
+    """Reads accounts and mail orders from the website's Frappe."""
+
+    def __init__(self, base_url: str, api_key: str, api_secret: str,
+                 http: Callable[[str, dict], tuple[int, dict]] | None = None):
+        self._url = base_url.rstrip("/") + "/api/resource/"
+        self._authorization = f"token {api_key}:{api_secret}"
+        self._http = http or _frappe_http
+
+    def _get(self, doctype: str, path: str, kind: type):
+        try:
+            status, reply = self._http(self._url + path, {"Authorization": self._authorization})
+        except Exception as error:
+            # The original message may quote the headers, so only its class is kept.
+            raise ReadError(f"{doctype}: transport {type(error).__name__}") from None
+        if not 200 <= status < 300:
+            raise ReadError(f"{doctype}: http {status}")
+        data = reply.get("data") if isinstance(reply, dict) else None
+        if not isinstance(data, kind):
+            raise ReadError(f"{doctype}: malformed response")
+        return data
+
+    def web_account(self, name: str) -> dict:
+        return self._get("Web Account", "Web%20Account/" + urllib.parse.quote(name, safe=""), dict)
+
+    def mail_orders(self, web_account: str) -> list[dict]:
+        """The account's Checkout Order rows that mention a mail setup."""
+        query = urllib.parse.urlencode({
+            "filters": json.dumps([["web_account", "=", web_account],
+                                   ["config_json", "like", '%"mailSetup"%']]),
+            "fields": json.dumps(["name", "web_account", "status", "creation", "config_json"]),
+            "limit_page_length": 0,
+        })
+        rows = self._get("Checkout Order", "Checkout%20Order?" + query, list)
+        if not all(isinstance(row, dict) and "web_account" in row for row in rows):
+            raise ReadError("Checkout Order: malformed response")
+        # Checked again here: a reply that ignored the filter must never give one
+        # customer's site another customer's order.
+        return [row for row in rows if row["web_account"] == web_account]
+
+
+# ------------------------------------------------------------- stop signals --
+
+class Stopped(BaseException):
+    """SIGTERM or SIGHUP told the run to stop. Not an Exception, so nothing that
+    contains one site's trouble can swallow it."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+class StopSignals:
+    """Raises the first SIGTERM or SIGHUP of a run as Stopped. Later ones are
+    ignored, so that none cuts the clean-up short."""
+
+    def __init__(self):
+        self._holds = 0
+        self._received = None
+        self._raised = False
+
+    def _handle(self, signum, frame) -> None:
+        if self._received is None:
+            self._received = signum
+            self._deliver()
+
+    def _deliver(self) -> None:
+        if not self._holds and not self._raised and self._received is not None:
+            self._raised = True
+            raise Stopped(self._received)
+
+    @contextlib.contextmanager
+    def held(self):
+        """A stop signal that arrives inside is raised on the way out instead."""
+        self._holds += 1
+        try:
+            yield
+        finally:
+            self._holds -= 1
+            self._deliver()
+
+    @contextlib.contextmanager
+    def handled(self):
+        """Handle the signals for the length of one run."""
+        self._received, self._raised = None, False
+        previous = {}
+        for name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, name, None)  # Windows has no SIGHUP
+            if signum is not None:
+                previous[signum] = signal.signal(signum, self._handle)
+        try:
+            yield
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
+_stop_signals = StopSignals()
+
+
+# -------------------------------------------------------------------- bench --
+
+class ApplyError(Exception):
+    """A site's sender could not be written. The message never carries output."""
+
+
+SHOP_MAIL_EXITS = {
+    1: "the site rejected it, for example the mail login failed",
+    2: "refused: bad input, or the account name belongs to another address",
+    3: "the shared sender is not configured",
+}
+
+
+def _signal_group(group: int, signum: int) -> bool:
+    """Signal a process group (signal 0 only asks). False when it has no process."""
+    try:
+        os.killpg(group, signum)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # there is something in it that cannot be signalled
+    return True
+
+
+def _stop(process: subprocess.Popen) -> None:
+    """Stop a process and everything it started: SIGTERM to its group, a wait, then
+    SIGKILL. Ubuntu's sudo may run its command in a pty session of its own, into
+    which it can pass SIGTERM on but not SIGKILL."""
+    if not hasattr(os, "killpg"):  # Windows has no process groups to signal
+        process.kill()
+        return
+    _signal_group(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + KILL_GRACE
+    while time.monotonic() < deadline:
+        process.poll()  # once reaped it no longer counts as a member
+        if not _signal_group(process.pid, 0):
+            break
+        time.sleep(0.05)
+    _signal_group(process.pid, signal.SIGKILL)
+
+
+def _run_in_group(args: list[str], *, env: dict, input: bytes,
+                  timeout: float) -> subprocess.CompletedProcess:
+    """subprocess.run with captured output, except that a timeout, an interrupt or
+    a stop signal stops the whole process group, not only the direct child: the
+    sudo and bench processes murzak-shop-mail starts would otherwise run on and
+    could still save."""
+    process = None
+    try:
+        with _stop_signals.held():  # raised only once there is a process to stop
+            process = subprocess.Popen(args, env=env, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True)
+        out, err = process.communicate(input, timeout=timeout)
+    except BaseException:
+        if process is not None:
+            with _stop_signals.held():  # a stop that began for another reason finishes
+                _stop(process)
+        raise
+    finally:
+        if process is not None:
+            process.__exit__(None, None, None)  # closes the pipes and reaps it
+    return subprocess.CompletedProcess(args, process.returncode, out, err)
+
+
+class Sites:
+    """The bench's customer sites. Their Email Accounts are read and written only
+    through murzak-shop-mail."""
+
+    def __init__(self, bench_dir: Path, suffix: str, command: list[str], *,
+                 log: Callable[[str], None], mail_host: str | None = None,
+                 smtp_port: str = "465", run: Callable | None = None):
+        self._folder = Path(bench_dir) / "sites"
+        self._suffix = "." + suffix
+        self._command = command
+        self._log = log
+        self._mail_host = mail_host
+        self._smtp_port = smtp_port
+        self._run = run or _run_in_group
+
+    def _is_tenant_name(self, name: str) -> bool:
+        return bool(SITE_NAME.fullmatch(name)) and name.endswith(self._suffix)
+
+    def exists(self, site: str) -> bool:
+        """Whether `site` names a tenant site on this bench."""
+        return (self._is_tenant_name(site)
+                and os.path.isfile(self._folder / site / "site_config.json"))
+
+    def owner(self, site: str) -> str | None:
+        """The Web Account stamped on the site, or None. Raises OSError or
+        ValueError if its config cannot be read."""
+        path = self._folder / site / "site_config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        value = config.get("murzak_web_account") if isinstance(config, dict) else None
+        return _text(value) or None
+
+    def tenant_sites(self) -> list[tuple[str, str]]:
+        """(site, web account) of every customer site."""
+        found = []
+        for name in sorted(os.listdir(self._folder)):
+            if not self._is_tenant_name(name):
+                continue
+            try:
+                owner = self.owner(name)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, RecursionError) as error:
+                self._log(f"{name}: cannot read site_config.json ({type(error).__name__}); skipped")
+                continue
+            if owner:
+                found.append((name, owner))
+        return found
+
+    def dropped(self, names: list[str]) -> list[str]:
+        """Those of `names` that are tenant sites with no folder any more. None of
+        them unless the sites folder can be read and is plainly a bench's."""
+        try:
+            present = set(os.listdir(self._folder))
+        except OSError as error:
+            self._log(f"cannot read {self._folder} ({type(error).__name__}); "
+                      "no site is treated as removed")
+            return []
+        if "common_site_config.json" not in present:
+            return []
+        return [name for name in names if self._is_tenant_name(name) and name not in present]
+
+    def status(self, sites: list[str]) -> dict[str, dict]:
+        """{site: its murzak-shop-mail --status line}, from one run for all of them.
+        A site the output says nothing about gets an error line."""
+        if not sites:
+            return {}
+        try:
+            output = self._shop_mail(["--status", *sites], {}, b"", STATUS_TIMEOUT).stdout
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self._log(f"murzak-shop-mail --status did not finish: {type(error).__name__}")
+            output = b""
+        # Read whatever the exit code: it is 1 when any single site failed.
+        lines = {}
+        for line in output.decode("utf-8", "replace").splitlines():
+            try:
+                item = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(item, dict) and isinstance(item.get("site"), str):
+                lines[item["site"]] = item
+        missing = "murzak-shop-mail did not report on this site"
+        return {site: lines.get(site) or {"site": site, "error": missing} for site in sites}
+
+    def apply_domain(self, site: str, *, name: str, address: str, login: str, password: str,
+                     retire: str | None = None) -> None:
+        """Make the site send as `address`, signing in as `login`. Raises ApplyError."""
+        if not self._mail_host:
+            raise ApplyError("MAIL_HOST is not set")
+        settings = {
+            "SENDER_NAME": name, "SENDER_ADDRESS": address, "SENDER_LOGIN": login,
+            "SENDER_SMTP_HOST": self._mail_host, "SENDER_SMTP_PORT": self._smtp_port,
+        }
+        self._write(["--sender", site], settings, retire,
+                    f"{password}\n".encode("utf-8", "replace"))
+
+    def apply_shared(self, site: str, *, retire: str | None = None) -> None:
+        """Give the site the shared sender. Raises ApplyError."""
+        self._write([site], {}, retire, b"")
+
+    def _write(self, args: list[str], settings: dict, retire: str | None, stdin: bytes) -> None:
+        if retire:
+            settings = {**settings, "SENDER_RETIRE_ACCOUNT": retire}
+        try:
+            code = self._shop_mail(args, settings, stdin, WRITE_TIMEOUT).returncode
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            # `from None`: a timeout carries the captured output.
+            raise ApplyError(
+                f"murzak-shop-mail did not finish: {type(error).__name__}") from None
+        if code:
+            meaning = SHOP_MAIL_EXITS.get(code)
+            raise ApplyError(
+                f"murzak-shop-mail exited {code}" + (f" ({meaning})" if meaning else ""))
+
+    def _shop_mail(self, args: list[str], settings: dict, stdin: bytes, timeout: float):
+        # SENDER_* comes from here only, never inherited. No secret goes in it.
+        inherited = {k: v for k, v in os.environ.items() if not k.startswith("SENDER_")}
+        return self._run([*self._command, *args], env={**inherited, **settings}, input=stdin,
+                         timeout=timeout)
+
+
+# -------------------------------------------------------------------- sweep --
+
+@dataclass
+class Ctx:
+    frappe: Frappe
+    stalwart: Stalwart | None
+    sites: Sites
+    state: State
+    shared_from: str | None
+    now: Callable[[], float]
+    log: Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class Sender:
+    """The mailbox a site should send through. `local_part` is the mailbox's own
+    name: that address is the SMTP login."""
+    order: MailOrder
+    domain_id: str
+    account_id: str
+    local_part: str
+
+
+def _why(error: BaseException) -> str:
+    """What may be logged of an error: our own messages, otherwise only its class."""
+    if isinstance(error, (ReadError, StalwartError, ApplyError)):
+        return str(error)
+    return type(error).__name__
+
+
+# App passwords still to be deleted wait in a record's "pendingRevoke".
+
+def _pending(record: dict) -> list[dict]:
+    queued = record.get("pendingRevoke")
+    if not isinstance(queued, list):
+        return []
+    return [entry for entry in queued if isinstance(entry, dict)
+            and _text(entry.get("accountId")) and _text(entry.get("credentialId"))]
+
+
+def _set_pending(record: dict, entries: list[dict]) -> None:
+    if entries:
+        record["pendingRevoke"] = entries
+    else:
+        record.pop("pendingRevoke", None)
+
+
+def _queue(record: dict, account_id: str, credential_id: str) -> None:
+    entry = {"accountId": account_id, "credentialId": credential_id}
+    queued = _pending(record)
+    if entry not in queued:
+        _set_pending(record, [*queued, entry])
+
+
+# A domain write is recorded as an "attempt" before it is made: the account name,
+# address, mailbox and app password id it is about to put on the site (never the
+# password). A write that cannot be proven at the time (a status that cannot be
+# read afterwards, a stop or kill after the bench committed, a timed-out write
+# that commits late) would otherwise leave a record describing the sender before
+# it, and the site would be "the customer's own" for ever. A later pass that finds
+# the attempt's name and address on the site adopts it (_adopt_attempt). A failed
+# write keeps it, since a late commit may still follow; a newer attempt replaces
+# it; a proven success or an adoption removes it.
+
+def _attempt(record: dict) -> dict | None:
+    """The record's attempt, if it is usable."""
+    attempt = record.get("attempt")
+    if not isinstance(attempt, dict):
+        return None
+    keys = ("accountName", "emailId", "accountId", "credentialId")
+    if not all(_text(attempt.get(key)) for key in keys):
+        return None
+    return {key: attempt[key] for key in keys}
+
+
+def _drop_attempt(record: dict, keep: tuple | None = None) -> bool:
+    """Remove the record's attempt and queue its app password for deletion, unless
+    that password is `keep` (accountId, credentialId). True if there was one."""
+    if "attempt" not in record:
+        return False
+    attempt = _attempt(record)
+    del record["attempt"]
+    if attempt and (attempt["accountId"], attempt["credentialId"]) != keep:
+        _queue(record, attempt["accountId"], attempt["credentialId"])
+    return True
+
+
+def _release(record: dict, keep: tuple | None = None) -> bool:
+    """Move the record's own app password, and its attempt's unless that one is
+    `keep`, into the queue. False if it has neither."""
+    released = _drop_attempt(record, keep)
+    account_id = _text(record.get("accountId"))
+    credential_id = _text(record.get("credentialId"))
+    if not account_id or not credential_id:
+        return released
+    _queue(record, account_id, credential_id)
+    del record["accountId"], record["credentialId"]
+    return True
+
+
+def _successor(record: dict, applied: dict) -> dict:
+    """`applied`, still owing the deletion of every app password `record` knew of
+    except the one `applied` now uses. It carries no attempt."""
+    old = dict(record)
+    _release(old, keep=(applied.get("accountId"), applied.get("credentialId")))
+    _set_pending(applied, _pending(old))
+    return applied
+
+
+def _site_credentials(ctx: Ctx, site: str, account_id: str) -> set[str]:
+    """Ids of the account's app passwords that are named for this site."""
+    name = CREDENTIAL_PREFIX + site
+    return {item["id"] for item in ctx.stalwart.list_credentials(account_id)
+            if item["description"] == name}
+
+
+def _revoked(ctx: Ctx, site: str, record: dict, entry: dict) -> bool:
+    """Try one queued deletion. True when the entry needs no further attention."""
+    account_id, credential_id = entry["accountId"], entry["credentialId"]
+    if (account_id, credential_id) == (record.get("accountId"), record.get("credentialId")):
+        return True  # the one in use is never deleted
+    try:
+        # An id can be handed out again, so only a password that is still named
+        # for this site is deleted.
+        if credential_id in _site_credentials(ctx, site, account_id):
+            ctx.stalwart.delete_credential(account_id, credential_id)
+        return True
+    except Exception as error:
+        with contextlib.suppress(Exception):
+            if not ctx.stalwart.account_exists(account_id):
+                return True  # the mailbox is gone, and its passwords with it
+        ctx.log(f"{site}: could not delete an old app password ({_why(error)}); will try again")
+        return False
+
+
+def _revoke_pending(ctx: Ctx, site: str, record: dict) -> bool:
+    """Try every queued deletion; what cannot be done stays queued. True if the
+    record changed."""
+    if ctx.stalwart is None or "pendingRevoke" not in record:
+        return False
+    before = record["pendingRevoke"]
+    _set_pending(record, [e for e in _pending(record) if not _revoked(ctx, site, record, e)])
+    return record.get("pendingRevoke") != before
+
+
+def _current_sender(status) -> dict | None:
+    """The site's default outgoing account from its status line."""
+    if isinstance(status, dict) and "error" not in status and "default" in status:
+        current = status["default"]
+        if current is None or (
+                isinstance(current, dict) and "name" in current and "emailId" in current):
+            return current
+    detail = status.get("error") if isinstance(status, dict) else None
+    raise ReadError(f"could not read the site's sender: {detail or 'no usable report'}")
+
+
+def _find_sender(ctx: Ctx, site: str, orders: list[MailOrder]) -> Sender | None:
+    """The mailbox for the first order whose mail domain is its own, or None."""
+    owned = []
+    for order in orders:
+        domain = ctx.stalwart.domain(order.domain)
+        if domain and (domain["description"] == ORDER_MARKER + order.name
+                       or domain["id"] == order.stalwart_domain_id):
+            owned.append((order, domain["id"]))
+    if not owned:
+        ctx.log(f"{site}: no live mail order owns its domain on the mail server")
+        return None
+    order, domain_id = owned[0]
+    if len(owned) > 1:
+        ctx.log(f"{site}: {len(owned)} mail orders qualify; using the oldest, "
+                f"{order.name} ({order.domain})")
+    for local_part in (SENDER_LOCAL_PART, order.owner_local_part):
+        mailbox = ctx.stalwart.account(domain_id, local_part)
+        if mailbox:
+            return Sender(order, domain_id, mailbox["id"], local_part)
+    ctx.log(f"{site}: {order.domain} has no mailbox to send from")
+    return None
+
+
+def _backing_off(ctx: Ctx, record: dict) -> bool:
+    until = record.get("retryAfter")
+    return isinstance(until, (int, float)) and ctx.now() < until
+
+
+def _back_off(ctx: Ctx, site: str, record: dict, error: Exception) -> str:
+    ctx.log(f"{site}: could not set the sender ({_why(error)}); "
+            f"trying again in {BACKOFF_SECONDS // 60} minutes")
+    record["retryAfter"] = ctx.now() + BACKOFF_SECONDS
+    ctx.state.put(site, record)
+    return "failed"
+
+
+def _discard(ctx: Ctx, site: str, record: dict, account_id: str, credential_id: str) -> None:
+    """Delete the app password a failed write never used, or queue it."""
+    try:
+        ctx.stalwart.delete_credential(account_id, credential_id)
+    except Exception as error:
+        ctx.log(f"{site}: could not delete the unused app password ({_why(error)}); "
+                "will try again")
+        _queue(record, account_id, credential_id)
+
+
+def _save_applied(ctx: Ctx, site: str, record: dict) -> bool:
+    """Record what was just written to the site."""
+    try:
+        with _stop_signals.held():  # the site has changed: record that before stopping
+            ctx.state.put(site, record)
+    except OSError as error:
+        ids = {k: record[k] for k in ("accountId", "credentialId", "pendingRevoke") if k in record}
+        ctx.log(f"WARNING: {site} now sends as {record['emailId']} but the state file could not "
+                f"be saved ({type(error).__name__}). A later pass can still recognise it (a "
+                f"domain sender by the attempt saved before the write, the shared one by its "
+                f"address), but these app passwords may not be cleaned up: {json.dumps(ids)}")
+        return False
+    return True
+
+
+def _fresh_sender(ctx: Ctx, site: str) -> dict | None:
+    """The default read again, for immediately before a write: a sweep is long
+    enough for the customer to have set their own sender since it began."""
+    return _current_sender(ctx.sites.status([site]).get(site))
+
+
+def _is_sender(default: dict | None, name: str, address: str) -> bool:
+    return (default is not None and default["name"] == name
+            and _same_address(default["emailId"], address))
+
+
+def _domain_write_landed(ctx: Ctx, site: str, before: dict | None, name: str,
+                         address: str) -> bool | None:
+    """Whether a domain write that reported failure is on the site after all, or
+    None when the site cannot be read. A default that already matched before the
+    write (the same account with a new password) proves nothing."""
+    if _is_sender(before, name, address):
+        return False
+    try:
+        after = _fresh_sender(ctx, site)
+    except Exception as error:
+        ctx.log(f"{site}: cannot tell whether the write landed ({_why(error)}); "
+                "keeping the new app password")
+        return None
+    return _is_sender(after, name, address)
+
+
+def _shared_write_landed(ctx: Ctx, site: str) -> bool:
+    """The same for a shared sender write, which always starts from another sender
+    or none and is recognised by its address."""
+    try:
+        after = _fresh_sender(ctx, site)
+    except Exception:
+        return False
+    return after is not None and _same_address(after["emailId"], ctx.shared_from)
+
+
+def _log_landed(ctx: Ctx, site: str, error: Exception) -> None:
+    ctx.log(f"{site}: the write reported failure ({_why(error)}) but is on the site")
+
+
+def _fall_back(ctx: Ctx, site: str, current: dict | None) -> None:
+    """When the sender a site should have cannot be set, give a site that has none
+    at all the shared one. Whatever goes wrong here is only logged."""
+    if current is not None or not ctx.shared_from:
+        return
+    try:
+        # Only with a writable state file. The record, any wait included, is kept.
+        ctx.state.put(site, ctx.state.get(site) or {})
+        if _fresh_sender(ctx, site) is not None:
+            return
+        try:
+            ctx.sites.apply_shared(site)
+        except Exception as error:
+            if not _shared_write_landed(ctx, site):
+                raise
+            _log_landed(ctx, site, error)
+        ctx.log(f"{site}: had no sender; now sends as the shared sender {ctx.shared_from}")
+    except Exception as error:
+        ctx.log(f"{site}: could not give it the shared sender either ({_why(error)})")
+
+
+def _no_write(ctx: Ctx, site: str, plan: str, record: dict, sender: Sender | None) -> str:
+    """The outcome of a decision that writes nothing to the site."""
+    if plan == "leave":
+        return "left"
+    if plan == "skip_customer":
+        ctx.log(f"{site}: sends through the customer's own account; left as it is")
+        return "skipped_customer"
+    # "noop". With no domain to send as, the site is on the shared sender, so an
+    # app password still recorded for it is no longer used.
+    if sender is None and _release(record):
+        ctx.state.put(site, record)
+        if _revoke_pending(ctx, site, record):
+            ctx.state.put(site, record)
+    return "noop"
+
+
+def _credential_ok(record: dict, sender: Sender, own: set[str]) -> bool:
+    """Whether the recorded app password is still this site's, on that mailbox."""
+    return (record.get("accountId") == sender.account_id
+            and _text(record.get("credentialId")) in own)
+
+
+def _new_app_password(ctx: Ctx, site: str, sender: Sender, own: set[str],
+                      record: dict) -> tuple[str, str]:
+    """Prepare the mailbox and make an app password for the site: (id, secret)."""
+    if sender.local_part != SENDER_LOCAL_PART:
+        ctx.stalwart.ensure_alias(sender.account_id, sender.domain_id, SENDER_LOCAL_PART)
+    # Strays from earlier attempts go first, so they cannot pile up.
+    in_use = (record.get("accountId"), record.get("credentialId"))
+    for ident in sorted(own):
+        if (sender.account_id, ident) != in_use:
+            ctx.stalwart.delete_credential(sender.account_id, ident)
+    return ctx.stalwart.create_credential(sender.account_id, CREDENTIAL_PREFIX + site)
+
+
+def _domain_failed(ctx: Ctx, site: str, record: dict, current: dict | None,
+                   error: Exception) -> str:
+    result = _back_off(ctx, site, record, error)
+    _fall_back(ctx, site, current)
+    return result
+
+
+def _apply_domain(ctx: Ctx, site: str, sender: Sender, own: set[str], record: dict,
+                  current: dict | None) -> str:
+    if _backing_off(ctx, record):
+        return "backoff"
+    ctx.state.put(site, record)  # proves the file is writable before anything changes
+    # A recorded id that is no longer listed as this site's is gone (a mailbox
+    # password reset drops them all) and may be someone else's by now.
+    if record.get("accountId") == sender.account_id and not _credential_ok(record, sender, own):
+        del record["accountId"]
+        record.pop("credentialId", None)
+    try:
+        credential_id, secret = _new_app_password(ctx, site, sender, own, record)
+    except Exception as error:
+        return _domain_failed(ctx, site, record, current, error)
+
+    try:
+        current = _fresh_sender(ctx, site)
+    except Exception:
+        _discard(ctx, site, record, sender.account_id, credential_id)
+        ctx.state.put(site, record)
+        raise
+    order = sender.order
+    plan = plan_site(current, record, order, ctx.shared_from,
+                     _credential_ok(record, sender, own))
+    if plan != "apply_domain":
+        _discard(ctx, site, record, sender.account_id, credential_id)
+        ctx.state.put(site, record)
+        return _no_write(ctx, site, plan, record, sender)
+
+    name = sender_name(order.business_name, order.domain)
+    address = f"{SENDER_LOCAL_PART}@{order.domain}"
+    # Remembered before the write, so that a write nobody can confirm is still
+    # recognised later. A newer attempt replaces an older one, whose password is
+    # queued for deletion.
+    _drop_attempt(record)
+    record["attempt"] = {"accountName": name, "emailId": address,
+                         "accountId": sender.account_id, "credentialId": credential_id}
+    try:
+        ctx.state.put(site, record)
+    except OSError:
+        # Then nothing is written: the new password is never used.
+        try:
+            ctx.stalwart.delete_credential(sender.account_id, credential_id)
+        except Exception as error:
+            ctx.log(f"{site}: could not delete the unused app password ({_why(error)}); "
+                    "the next attempt deletes it")
+        raise
+    try:
+        ctx.sites.apply_domain(
+            site, name=name, address=address, login=f"{sender.local_part}@{order.domain}",
+            password=secret,
+            retire=current["name"] if current and current["name"] != name else None)
+    except Exception as error:
+        landed = _domain_write_landed(ctx, site, current, name, address)
+        if not landed:
+            # When nobody can say, the site may be using the new password, so it
+            # stays. If it is not, the next attempt deletes it as a stray.
+            if landed is False:
+                _discard(ctx, site, record, sender.account_id, credential_id)
+            return _domain_failed(ctx, site, record, current, error)
+        _log_landed(ctx, site, error)
+
+    applied = _successor(record, {
+        "accountName": name, "emailId": address, "accountId": sender.account_id,
+        "credentialId": credential_id, "orderName": order.name})
+    if not _save_applied(ctx, site, applied):
+        return "failed"
+    ctx.log(f"{site}: now sends as {address}")
+    saved = dict(applied)
+    try:
+        for ident in _site_credentials(ctx, site, sender.account_id) - {credential_id}:
+            _queue(applied, sender.account_id, ident)
+    except StalwartError as error:
+        ctx.log(f"{site}: could not look for old app passwords ({error})")
+    _revoke_pending(ctx, site, applied)
+    if applied != saved:
+        ctx.state.put(site, applied)
+    return "applied_domain"
+
+
+def _apply_shared(ctx: Ctx, site: str, record: dict) -> str:
+    if _backing_off(ctx, record):
+        return "backoff"
+    ctx.state.put(site, record)  # proves the file is writable before anything changes
+    current = _fresh_sender(ctx, site)
+    plan = plan_site(current, record, None, ctx.shared_from, False)
+    if plan != "apply_shared":
+        return _no_write(ctx, site, plan, record, None)
+    try:
+        ctx.sites.apply_shared(site, retire=current["name"] if current else None)
+    except Exception as error:
+        if not _shared_write_landed(ctx, site):
+            return _back_off(ctx, site, record, error)
+        _log_landed(ctx, site, error)
+    applied = _successor(record, {"emailId": ctx.shared_from})
+    if not _save_applied(ctx, site, applied):
+        return "failed"
+    ctx.log(f"{site}: now sends as the shared sender {ctx.shared_from}")
+    if _revoke_pending(ctx, site, applied):
+        ctx.state.put(site, applied)
+    return "applied_shared"
+
+
+def _adopt_attempt(ctx: Ctx, site: str, record: dict, current: dict | None) -> dict:
+    """If the site's default is the record's attempt (the same account name, and the
+    same address in any case), record it as this script's: it can only be the
+    account the attempt wrote, since a write of that name over an account with
+    another address is refused. Returns the record to go on with."""
+    attempt = _attempt(record)
+    if attempt is None or not _is_sender(current, attempt["accountName"], attempt["emailId"]):
+        return record
+    if _wrote(record, current):
+        # The record already proves this default, so it cannot say which of the
+        # two app passwords is in use; the next domain write settles it.
+        return record
+    adopted = _successor(record, attempt)
+    ctx.state.put(site, adopted)
+    ctx.log(f"{site}: an earlier write of {attempt['emailId']} that could not be confirmed "
+            "is on the site; it is now recorded as this script's")
+    if _revoke_pending(ctx, site, adopted):
+        ctx.state.put(site, adopted)
+    return adopted
+
+
+def _link(ctx: Ctx, site: str, web_account: str, status) -> str:
+    record = ctx.state.get(site) or {}
+    if ctx.stalwart is not None and "pendingRevoke" in record:
+        ctx.state.put(site, record)
+        if _revoke_pending(ctx, site, record):
+            ctx.state.put(site, record)
+
+    current = _current_sender(status)
+    record = _adopt_attempt(ctx, site, record, current)
+    try:
+        account = ctx.frappe.web_account(web_account)
+        orders = good_orders(account, parse_orders(ctx.frappe.mail_orders(web_account)))
+        if orders and ctx.stalwart is None:
+            ctx.log(f"{site}: has live business email but the mail server is not configured "
+                    "here; it cannot be moved to its domain")
+            _fall_back(ctx, site, current)  # a new shop must still be able to send
+            return "left"
+        sender = _find_sender(ctx, site, orders) if orders else None
+        own = _site_credentials(ctx, site, sender.account_id) if sender else set()
+    except Exception:
+        _fall_back(ctx, site, current)
+        raise
+
+    plan = plan_site(current, record, sender.order if sender else None, ctx.shared_from,
+                     sender is not None and _credential_ok(record, sender, own))
+    if plan == "apply_domain":
+        return _apply_domain(ctx, site, sender, own, record, current)
+    if plan == "apply_shared":
+        return _apply_shared(ctx, site, record)
+    return _no_write(ctx, site, plan, record, sender)
+
+
+def _forget(ctx: Ctx, site: str) -> str:
+    """For a site that has left the bench: delete its app passwords, then its record."""
+    record = ctx.state.get(site)
+    if record is None:
+        return "forgotten"
+    _release(record)
+    if _pending(record):
+        if ctx.stalwart is None:
+            return "revoke_pending"
+        ctx.state.put(site, record)
+        _revoke_pending(ctx, site, record)
+        if _pending(record):
+            ctx.state.put(site, record)
+            return "revoke_pending"
+    ctx.state.remove(site)
+    ctx.log(f"{site}: no longer on the bench; its record is removed")
+    return "forgotten"
+
+
+def _contained(ctx: Ctx, site: str, step: Callable[[], str]) -> str:
+    """Run one site's step. Its trouble is logged and never reaches another site."""
+    try:
+        return step()
+    except OSError as error:
+        ctx.log(f"{site}: the state file could not be used "
+                f"({type(error).__name__}: {error.strerror})")
+    except Exception as error:
+        ctx.log(f"{site}: {_why(error)}")
+    return "failed"
+
+
+def link_site(ctx: Ctx, site: str, web_account: str, status: dict) -> str:
+    """Bring one site's sender in line with its account. Returns "noop",
+    "applied_domain", "applied_shared", "skipped_customer", "left", "backoff" or
+    "failed"."""
+    return _contained(ctx, site, lambda: _link(ctx, site, web_account, status))
+
+
+def sweep(ctx: Ctx) -> int:
+    """Every customer site, then every record whose site is gone. 1 if any failed."""
+    owned = ctx.sites.tenant_sites()
+    statuses = ctx.sites.status([site for site, _ in owned])
+    results = Counter(link_site(ctx, site, account, statuses.get(site))
+                      for site, account in owned)
+    try:
+        recorded = ctx.state.sites()
+    except OSError as error:
+        ctx.log(f"the state file could not be read to find removed sites "
+                f"({type(error).__name__}: {error.strerror}); tried again next pass")
+        results["failed"] += 1
+        recorded = []
+    for site in ctx.sites.dropped(recorded):
+        results[_contained(ctx, site, lambda: _forget(ctx, site))] += 1
+    summary = ", ".join(f"{count} {result}" for result, count in sorted(results.items()))
+    ctx.log(f"sweep done: {summary or 'no customer sites'}")
+    return 1 if results["failed"] else 0
+
+
+# ------------------------------------------------------------- command line --
+
+USAGE = "usage: murzak-mail-link sweep | site <name>"
+
+
+class ConfigError(Exception):
+    """Configuration that is missing or unsafe. The message never quotes a value."""
+
+
+def _log(message: str) -> None:
+    stamp = time.strftime("%H:%M:%S", time.gmtime())
+    print(f"[{stamp}] mail link: {message}", file=sys.stderr, flush=True)
+
+
+def _setting(name: str, default: str) -> str:
+    return os.environ.get(name) or default
+
+
+def _shell_word(raw: str) -> str:
+    """What a shell assigns from the text after "=", for the files bash sources."""
+    if raw[:1].isspace():
+        return ""
+    lexer = shlex.shlex(raw, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""  # a comment is a later word, never part of the first
+    return next(iter(lexer), "")
+
+
+def _plain_value(raw: str) -> str:
+    """The value as murzak-mail-probe reads the same file: literal, quotes removed."""
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    return value
+
+
+def _read_env(path: str, keys: tuple, parse: Callable[[str], str]) -> dict | None:
+    """The named KEY=VALUE settings of a file, or None if there is no file."""
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            lines = handle.read().splitlines()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as error:
+        raise ConfigError(f"cannot read {path}: {type(error).__name__}") from None
+    values = {}
+    for line in lines:
+        key, found, raw = line.strip().partition("=")
+        key = key.removeprefix("export ").strip()
+        if found and key in keys:
+            try:
+                values[key] = parse(raw)
+            except ValueError:
+                raise ConfigError(f"{path}: the value of {key} cannot be read") from None
+    return values
+
+
+def _require(path: str, values: dict, keys: tuple) -> None:
+    missing = [key for key in keys if not values.get(key)]
+    if missing:
+        raise ConfigError(f"{path} is missing {', '.join(missing)}")
+
+
+def _require_http(path: str, key: str, url: str) -> None:
+    if not url.lower().startswith(("http://", "https://")):
+        raise ConfigError(f"{key} in {path} must start with http:// or https://")
+
+
+def _frappe_client() -> Frappe:
+    path = _setting("MURZAK_FRAPPE_ENV", "/etc/murzak/frappe-api.env")
+    keys = ("FRAPPE_BASE_URL", "FRAPPE_API_KEY", "FRAPPE_API_SECRET")
+    values = _read_env(path, keys, _shell_word)
+    if values is None:
+        raise ConfigError(f"{path} does not exist")
+    _require(path, values, keys)
+    _require_http(path, keys[0], values[keys[0]])
+    return Frappe(*(values[key] for key in keys))
+
+
+def _mail_server() -> tuple[Stalwart | None, dict]:
+    """The mail server client and the submission settings Sites needs, or
+    (None, {}) when this host has no mail server file."""
+    path = _setting("MURZAK_STALWART_ENV", "/etc/murzak/stalwart-admin.env")
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None, {}
+    except OSError as error:
+        raise ConfigError(f"cannot read {path}: {type(error).__name__}") from None
+    mode = stat.S_IMODE(info.st_mode)
+    if os.name == "posix" and mode not in (0o400, 0o600):
+        raise ConfigError(f"{path} has mode {mode:o}; it holds a secret and must be 600")
+    # Whoever owns the file can change its mode, so it must be root's. Skipped
+    # where files have no owners (Windows, where only the tests run).
+    if hasattr(os, "getuid") and info.st_uid != SECRET_FILE_OWNER:
+        raise ConfigError(f"{path} is not owned by root; it holds a secret "
+                          f"(chown root:root {path})")
+    keys = ("STALWART_URL", "STALWART_API_KEY", "STALWART_AUTH", "STALWART_API_USER",
+            "MAIL_HOST", "MAIL_SMTP_PORT")
+    values = _read_env(path, keys, _plain_value) or {}
+    auth = (values.get("STALWART_AUTH") or "bearer").lower()
+    if auth not in ("bearer", "basic"):
+        raise ConfigError(f"STALWART_AUTH in {path} must be bearer or basic")
+    required = ("STALWART_URL", "STALWART_API_KEY", "MAIL_HOST")
+    _require(path, values, required + (("STALWART_API_USER",) if auth == "basic" else ()))
+    _require_http(path, "STALWART_URL", values["STALWART_URL"])
+    port = values.get("MAIL_SMTP_PORT") or "465"
+    if not re.fullmatch(r"[0-9]{1,5}", port):
+        raise ConfigError(f"MAIL_SMTP_PORT in {path} must be a number")
+    authorization = f"Bearer {values['STALWART_API_KEY']}"
+    if auth == "basic":
+        pair = f"{values['STALWART_API_USER']}:{values['STALWART_API_KEY']}"
+        authorization = "Basic " + base64.b64encode(pair.encode("utf-8")).decode("ascii")
+    return (Stalwart(values["STALWART_URL"], authorization),
+            {"mail_host": values["MAIL_HOST"], "smtp_port": port})
+
+
+def _context(bench: Path, suffix: str, state_path: Path) -> Ctx:
+    frappe = _frappe_client()
+    stalwart, submission = _mail_server()
+    shop = _read_env(_setting("MURZAK_SHOP_MAIL_ENV", "/etc/murzak/shop-mail.env"),
+                     ("SHOP_MAIL_FROM",), _shell_word) or {}
+    command = [_setting("MURZAK_SHOP_MAIL_BIN", "/usr/local/bin/murzak-shop-mail")]
+    sites = Sites(bench, suffix, command, log=_log, **submission)
+    return Ctx(frappe, stalwart, sites, State(state_path, _log),
+               shop.get("SHOP_MAIL_FROM") or None, time.time, _log)
+
+
+@contextlib.contextmanager
+def _exclusive(path: Path):
+    """Yields False when another run holds the lock."""
+    if fcntl is None:
+        yield True
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def _run(ctx: Ctx, site: str | None, state_path: Path) -> int:
+    if site is not None:
+        web_account = ctx.sites.owner(site)
+        if web_account is None:
+            ctx.log(f"{site}: not a customer site (no owner stamp); nothing to do")
+            return 0
+    with _exclusive(state_path.with_name(state_path.name + ".lock")) as held:
+        if not held:
+            ctx.log("another run holds the lock; leaving the work to it")
+            return 0
+        if site is None:
+            return sweep(ctx)
+        result = link_site(ctx, site, web_account, ctx.sites.status([site])[site])
+        ctx.log(f"{site}: {result}")
+        return 1 if result == "failed" else 0
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["sweep"]:
+        site = None
+    elif len(argv) == 2 and argv[0] == "site":
+        site = argv[1]
+    else:
+        _log(USAGE)
+        return 2
+    bench = Path(_setting("BENCH_DIR", "/home/murzakerp/frappe-bench"))
+    suffix = _setting("BENCH_SITE_SUFFIX", "erp.murzaktech.tech")
+    state_path = Path(_setting("MURZAK_MAIL_LINK_STATE", "/var/lib/murzak/mail-link.json"))
+    try:
+        with _stop_signals.handled():
+            try:
+                if not os.path.isdir(bench / "sites"):
+                    raise ConfigError(f"no sites folder in {bench}")
+                ctx = _context(bench, suffix, state_path)
+                if site is not None and not ctx.sites.exists(site):
+                    raise ConfigError(
+                        f"{site!r} is not a tenant site (*.{suffix}) on this bench")
+            except ConfigError as error:
+                _log(f"REFUSED: {error}")
+                return 2
+            try:
+                return _run(ctx, site, state_path)
+            except Exception as error:
+                _log(f"{site or 'sweep'} failed: "
+                     f"{error if isinstance(error, OSError) else _why(error)}")
+                return 1
+    except Stopped as stop:
+        _log(f"{site or 'sweep'} stopped by {signal.Signals(stop.signum).name}; "
+             "unfinished work is left for a later sweep")
+        return 128 + stop.signum
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
