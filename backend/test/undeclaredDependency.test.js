@@ -47,6 +47,8 @@ function section(name) { console.log(`\n# ${name}`); }
   {
     delete process.env.GITHUB_CLIENT_ID;
     delete process.env.GITHUB_CLIENT_SECRET;
+    // The mock paths are dev-only: they require the explicit mock switch.
+    process.env.MOCK_FRAPPE = "true";
     delete require.cache[require.resolve("../services/byoaService")];
     let svc;
     let threw = null;
@@ -59,6 +61,7 @@ function section(name) { console.log(`\n# ${name}`); }
 
     const repos = await svc.fetchGithubRepos(token);
     ok(Array.isArray(repos) && repos.length > 0, "the mock repos path still works with no network call");
+    delete process.env.MOCK_FRAPPE;
   }
 
   section("global fetch exists on this Node runtime (sanity check for the replacement)");

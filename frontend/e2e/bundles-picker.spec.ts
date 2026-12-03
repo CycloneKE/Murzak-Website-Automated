@@ -229,6 +229,16 @@ test('deep-link 400 with a handoff retries once without companions, clears it an
     if (b.companions) return r.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'Starter Email cannot be bundled.' }) });
     return r.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ order: { id: 'ord-9' } }) });
   });
+  // The checkout page loads the new order next. Unmocked, that hits the real
+  // backend with no session, 401s and redirects to /login under the assertions.
+  // eligibleForTermChoice keeps it from going on to prepare-payment.
+  await page.route('**/api/orders/ord-9', (r) =>
+    r.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ order: { id: 'ord-9', status: 'Draft', items: [], config: {}, eligibleForTermChoice: true } }),
+    })
+  );
   await page.goto('/checkout/new?serviceId=biz-erp-light');
   await expect(page).toHaveURL(/\/checkout\/ord-9/, { timeout: 10_000 });
   await expect(page.getByRole('status').filter({ hasText: /cannot be bundled|couldn't add/i })).toBeVisible();

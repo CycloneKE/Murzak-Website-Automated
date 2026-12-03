@@ -23,7 +23,10 @@ ReactDOM.createRoot(rootElement).render(
   <React.StrictMode>
     <ErrorBoundary>
       <ThemeProvider>
-        <BrowserRouter>
+        {/* v6 behaviour: navigation updates are not React transitions. With the
+            v7 default, logout's setUser(null) renders before navigate("/") and the
+            auth guard sends the user to /login instead of home. */}
+        <BrowserRouter useTransitions={false}>
           <App />
         </BrowserRouter>
       </ThemeProvider>

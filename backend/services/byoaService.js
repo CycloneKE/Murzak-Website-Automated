@@ -9,14 +9,42 @@
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || 'mock_github_client_id';
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || 'mock_github_client_secret';
 
+const MOCK_GITHUB_TOKEN = 'mock_github_token_12345';
+
+// Same switch the rest of the backend uses for its dev/mock mode (server.js,
+// authRoutes.js). Mock GitHub data is allowed ONLY when it is explicitly on —
+// never as a silent fallback for "GitHub was never connected".
+const isMockMode = () => process.env.MOCK_FRAPPE === 'true';
+
+const PRIVATE_REPO_NOTE =
+  'Private repositories are not shown: App Hosting can currently only build public repositories. ' +
+  'Make the repository public, or paste its public URL below.';
+
 class ByoaService {
+  isMockMode() {
+    return isMockMode();
+  }
+
+  /**
+   * The token to use for GitHub calls, or null when the account has not
+   * connected GitHub. A mock token in the session only counts in mock mode.
+   */
+  resolveGithubToken(sessionToken) {
+    if (sessionToken && sessionToken !== MOCK_GITHUB_TOKEN) return sessionToken;
+    if (isMockMode()) return MOCK_GITHUB_TOKEN;
+    return null;
+  }
+
   /**
    * GitHub OAuth - Exchange code for token
    */
   async exchangeGithubCode(code) {
     if (GITHUB_CLIENT_ID === 'mock_github_client_id') {
+      if (!isMockMode()) {
+        throw new Error('GitHub sign-in is not configured (missing GITHUB_CLIENT_ID/SECRET).');
+      }
       console.warn('[ByoaService] Using MOCK GitHub OAuth Token. Missing GITHUB_CLIENT_ID/SECRET env vars.');
-      return 'mock_github_token_12345';
+      return MOCK_GITHUB_TOKEN;
     }
 
     const res = await fetch('https://github.com/login/oauth/access_token', {
@@ -41,7 +69,8 @@ class ByoaService {
    * Fetch user's GitHub repositories
    */
   async fetchGithubRepos(token) {
-    if (token === 'mock_github_token_12345') {
+    if (token === MOCK_GITHUB_TOKEN) {
+      if (!isMockMode()) throw new Error('GitHub is not connected.');
       return [
         { id: 1, name: 'mock-react-app', fullName: 'user/mock-react-app', url: 'https://github.com/user/mock-react-app', private: false, updatedAt: new Date().toISOString() },
         { id: 2, name: 'nextjs-saas-starter', fullName: 'user/nextjs-saas-starter', url: 'https://github.com/user/nextjs-saas-starter', private: true, updatedAt: new Date().toISOString() },
@@ -123,3 +152,4 @@ class ByoaService {
 }
 
 module.exports = new ByoaService();
+module.exports.PRIVATE_REPO_NOTE = PRIVATE_REPO_NOTE;
