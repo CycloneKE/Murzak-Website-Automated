@@ -116,10 +116,11 @@ test.describe('AUTH-06 — logout clears the session', () => {
 
     // A brand-new account gets the full-screen "Getting Started" onboarding
     // tour, which covers the sidebar (including Log out) until dismissed.
+    // Wait for it: it opens after the portal renders, so an instant isVisible()
+    // check can miss it and leave it covering the account menu.
     const skipOnboarding = page.getByRole('button', { name: /Skip for now/i });
-    if (await skipOnboarding.isVisible().catch(() => false)) {
-      await skipOnboarding.click();
-    }
+    await skipOnboarding.click();
+    await expect(skipOnboarding).toBeHidden();
 
     // Log out lives in the account menu at the bottom of the sidebar.
     await page.getByRole('button', { name: 'Account menu' }).click();

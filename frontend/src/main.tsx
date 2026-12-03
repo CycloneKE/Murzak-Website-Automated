@@ -23,7 +23,10 @@ ReactDOM.createRoot(rootElement).render(
   <React.StrictMode>
     <ErrorBoundary>
       <ThemeProvider>
-        <BrowserRouter>
+        {/* v7 wraps navigations in startTransition by default, so a state change made
+            just before navigate() (logout: setUser(null), then "/") renders first and
+            RequireAuth redirects to /login instead. Keep v6's immediate updates. */}
+        <BrowserRouter useTransitions={false}>
           <App />
         </BrowserRouter>
       </ThemeProvider>
