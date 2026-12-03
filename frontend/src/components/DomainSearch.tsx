@@ -7,7 +7,7 @@ import { formatKes, monthlyEquivalentKes } from "../config/serviceCatalog";
 interface Props {
   /** Currently chosen domain (full, e.g. "acme.co.ke"), if any. */
   selectedDomain?: string;
-  onSelect: (domain: string, priceKes: number) => void;
+  onSelect: (domain: string, priceKes: number, unverified?: boolean) => void;
   /** Endings to search; defaults to every TLD we sell. */
   tlds?: TldOption[];
   /** Standalone domain purchase: the page shows its own order summary, so the
@@ -99,10 +99,15 @@ export default function DomainSearch({ selectedDomain, onSelect, tlds, hideSelec
                         <span className="block text-micro font-bold text-slate-600 dark:text-slate-400">
                           billed annually at {formatKes(r.priceKes)}
                         </span>
+                        {r.unverified && (
+                          <span data-testid="domain-unverified" className="block text-micro font-bold text-slate-600 dark:text-slate-400">
+                            We confirm availability after you order
+                          </span>
+                        )}
                       </span>
                       <button
                         type="button"
-                        onClick={() => onSelect(r.domain, r.priceKes)}
+                        onClick={() => onSelect(r.domain, r.priceKes, r.unverified)}
                         className={`rounded-lg px-3 py-1.5 font-black text-micro uppercase transition-all ${
                           isChosen
                             ? "bg-murzak-accent text-murzak-ink"

@@ -1048,6 +1048,7 @@ function stableHash(s) {
 // Express). Pricing is always OUR KES retail — we resell, so we don't pass
 // through Hostinger's wholesale price.
 const hostingerAvailability = require("./services/hostingerApi").checkDomainAvailability;
+const { buildDomainResults } = require("./services/domainAvailability");
 
 app.post("/api/domains/check", domainCheckLimiter, async (req, res) => {
   try {
@@ -1061,11 +1062,7 @@ app.post("/api/domains/check", domainCheckLimiter, async (req, res) => {
     // Real availability via Hostinger when configured; deterministic stub otherwise.
     const live = await hostingerAvailability(label, requested);
 
-    const results = requested.map((tld) => {
-      const domain = `${label}${tld}`;
-      const available = live ? !!live.get(domain) : stableHash(domain) % 10 >= 3;
-      return { domain, tld, available, priceKes: DOMAIN_TLD_PRICES[tld] };
-    });
+    const results = buildDomainResults(label, requested, live, DOMAIN_TLD_PRICES);
 
     return res.json({ results, source: live ? "hostinger" : "estimate" });
   } catch (err) {

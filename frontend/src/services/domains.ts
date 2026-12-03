@@ -27,6 +27,9 @@ export type DomainResult = {
   domain: string; // full domain, e.g. "acme.co.ke"
   tld: string;
   available: boolean;
+  /** The registrar could not check this name (e.g. .co.ke): shown as orderable,
+   *  with availability confirmed by our team after the order. Never "taken". */
+  unverified?: boolean;
   priceKes: number; // yearly
 };
 

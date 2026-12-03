@@ -1569,6 +1569,9 @@ export const GENERIC_POST_PURCHASE_COPY =
  * hosting-provider names, just what the buyer should expect next.
  */
 export function postPurchaseCopy(svc: ServiceItem): string {
+  if (svc.category === "Domain Registration") {
+    return "Our team registers your domain after payment and emails you when it is done. Registration is not instant.";
+  }
   if (isManagedSetup(svc)) {
     return "Your system is configured automatically, usually within a few minutes. You can watch progress in your portal.";
   }
