@@ -9,7 +9,7 @@ import { PageHero, PageMain } from '../components/ui/Page';
 import { useAvailability } from '../components/AvailabilityNotice';
 import { isDatabaseCompanionId } from '../services/bundles';
 import { formatKes, GENERIC_POST_PURCHASE_COPY } from '../config/serviceCatalog';
-import { CLOUD_OFFERS, monthlyOf, offerPriceLabel, offerSetupLabel, type StoreOffer } from '../config/storefront';
+import { APP_OFFERS, CLOUD_OFFERS, monthlyOf, offerPriceLabel, offerSetupLabel, type StoreOffer } from '../config/storefront';
 
 type CloudProps = NavProps & { isLoggedIn?: boolean };
 
@@ -150,6 +150,29 @@ const Cloud: React.FC<CloudProps> = ({ onNavigate, isLoggedIn = false }) => {
                 </article>
               );
             })}
+          </div>
+        </div>
+      </section>
+
+      {/* Ready-made apps: installed for you after payment, sold through the launch dialog. */}
+      <section id="cloud-apps" className="scroll-mt-28 border-t border-murzak-border dark:border-white/10">
+        <div className="max-w-[1100px] mx-auto px-6 sm:px-10 lg:px-16 py-14 sm:py-20">
+          <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight">Ready-made apps</h2>
+          <p className={`mt-2 max-w-xl ${MUTED}`}>Software you would otherwise install and look after yourself. We install it and hand you the login.</p>
+
+          <div className="mt-8 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {APP_OFFERS.map((o) => (
+              <article key={o.key} data-testid={`cloud-app-${o.key}`} className={`${CARD} p-6 flex flex-col`}>
+                <h3 className="text-lg font-extrabold">{o.name}</h3>
+                <p className={`mt-2 text-sm leading-relaxed grow ${MUTED}`}>{o.what}</p>
+                <p className="mt-5 font-extrabold tabular-nums">{offerPriceLabel(o)}</p>
+                <div className="mt-4">
+                  <Button size="sm" onClick={() => start(o)}>
+                    Launch
+                  </Button>
+                </div>
+              </article>
+            ))}
           </div>
         </div>
       </section>

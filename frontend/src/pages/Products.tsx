@@ -5,7 +5,7 @@ import { Button } from '../components/ui/Button';
 import { CARD, ClosingCta, LINK, MUTED, PageHero, PageMain, PageSection } from '../components/ui/Page';
 import { Page } from '../types';
 import { formatKes, serviceMonthlyKes } from '../config/serviceCatalog';
-import { BUSINESS_OFFERS, CLOUD_OFFERS, offerPriceLabel, offerSetupLabel, type StoreOffer } from '../config/storefront';
+import { APP_OFFERS, BUSINESS_OFFERS, CLOUD_OFFERS, offerPriceLabel, offerSetupLabel, type StoreOffer } from '../config/storefront';
 import DomainOrder from '../components/DomainOrder';
 
 interface Props {
@@ -83,6 +83,10 @@ const Products: React.FC<Props> = ({ onNavigate, isLoggedIn }) => {
             See everything in Murzak Cloud
           </button>
         </p>
+      </PageSection>
+
+      <PageSection title="Ready-made apps" lead="Invoicing, scheduling, files and more. We install it and hand you the login.">
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">{APP_OFFERS.map(offerCard)}</div>
       </PageSection>
 
       <PageSection title="Managed databases" lead="Pick an engine and go straight to checkout. We create it and give you the connection details.">

@@ -24,7 +24,7 @@ import ManagedComparison from "../components/ManagedComparison";
 import Faq, { type FaqItem } from "../components/Faq";
 import PlanAdvisor from "../components/PlanAdvisor";
 import { ANNUAL_DISCOUNT_PCT, PLAN_META, getService, planForService, type PlanCode } from "../config/serviceCatalog";
-import { BUSINESS_OFFERS, CLOUD_OFFERS, offerPrice, offerPriceLabel, offerSetupLabel } from "../config/storefront";
+import { APP_OFFERS, BUSINESS_OFFERS, CLOUD_OFFERS, offerPrice, offerPriceLabel, offerSetupLabel } from "../config/storefront";
 import { APP_CHECKOUT } from "../config/appCheckout";
 import { Button } from "../components/ui/Button";
 import { PageHero, PageMain } from "../components/ui/Page";
@@ -105,6 +105,7 @@ const Pricing: React.FC<PricingProps> = ({ onNavigate, onSelectPlan, isLoading, 
   const priceGroups = [
     { id: "prices-business", title: "Business systems", blurb: "Ready-made software to run the business, hosted and looked after for you.", offers: BUSINESS_OFFERS, planCode: "Business" as PlanCode },
     { id: "prices-cloud", title: "Hosting & cloud", blurb: "Somewhere to put a website, an app, a database or a domain.", offers: CLOUD_OFFERS.filter((o) => o.key !== "email"), planCode: "Starter" as PlanCode },
+    { id: "prices-apps", title: "Ready-made apps", blurb: "Invoicing, scheduling, files and more, installed for you and ready to log in to.", offers: APP_OFFERS, planCode: "Starter" as PlanCode },
   ];
 
   const faqItems: FaqItem[] = [
@@ -176,6 +177,9 @@ const handleAdvisorChoose = (planCode: PlanCode, serviceIds: string[], productPa
         </Button>
         <Button variant="outline" onClick={() => document.getElementById('prices-cloud')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
           Hosting &amp; cloud
+        </Button>
+        <Button variant="outline" onClick={() => document.getElementById('prices-apps')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+          Ready-made apps
         </Button>
         <Button variant="outline" onClick={() => setAdvisorOpen(true)}>
           <Wand2 size={16} /> Not sure? Help me choose
