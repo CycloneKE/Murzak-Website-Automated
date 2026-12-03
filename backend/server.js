@@ -3550,6 +3550,8 @@ app.use("/api/apps/", appAddressLimiter);
 app.use(require('./routes/appsRoutes')(routeContext));
 app.use(require('./routes/marketplaceRoutes')(routeContext));
 app.use(require('./routes/adminRoutes')(routeContext));
+// Unsubscribe / feedback links in the lifecycle emails, and the staff summary.
+app.use(require('./routes/lifecycleRoutes')(routeContext));
 
 // Unmatched API routes get a JSON 404, not the SPA's index.html — a wrong URL
 // in a client or webhook config should fail loudly, not parse HTML.
@@ -3799,6 +3801,49 @@ const server = IS_ENTRYPOINT
     setTimeout(run, 120000).unref();
     setInterval(run, everyMs).unref();
     console.log(`[welcome-email] scheduled every ${Math.round(everyMs / 60000)}m (looks back ${Math.round(lookbackMs / 3600000)}h)`);
+  }
+
+  // Customer lifecycle emails. Both are OFF unless switched on, because they
+  // email real people: set LIFECYCLE_NUDGE_SWEEP_ENABLED=true and/or
+  // LIFECYCLE_CHECKIN_SWEEP_ENABLED=true. Set LIFECYCLE_DRY_RUN=true first to
+  // log who WOULD be emailed without sending anything. Each person is emailed
+  // at most once; every email has an unsubscribe link. See
+  // services/lifecycle/lifecycleEmail.js and docs/runbooks/lifecycle-emails.md.
+  {
+    const lifecycleDry = String(process.env.LIFECYCLE_DRY_RUN || "").toLowerCase() === "true";
+    const lifecycleJobs = [
+      { name: "nudge", flag: "LIFECYCLE_NUDGE_SWEEP_ENABLED", fn: "sweepNudges",
+        opts: () => ({
+          minAgeMs: Math.max(1, Number(process.env.LIFECYCLE_NUDGE_AFTER_DAYS || 3)) * 86400000,
+          maxAgeMs: Math.max(1, Number(process.env.LIFECYCLE_NUDGE_MAX_DAYS || 14)) * 86400000,
+        }) },
+      { name: "checkin", flag: "LIFECYCLE_CHECKIN_SWEEP_ENABLED", fn: "sweepCheckins",
+        opts: () => ({
+          minAgeMs: Math.max(1, Number(process.env.LIFECYCLE_CHECKIN_AFTER_DAYS || 7)) * 86400000,
+          maxAgeMs: Math.max(1, Number(process.env.LIFECYCLE_CHECKIN_MAX_DAYS || 30)) * 86400000,
+        }) },
+    ];
+    lifecycleJobs.forEach((job, i) => {
+      if (String(process.env[job.flag] || "").toLowerCase() !== "true") return;
+      const lifecycle = require("./services/lifecycle/lifecycleEmail");
+      const { sendMail } = require("./utils/mailer");
+      const everyMs = Math.max(600000, Number(process.env.LIFECYCLE_SWEEP_INTERVAL_MS || 60 * 60 * 1000));
+      const announced = new Set();
+      const run = () =>
+        lifecycle[job.fn](frappeClient(), { sendMail, dryRun: lifecycleDry, ...job.opts() })
+          .then((r) => {
+            for (const w of r.would || []) {
+              if (!announced.has(w)) { announced.add(w); console.log(`[lifecycle-${job.name}] DRY RUN would email: ${w}`); }
+            }
+            if (r.sent > 0 || r.failed > 0 || r.error) {
+              console.log(`[lifecycle-${job.name}] checked=${r.checked} sent=${r.sent} failed=${r.failed} skipped=${r.skipped}${r.error ? ` error=${r.error}` : ""}`);
+            }
+          })
+          .catch((e) => console.warn(`[lifecycle-${job.name}] error:`, e.message));
+      setTimeout(run, 200000 + i * 30000).unref();
+      setInterval(run, everyMs).unref();
+      console.log(`[lifecycle-${job.name}] sweep scheduled every ${Math.round(everyMs / 60000)}m${lifecycleDry ? " (DRY RUN: nothing will be sent)" : ""}`);
+    });
   }
 
   // Orders paid BY HAND in Frappe (bank transfer, cash, a staff correction): the
