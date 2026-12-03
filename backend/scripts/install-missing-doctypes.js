@@ -42,6 +42,9 @@ const DOCTYPE_PATHS = [
   // Customer-chosen app addresses (Murzak POS shops). See
   // services/apps/tenantSlugStore.js.
   path.resolve(__dirname, "../data/doctype-tenant-slug.json"),
+  // Ledger for the nudge / product check-in emails, opt-outs and ratings. See
+  // services/lifecycle/lifecycleEmail.js. The sweeps send nothing without it.
+  path.resolve(__dirname, "../data/doctype-lifecycle-email.json"),
 ];
 
 async function installOne(client, doctypePath) {

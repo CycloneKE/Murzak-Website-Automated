@@ -63,18 +63,30 @@ If this was a mistake, email us as soon as possible at ${supportEmail} and we wi
   });
 }
 
-async function sendMail({ to, subject, text, html }) {
+// `headers` and `replyTo` are optional and only the lifecycle emails use them
+// (List-Unsubscribe, and replies that go to support). Header values containing
+// CR/LF are dropped so a value can never inject another header.
+async function sendMail({ to, subject, text, html, headers, replyTo }) {
   assertCleanRecipient(to);
   const transporter = makeTransporter();
   const fromName = process.env.SMTP_FROM_NAME || "Murzak Technologies";
   const fromEmail = process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER;
-  await transporter.sendMail({
+  const message = {
     from: `"${fromName}" <${fromEmail}>`,
     to,
     subject,
     text,
     html,
-  });
+  };
+  if (replyTo) message.replyTo = assertCleanRecipient(replyTo);
+  if (headers && typeof headers === "object") {
+    const clean = {};
+    for (const [k, v] of Object.entries(headers)) {
+      if (/^[A-Za-z0-9-]+$/.test(k) && typeof v === "string" && !/[\r\n]/.test(v)) clean[k] = v;
+    }
+    if (Object.keys(clean).length) message.headers = clean;
+  }
+  await transporter.sendMail(message);
 }
 
 async function sendPasswordResetEmail({ to, clientName, resetUrl }) {
